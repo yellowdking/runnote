@@ -1,0 +1,587 @@
+"""Unit & integration tests for runnote.sync_engine (`yellowdking/synctool` integration)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from runnote.sync_engine import (
+    SYNCTOOL_APP_ID,
+    SYNCTOOL_SCHEMA,
+    SyncEngine,
+    encode_qr_matrix,
+    find_synctool_binary,
+    generate_qr_svg,
+    parse_ndjson_output,
+    redact_secrets,
+)
+from runnote.vault import VaultManager
+
+FAST_KDF = {"algorithm": "argon2id", "memory_cost": 8192, "iterations": 1, "lanes": 1, "key_len": 32}
+
+# 1x1 transparent PNG
+SAMPLE_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+SAMPLE_PNG_DATA_URL = f"data:image/png;base64,{SAMPLE_PNG_B64}"
+
+
+class _SyncVaultWrapper:
+    """Wraps VaultManager and guarantees save_sync_state/load_sync_state/create_note_snapshot for tests."""
+
+    def __init__(self, vault: VaultManager):
+        self._v = vault
+        self._mem_sync_blob: bytes | None = None
+        self.snapshots: list[tuple[str, str]] = []
+
+    def __getattr__(self, name: str):
+        return getattr(self._v, name)
+
+    @property
+    def is_unlocked(self) -> bool:
+        return self._v.is_unlocked
+
+    def save_sync_state(self, blob: bytes) -> None:
+        if hasattr(self._v, "save_sync_state"):
+            self._v.save_sync_state(blob)
+        else:
+            self._mem_sync_blob = bytes(blob)
+
+    def load_sync_state(self) -> bytes | None:
+        if hasattr(self._v, "load_sync_state"):
+            return self._v.load_sync_state()
+        return self._mem_sync_blob
+
+    def create_note_snapshot(self, note_id: str, label: str = "") -> dict:
+        self.snapshots.append((note_id, label))
+        if hasattr(self._v, "create_note_snapshot"):
+            return self._v.create_note_snapshot(note_id, label=label)
+        return {"id": "snap-1", "label": label}
+
+
+class TestQRAndHelpers(unittest.TestCase):
+    def test_parse_ndjson_output(self) -> None:
+        raw = "\n".join(
+            [
+                "",
+                "not json noise",
+                json.dumps({"type": "event", "event": "transfer_progress", "bytes_done": 100}),
+                json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "abc"}}),
+            ]
+        )
+        events, result, err = parse_ndjson_output(raw)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "transfer_progress")
+        self.assertEqual(result, {"mode": "spool", "msg_id": "abc"})
+        self.assertIsNone(err)
+
+        raw_err = json.dumps({"type": "error", "error": {"code": "ERR_SAS_MISMATCH", "message": "bad sas"}})
+        _, res2, err2 = parse_ndjson_output(raw_err)
+        self.assertIsNone(res2)
+        self.assertEqual(err2["code"], "ERR_SAS_MISMATCH")
+
+    def test_redact_secrets(self) -> None:
+        s1 = "failed connecting synctool://relay?url=https://r.example.com#k=mySuperSecret123 here"
+        out1 = redact_secrets(s1)
+        self.assertNotIn("mySuperSecret123", out1)
+        self.assertIn("#[REDACTED]", out1)
+
+        s2 = "bad pair synctool://pair?r=ABCD1234&m=1#s=topSecretOOB999"
+        out2 = redact_secrets(s2)
+        self.assertNotIn("topSecretOOB999", out2)
+        self.assertIn("#[REDACTED]", out2)
+
+    def test_qr_encoder_and_svg_multiple_versions(self) -> None:
+        samples = [
+            "ABCD-1234",  # V1
+            "synctool://pair?r=7K3M9P2Q&m=1#s=abcdefghijklmnopqrstuvwxyz012345",  # V4..V6
+            "synctool://pair?r=7K3M9P2Q&m=1&relay=https%3A%2F%2Frelay.example.com%3A8443&pin=sha256%3A0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#s=0123456789abcdef0123456789abcdef&k=99887766554433221100aabbccddeeff",  # V10+ (16-bit char count + version info)
+        ]
+        for text in samples:
+            grid = encode_qr_matrix(text)
+            n = len(grid)
+            self.assertEqual((n - 17) % 4, 0)
+            self.assertTrue(all(len(row) == n for row in grid))
+            # Top-left finder pattern outer ring is dark, separator is light
+            self.assertTrue(grid[0][0] and grid[0][6] and grid[6][0] and grid[3][3])
+            self.assertFalse(grid[0][7] or grid[7][0])
+            # Timing pattern alternates along row 6
+            self.assertTrue(grid[6][8])
+            self.assertFalse(grid[6][9])
+            # SVG rendering
+            svg = generate_qr_svg(text)
+            self.assertTrue(svg.startswith("<svg "))
+            self.assertTrue(svg.endswith("</svg>"))
+            self.assertIn('rx="1.4"', svg)
+
+    def test_qr_reed_solomon_codeword_integrity(self) -> None:
+        from runnote.sync_engine import _GF_EXP, _gf_mul, _rs_remainder
+
+        data = [0x40, 0xD2, 0x75, 0x47, 0x76, 0x17, 0x32, 0x06, 0x27, 0x26, 0x96, 0xC6, 0xC6, 0x96, 0x70, 0xEC]
+        ec = _rs_remainder(data, 10)
+        codeword = data + ec
+        # Evaluating the codeword polynomial at alpha^0 .. alpha^9 MUST yield 0 (exact ISO 18004 RS check)
+        for root_idx in range(10):
+            alpha = _GF_EXP[root_idx]
+            val = 0
+            for b in codeword:
+                val = _gf_mul(val, alpha) ^ b
+            self.assertEqual(val, 0, f"RS syndrome non-zero at root {root_idx}")
+
+
+class TestSyncEngineMocked(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vault_raw = VaultManager(Path(self._tmp.name) / "RunNoteData", kdf_params=FAST_KDF)
+        self.vault_raw.init_vault(mode="password", password="test-password-1234")
+        self.vault = _SyncVaultWrapper(self.vault_raw)
+        self.fake_bin = Path(self._tmp.name) / "synctool.exe"
+        self.fake_bin.write_bytes(b"fake")
+        self.engine = SyncEngine(self.vault, bin_path=self.fake_bin)
+
+    def tearDown(self) -> None:
+        self.engine.close()
+        self._tmp.cleanup()
+
+    def test_configure_relay_stdin_only_and_state_cleanup(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, *, input=None, env=None, **kwargs):
+            captured["cmd"] = cmd
+            captured["input"] = input
+            captured["env"] = env
+            cfg_dir = Path(env["SYNCTOOL_CONFIG"])
+            (cfg_dir / "keystore.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "master_seed_b64u": "SECRET_SEED",
+                        "local_label": "我的电脑",
+                        "relays": {
+                            "r1": {
+                                "relay_id": "r1",
+                                "endpoint": "https://sync.example.com:8443",
+                                "is_default": True,
+                            }
+                        },
+                        "devices": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Also drop a scratch file in tmp/ to verify tmp/ is NOT persisted
+            (cfg_dir / "tmp").mkdir(exist_ok=True)
+            (cfg_dir / "tmp" / "scratch.bin").write_bytes(b"transient")
+            out = json.dumps(
+                {
+                    "type": "result",
+                    "data": {
+                        "device_id": "a" * 32,
+                        "label": "我的电脑",
+                        "endpoint": "https://sync.example.com:8443",
+                        "rtt_ms": 42,
+                    },
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        secret_uri = "synctool://relay?url=https://sync.example.com:8443#k=TOPSECRETKEY999"
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_run):
+            res = self.engine.configure_relay(secret_uri, device_label="我的电脑")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["latencyMs"], 42)
+        self.assertEqual(res["statusText"], "已连通 42ms")
+        self.assertEqual(res["relayHost"], "sync.example.com:8443")
+
+        # Secret URI MUST NEVER appear in argv; MUST be passed via stdin
+        cmd_joined = " ".join(captured["cmd"])  # type: ignore[arg-type]
+        self.assertNotIn("TOPSECRETKEY999", cmd_joined)
+        self.assertNotIn("synctool://", cmd_joined)
+        self.assertIn("--stdin", captured["cmd"])  # type: ignore[operator]
+        self.assertEqual(captured["input"], secret_uri + "\n")
+
+        # Ephemeral dir exists while unlocked, then wiped on lock()
+        eph_dir = self.engine._ephemeral_dir
+        self.assertIsNotNone(eph_dir)
+        self.assertTrue(eph_dir.exists())
+        self.engine.lock()
+        self.assertFalse(eph_dir.exists())
+        self.assertIsNone(self.engine._ephemeral_dir)
+
+        # Re-hydrating into a new engine restores keystore.json without tmp/scratch.bin
+        engine2 = SyncEngine(self.vault, bin_path=self.fake_bin)
+        try:
+            new_cfg = engine2._ensure_hydrated()
+            self.assertTrue((new_cfg / "keystore.json").is_file())
+            self.assertFalse((new_cfg / "tmp" / "scratch.bin").exists())
+        finally:
+            engine2.close()
+
+    def test_async_pair_offer_and_sas_confirm(self) -> None:
+        # Use a real tiny Python subprocess to exercise streaming NDJSON + stdin SAS confirmation
+        helper = Path(self._tmp.name) / "fake_pair.py"
+        helper.write_text(
+            "\n".join(
+                [
+                    "import json, sys",
+                    "print(json.dumps({'type':'event','event':'offer_ready','room_id':'rm1','display_code':'7K3M-9P2Q','mode':2,'pair_uri':'synctool://pair?r=7K3M9P2Q&m=2#s=abc','expires_at':1999999999}), flush=True)",
+                    "print(json.dumps({'type':'event','event':'awaiting_sas','role':'initiator'}), flush=True)",
+                    "sas = sys.stdin.readline().strip()",
+                    "if sas == '123456':",
+                    "    print(json.dumps({'type':'result','data':{'device_id':'b'*32,'label':'我的手机','platform':'android','paired_at':1700000000}}), flush=True)",
+                    "    sys.exit(0)",
+                    "print(json.dumps({'type':'error','error':{'code':'ERR_SAS_MISMATCH','message':'bad'}}), flush=True)",
+                    "sys.exit(4)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        orig_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
+
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen):
+            offer = self.engine.pair_offer(mode="sas")
+            self.assertTrue(offer["ok"])
+            sid = offer["sessionId"]
+            self.assertEqual(offer["code"], "7K3M-9P2Q")
+            self.assertIn("<svg ", offer["qrSvg"])
+
+            # Wait briefly for awaiting_sas event
+            deadline = time.time() + 3.0
+            polled = offer
+            while time.time() < deadline and polled.get("state") != "awaiting_sas":
+                time.sleep(0.05)
+                polled = self.engine.pair_poll(sid)
+            self.assertEqual(polled["state"], "awaiting_sas")
+
+            conf = self.engine.pair_confirm_sas(sid, "123456")
+            self.assertTrue(conf["ok"])
+
+            deadline = time.time() + 3.0
+            final = conf
+            while time.time() < deadline and final.get("state") != "paired":
+                time.sleep(0.05)
+                final = self.engine.pair_poll(sid)
+            self.assertEqual(final["state"], "paired")
+            self.assertEqual(final["device"]["label"], "我的手机")
+
+    def test_pair_accept_stdin_only(self) -> None:
+        helper = Path(self._tmp.name) / "fake_accept.py"
+        helper.write_text(
+            "\n".join(
+                [
+                    "import json, sys",
+                    "uri = sys.stdin.readline().strip()",
+                    "assert 'PAIRSECRET888' in uri",
+                    "print(json.dumps({'type':'result','data':{'device_id':'c'*32,'label':'平板','platform':'ios','paired_at':1700000001}}), flush=True)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        seen_cmds: list[list[str]] = []
+        orig_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
+
+        secret_pair = "synctool://pair?r=7K3M9P2Q&m=1#s=PAIRSECRET888"
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen):
+            res = self.engine.pair_accept(secret_pair, label="办公电脑")
+            self.assertTrue(res["ok"])
+            deadline = time.time() + 3.0
+            cur = res
+            while time.time() < deadline and cur.get("state") != "paired":
+                time.sleep(0.05)
+                cur = self.engine.pair_poll(res["sessionId"])
+            self.assertEqual(cur["state"], "paired")
+            self.assertEqual(cur["device"]["label"], "平板")
+
+        self.assertTrue(seen_cmds)
+        joined = " ".join(seen_cmds[0])
+        self.assertNotIn("PAIRSECRET888", joined)
+        self.assertIn("--stdin", seen_cmds[0])
+
+    def test_send_note_and_pull_inbox_with_asset_and_version_snapshot(self) -> None:
+        # 1. Create a note containing an encrypted PNG asset
+        asset_id, mime = self.vault.save_asset(SAMPLE_PNG_DATA_URL, mime="image/png")
+        note, _ = self.vault.create_note(
+            {
+                "type": "text",
+                "title": "跨设备笔记",
+                "content": {
+                    "html": f'<p>测试正文</p><img data-asset-id="{asset_id}" />',
+                    "embeds": [],
+                },
+            }
+        )
+
+        captured_stage_files: list[str] = []
+        captured_meta: dict = {}
+        captured_note_json: dict = {}
+        stage_dir_seen: list[Path] = []
+
+        def fake_send_run(cmd, **kwargs):
+            # Inspect --inline-json and --file paths while they exist during send!
+            for idx, arg in enumerate(cmd):
+                if arg == "--inline-json":
+                    meta_p = Path(cmd[idx + 1])
+                    stage_dir_seen.append(meta_p.parent)
+                    captured_meta.update(json.loads(meta_p.read_text(encoding="utf-8")))
+                elif arg == "--file":
+                    spec = cmd[idx + 1]
+                    fpath, role = spec.rsplit(":", 1)
+                    p = Path(fpath)
+                    self.assertTrue(p.is_file())
+                    captured_stage_files.append(f"{p.name}:{role}")
+                    if role == "note":
+                        captured_note_json.update(json.loads(p.read_text(encoding="utf-8")))
+            out = json.dumps(
+                {
+                    "type": "result",
+                    "data": {"mode": "spool", "msg_id": "1" * 32, "item_id": "itm_1", "total_bytes": 2048},
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_send_run):
+            send_res = self.engine.send_note("dev_peer_1", note["id"])
+
+        self.assertTrue(send_res["ok"])
+        self.assertEqual(send_res["itemId"], "itm_1")
+        self.assertEqual(captured_meta["title"], "跨设备笔记")
+        self.assertEqual(captured_meta["assetCount"], 1)
+        self.assertEqual(captured_note_json["id"], note["id"])
+        self.assertTrue(any(s.endswith(":note") for s in captured_stage_files))
+        self.assertTrue(any(s.endswith(":asset") for s in captured_stage_files))
+        # Staging temp dir MUST be deleted after send_note returns
+        self.assertTrue(stage_dir_seen)
+        self.assertFalse(stage_dir_seen[0].exists())
+
+        # 2. Test list_inbox mapping
+        def fake_inbox_list(cmd, **kwargs):
+            out = json.dumps(
+                {
+                    "type": "result",
+                    "data": [
+                        {
+                            "item_id": "itm_99",
+                            "created_at": 1700001000,
+                            "total_bytes": 4096,
+                            "manifest": {
+                                "app_id": SYNCTOOL_APP_ID,
+                                "schema": SYNCTOOL_SCHEMA,
+                                "sender": {"device_id": "d" * 32, "label": "笔记本"},
+                                "inline_payload": {"title": "跨设备笔记（更新）", "noteType": "text"},
+                                "blobs": [],
+                            },
+                        }
+                    ],
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_inbox_list):
+            inbox = self.engine.list_inbox()
+        self.assertTrue(inbox["ok"])
+        self.assertEqual(len(inbox["items"]), 1)
+        self.assertEqual(inbox["items"][0]["itemId"], "itm_99")
+        self.assertEqual(inbox["items"][0]["title"], "跨设备笔记（更新）")
+        self.assertEqual(inbox["items"][0]["senderLabel"], "笔记本")
+
+        # 3. Test pull_inbox updates existing note AND snapshots old version first
+        updated_note = dict(note)
+        updated_note["title"] = "跨设备笔记（更新）"
+        updated_note["content"] = {"html": f'<p>远端新内容</p><img data-asset-id="{asset_id}" />', "embeds": []}
+
+        pull_out_seen: list[Path] = []
+
+        def fake_inbox_pull(cmd, **kwargs):
+            out_dir = Path(cmd[cmd.index("--out") + 1])
+            pull_out_seen.append(out_dir)
+            nf = out_dir / "note.json"
+            nf.write_text(json.dumps(updated_note, ensure_ascii=False), encoding="utf-8")
+            af = out_dir / f"asset_0_{asset_id[:12]}.png"
+            af.write_bytes(base64.b64decode(SAMPLE_PNG_B64))
+            out = json.dumps(
+                {
+                    "type": "result",
+                    "data": [
+                        {
+                            "item_id": "itm_99",
+                            "manifest": {
+                                "inline_payload": {
+                                    "assets": [{"assetId": asset_id, "mime": "image/png", "fileName": af.name}]
+                                },
+                                "blobs": [],
+                            },
+                            "files": [str(nf), str(af)],
+                        }
+                    ],
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_inbox_pull):
+            pulled = self.engine.pull_inbox(item_id="itm_99")
+
+        self.assertTrue(pulled["ok"])
+        self.assertEqual(len(pulled["imported"]), 1)
+        self.assertEqual(pulled["imported"][0]["title"], "跨设备笔记（更新）")
+        # Must have created a pre-sync version snapshot because note ID already existed!
+        self.assertEqual(self.vault.snapshots, [(note["id"], "同步前版本")])
+        # Verify note updated in vault and temp pull dir cleaned up
+        loaded = self.vault.get_note(note["id"])
+        self.assertIn("远端新内容", loaded["content"]["html"])
+        self.assertFalse(pull_out_seen[0].exists())
+
+    def test_list_revoke_devices_and_oneshot_cancel(self) -> None:
+        def fake_devices_run(cmd, **kwargs):
+            if "list" in cmd:
+                out = json.dumps(
+                    {
+                        "type": "result",
+                        "data": [
+                            {"device_id": "d1", "label": "笔记本", "platform": "windows", "paired_at": 1700000100},
+                            {"device_id": "d2", "label": "手机", "platform": "android", "paired_at": 1700000200},
+                        ],
+                    }
+                )
+            else:
+                out = json.dumps({"type": "result", "data": {"device_id": "d2", "revoked": True}})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_devices_run):
+            listed = self.engine.list_devices()
+            self.assertTrue(listed["ok"])
+            self.assertEqual(len(listed["devices"]), 2)
+            self.assertEqual(listed["devices"][0]["id"], "d1")
+            revoked = self.engine.revoke_device("d2")
+            self.assertTrue(revoked["ok"])
+            self.assertEqual(revoked["deviceId"], "d2")
+
+        # Test send_oneshot + pair_cancel cleans up staging temp dir
+        note, _ = self.vault.create_note({"type": "text", "title": "单次分享", "content": {"html": "<p>hi</p>", "embeds": []}})
+        helper = Path(self._tmp.name) / "fake_oneshot.py"
+        helper.write_text(
+            "\n".join(
+                [
+                    "import json, time",
+                    "print(json.dumps({'type':'event','event':'offer_ready','room_id':'os1','display_code':'9P2Q-7K3M','pair_uri':'synctool://pair?r=9P2Q7K3M&m=1#s=oneshotsecret'}), flush=True)",
+                    "time.sleep(30)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        orig_popen = subprocess.Popen
+        stage_dirs: list[Path] = []
+
+        def fake_popen(cmd, **kwargs):
+            if "--inline-json" in cmd:
+                stage_dirs.append(Path(cmd[cmd.index("--inline-json") + 1]).parent)
+            return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
+
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen):
+            oneshot = self.engine.send_oneshot(note["id"], mode="qr")
+            self.assertTrue(oneshot["ok"])
+            self.assertEqual(oneshot["code"], "9P2Q-7K3M")
+            self.assertIn("<svg ", oneshot["qrSvg"])
+            self.assertTrue(stage_dirs and stage_dirs[0].exists())
+
+            cancelled = self.engine.pair_cancel(oneshot["sessionId"])
+            self.assertTrue(cancelled["ok"])
+            self.assertEqual(cancelled["state"], "cancelled")
+            self.assertFalse(stage_dirs[0].exists())
+
+
+class TestRealSynctoolBinary(unittest.TestCase):
+    """Real binary verification against vendor/synctool.exe (v0.3.1)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vault_raw = VaultManager(Path(self._tmp.name) / "RunNoteData", kdf_params=FAST_KDF)
+        self.vault_raw.init_vault(mode="password", password="real-bin-password")
+        self.vault = _SyncVaultWrapper(self.vault_raw)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_real_synctool_version_status_ping_and_redaction(self) -> None:
+        binary = find_synctool_binary()
+        if binary is None:
+            self.skipTest("synctool binary not present")
+
+        # 1. Verify --json version
+        proc = subprocess.run(
+            [str(binary), "--json", "version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        _, ver_data, err = parse_ndjson_output(proc.stdout)
+        self.assertIsNone(err)
+        self.assertTrue(str(ver_data.get("version", "")).startswith("v"))
+
+        # 2. Verify SyncEngine status + unconfigured ping error handling (minimalist copy)
+        engine = SyncEngine(self.vault, bin_path=binary)
+        try:
+            st = engine.get_status()
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["available"])
+            self.assertFalse(st["configured"])
+
+            ping_res = engine.ping()
+            self.assertFalse(ping_res["ok"])
+            self.assertTrue(ping_res["error"])
+            # Ensure no technical crypto/protocol jargon leaks to UI copy
+            for forbidden in ("X25519", "Ed25519", "AES-256", "synctool-v1", "ERR_"):
+                self.assertNotIn(forbidden, ping_res["error"])
+
+            # 3. Invalid URI validation
+            bad_uri = engine.configure_relay("https://not-synctool.example.com")
+            self.assertFalse(bad_uri["ok"])
+            self.assertEqual(bad_uri["error"], "请粘贴有效的中继链接")
+
+            # 4. Unreachable relay error does NOT echo secret fragment
+            unreachable = engine.configure_relay(
+                "synctool://relay?url=https://127.0.0.1:1#k=MUST_NEVER_LEAK_SECRET_42",
+                device_label="测试机",
+            )
+            self.assertFalse(unreachable["ok"])
+            self.assertNotIn("MUST_NEVER_LEAK_SECRET_42", json.dumps(unreachable, ensure_ascii=False))
+        finally:
+            engine.close()
+
+    def test_missing_binary_graceful_status(self) -> None:
+        with mock.patch("runnote.sync_engine.find_synctool_binary", return_value=None):
+            engine = SyncEngine(self.vault)
+            st = engine.get_status()
+            self.assertTrue(st["ok"])
+            self.assertFalse(st["available"])
+            self.assertEqual(st["statusText"], "未检测到同步组件")
+            ping = engine.ping()
+            self.assertFalse(ping["ok"])
+            self.assertEqual(ping["error"], "未检测到同步组件")
+            engine.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
