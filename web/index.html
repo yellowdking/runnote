@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>润记 · RunNote</title>
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/app.css" />
+  <link rel="stylesheet" href="styles/editors.css" />
+</head>
+<body>
+  <!-- 温润首次引导 / 密码解锁页 -->
+  <section id="auth-screen" class="auth-screen hidden" aria-label="安全解锁">
+    <div class="auth-ambient">
+      <div class="auth-blob auth-blob-1"></div>
+      <div class="auth-blob auth-blob-2"></div>
+    </div>
+    <div id="auth-card" class="auth-card"></div>
+  </section>
+
+  <!-- 主工作区外壳 -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- 46px 一体化柔润顶栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="侧栏"></button>
+        <div class="brand-pill">
+          <span id="brand-mark" class="brand-mark"></span>
+          <span class="brand-name">润记</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <button id="btn-return-source" class="return-pill hidden" title="返回原笔记"></button>
+        <input id="note-title-input" class="title-input" type="text" placeholder="无标题" autocomplete="off" />
+        <span id="note-mode-badge" class="mode-badge hidden"></span>
+      </div>
+
+      <div class="topbar-right">
+        <div id="save-status-pill" class="save-status-pill">
+          <span class="save-dot"></span>
+          <span id="save-status-text">已保存</span>
+        </div>
+        <button id="btn-open-sync" class="icon-btn" title="多端同步"></button>
+        <button id="btn-toggle-history" class="icon-btn" title="历史版本"></button>
+        <button id="btn-theme-toggle" class="icon-btn" title="切换主题"></button>
+        <button id="btn-export-menu" class="icon-btn" title="导出"></button>
+        <button id="btn-quick-lock" class="icon-btn" title="锁屏 (Ctrl+L)"></button>
+        <button id="btn-open-settings" class="icon-btn" title="设置"></button>
+      </div>
+    </header>
+
+    <!-- 两栏主体 -->
+    <div class="workspace-body">
+      <!-- 左侧 264px 柔润悬浮栏 -->
+      <aside class="sidebar" aria-label="笔记导航">
+        <div class="sidebar-top">
+          <button id="btn-open-search" class="search-trigger" title="搜索 (Ctrl+K)">
+            <span class="search-trigger-left">
+              <span id="icon-search-slot"></span>
+              <span class="search-trigger-label">搜索…</span>
+            </span>
+            <span class="kbd-chip">Ctrl+K</span>
+          </button>
+          <button id="btn-new-note" class="new-note-btn" title="新建"></button>
+        </div>
+
+        <div id="type-filter-bar" class="type-filter-bar">
+          <button class="filter-pill active" data-type="all">全部</button>
+          <button class="filter-pill" data-type="text">图文</button>
+          <button class="filter-pill" data-type="sketch">涂鸦</button>
+          <button class="filter-pill" data-type="mindmap">导图</button>
+          <button class="filter-pill" data-type="topology">拓扑</button>
+        </div>
+
+        <div id="nav-section" class="nav-section"></div>
+        <div id="note-list" class="note-list"></div>
+
+        <div class="sidebar-footer">
+          <button id="btn-vault-status" class="vault-status-btn" title="密码设置">
+            <span class="vault-status-left">
+              <span id="vault-dot" class="vault-dot protected"></span>
+              <span id="vault-status-label">已加密</span>
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 主画布纸面 -->
+      <main class="editor-stage">
+        <div id="note-meta-bar" class="note-meta-bar hidden">
+          <div class="note-meta-left">
+            <select id="note-notebook-select" class="meta-pill-select" title="所属笔记本"></select>
+            <div id="note-tags-list" style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;"></div>
+            <input id="note-tag-input" class="tag-add-input" type="text" placeholder="+ 标签" title="输入标签名按回车添加" />
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:4px;">
+            <button id="btn-note-pin" class="icon-btn" title="置顶笔记"></button>
+            <button id="btn-note-fav" class="icon-btn" title="星标收藏"></button>
+            <button id="btn-note-dup" class="icon-btn" title="创建副本"></button>
+            <button id="btn-note-trash" class="icon-btn" title="移入回收站"></button>
+          </div>
+        </div>
+        <div id="editor-mount" class="editor-mount"></div>
+        <!-- 右侧滑出历史版本时间线抽屉 -->
+        <aside id="history-drawer" class="history-drawer hidden" aria-label="历史版本"></aside>
+      </main>
+    </div>
+  </div>
+
+  <!-- 弹出菜单宿主 & 模态宿主 -->
+  <div id="popover-root"></div>
+  <div id="modal-root"></div>
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

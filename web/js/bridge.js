@@ -1,0 +1,384 @@
+/**
+ * 润记 (RunNote) — pywebview JS-Python 加密桥接封装
+ * 完整对齐 @architect #19 的 window.pywebview.api 契约
+ * 当脱离桌面壳在浏览器中预览时提供优雅内存回退，在桌面端始终走真实加密后端。
+ */
+
+const assetCache = new Map();
+
+function hasDesktopBridge() {
+  return Boolean(window.pywebview && window.pywebview.api);
+}
+
+export function clearAssetCache() {
+  assetCache.clear();
+}
+
+export function waitForBridge(timeoutMs = 2500) {
+  if (hasDesktopBridge()) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    window.addEventListener(
+      'pywebviewready',
+      () => done(hasDesktopBridge()),
+      { once: true }
+    );
+    setTimeout(() => done(hasDesktopBridge()), timeoutMs);
+  });
+}
+
+async function callPy(method, ...args) {
+  if (hasDesktopBridge() && typeof window.pywebview.api[method] === 'function') {
+    try {
+      const res = await window.pywebview.api[method](...args);
+      if (res && typeof res === 'object') return res;
+      return { ok: true, data: res };
+    } catch (err) {
+      console.error(`[RunNote bridge] ${method} failed:`, err);
+      return { ok: false, error: err?.message || `调用 ${method} 失败` };
+    }
+  }
+  // 浏览器无壳预览回退（仅开发/视觉检视用，桌面端不会命中）
+  return browserFallback(method, ...args);
+}
+
+/* ---------- 轻量浏览器预览回退（仅当 window.pywebview 不存在时生效） ---------- */
+const _fb = {
+  exists: false,
+  unlocked: false,
+  authMode: null,
+  password: '',
+  config: {
+    theme: 'light',
+    idleLockMin: 15,
+    sidebarCollapsed: false,
+    minimizeToTray: false,
+    quickCaptureHotkey: 'Ctrl+Alt+N',
+    notebooks: [
+      { id: 'nb-default', name: '默认笔记本', color: 'jade' },
+      { id: 'nb-network', name: '网络架构', color: 'blue' },
+    ],
+    lastNoteId: null,
+  },
+  notes: [],
+  assets: new Map(),
+};
+
+function _fbNow() {
+  return new Date().toISOString();
+}
+
+function _fbSummary(n) {
+  return {
+    id: n.id,
+    type: n.type,
+    title: n.title,
+    notebookId: n.notebookId,
+    tags: n.tags || [],
+    pinned: Boolean(n.pinned),
+    favorite: Boolean(n.favorite),
+    trashed: Boolean(n.trashed),
+    createdAt: n.createdAt,
+    updatedAt: n.updatedAt,
+    excerpt: '',
+  };
+}
+
+function browserFallback(method, ...args) {
+  switch (method) {
+    case 'get_vault_status':
+      return {
+        ok: true,
+        exists: _fb.exists,
+        unlocked: _fb.unlocked,
+        authMode: _fb.authMode,
+        dataDir: '.\\RunNoteData (预览模式)',
+        appVersion: '1.0.0',
+        isPortable: true,
+      };
+    case 'init_vault': {
+      const [mode, password = ''] = args;
+      _fb.exists = true;
+      _fb.unlocked = true;
+      _fb.authMode = mode === 'password' ? 'password' : 'local';
+      _fb.password = password;
+      const now = _fbNow();
+      _fb.notes = [
+        {
+          id: 'demo-text',
+          type: 'text',
+          title: '润记快速上手指南',
+          notebookId: 'nb-default',
+          tags: ['指南', '润记'],
+          pinned: true,
+          favorite: true,
+          trashed: false,
+          createdAt: now,
+          updatedAt: now,
+          content: {
+            html: '<h1>欢迎使用润记 · RunNote</h1><p>一款温润圆角、本地加密的 Windows 灵感与架构笔记本。</p><blockquote>所有笔记与图片均加密保存在程序同目录的 RunNoteData 文件夹中。</blockquote>',
+            embeds: [],
+          },
+        },
+      ];
+      return {
+        ok: true,
+        status: browserFallback('get_vault_status'),
+        config: _fb.config,
+        notes: _fb.notes.map(_fbSummary),
+      };
+    }
+    case 'unlock_vault': {
+      const [pwd = ''] = args;
+      if (_fb.authMode === 'password' && pwd !== _fb.password) {
+        return { ok: false, code: 'WRONG_PASSWORD', error: '密码不正确，请重新输入' };
+      }
+      _fb.unlocked = true;
+      return {
+        ok: true,
+        status: browserFallback('get_vault_status'),
+        config: _fb.config,
+        notes: _fb.notes.map(_fbSummary),
+      };
+    }
+    case 'lock_vault':
+      if (_fb.authMode !== 'password') {
+        return { ok: false, code: 'NO_PASSWORD_SET', error: '尚未设置访问密码' };
+      }
+      _fb.unlocked = false;
+      return { ok: true, status: browserFallback('get_vault_status') };
+    case 'set_or_change_password': {
+      const [cur, next] = args;
+      if (_fb.authMode === 'password' && cur !== _fb.password) {
+        return { ok: false, code: 'WRONG_PASSWORD', error: '当前密码不正确' };
+      }
+      if (!next || next.length < 4) {
+        return { ok: false, error: '新密码至少需要 4 位字符' };
+      }
+      _fb.authMode = 'password';
+      _fb.password = next;
+      return { ok: true, status: browserFallback('get_vault_status') };
+    }
+    case 'get_config':
+      return { ok: true, config: _fb.config };
+    case 'save_config':
+      _fb.config = { ..._fb.config, ...(args[0] || {}) };
+      return { ok: true, config: _fb.config };
+    case 'list_notes': {
+      const f = args[0] || {};
+      const list = _fb.notes.filter((n) => {
+        if (Boolean(n.trashed) !== Boolean(f.trashed)) return false;
+        if (f.type && f.type !== 'all' && n.type !== f.type) return false;
+        if (f.notebookId && n.notebookId !== f.notebookId) return false;
+        if (f.favorite && !n.favorite) return false;
+        if (f.tag && !(n.tags || []).includes(f.tag)) return false;
+        return true;
+      });
+      return { ok: true, notes: list.map(_fbSummary) };
+    }
+    case 'get_note': {
+      const found = _fb.notes.find((n) => n.id === args[0]);
+      return found ? { ok: true, note: structuredClone(found) } : { ok: false, error: '未找到笔记' };
+    }
+    case 'create_note': {
+      const p = args[0] || {};
+      const now = _fbNow();
+      const note = {
+        id: 'n-' + Math.random().toString(36).slice(2, 10),
+        type: p.type || 'text',
+        title: p.title || '无标题笔记',
+        notebookId: p.notebookId || 'nb-default',
+        tags: p.tags || [],
+        pinned: false,
+        favorite: false,
+        trashed: false,
+        createdAt: now,
+        updatedAt: now,
+        content: p.content || {},
+      };
+      _fb.notes.unshift(note);
+      return { ok: true, note: structuredClone(note), summary: _fbSummary(note) };
+    }
+    case 'save_note': {
+      const note = args[0];
+      const idx = _fb.notes.findIndex((n) => n.id === note.id);
+      const updatedAt = _fbNow();
+      const saved = { ...note, updatedAt };
+      if (idx >= 0) _fb.notes[idx] = structuredClone(saved);
+      else _fb.notes.unshift(structuredClone(saved));
+      return { ok: true, updatedAt, summary: _fbSummary(saved) };
+    }
+    case 'delete_note': {
+      const [id, permanent] = args;
+      const idx = _fb.notes.findIndex((n) => n.id === id);
+      if (idx >= 0) {
+        if (permanent) _fb.notes.splice(idx, 1);
+        else _fb.notes[idx].trashed = true;
+      }
+      return { ok: true };
+    }
+    case 'restore_note': {
+      const n = _fb.notes.find((x) => x.id === args[0]);
+      if (n) n.trashed = false;
+      return { ok: true, summary: n ? _fbSummary(n) : null };
+    }
+    case 'duplicate_note': {
+      const orig = _fb.notes.find((x) => x.id === args[0]);
+      if (!orig) return { ok: false, error: '未找到笔记' };
+      const copy = structuredClone(orig);
+      copy.id = 'n-' + Math.random().toString(36).slice(2, 10);
+      copy.title = `${orig.title}（副本）`;
+      copy.pinned = false;
+      copy.updatedAt = _fbNow();
+      _fb.notes.unshift(copy);
+      return { ok: true, note: structuredClone(copy), summary: _fbSummary(copy) };
+    }
+    case 'search_notes': {
+      const q = (args[0] || '').trim().toLowerCase();
+      const results = _fb.notes
+        .filter((n) => !n.trashed && (!q || n.title.toLowerCase().includes(q)))
+        .map((n) => ({ ..._fbSummary(n), snippet: n.title }));
+      return { ok: true, results };
+    }
+    case 'get_templates':
+      return { ok: true, templates: [] };
+    case 'save_asset': {
+      const [dataUrl, mime = 'image/png'] = args;
+      const assetId = 'a-' + Math.random().toString(36).slice(2, 10);
+      _fb.assets.set(assetId, { dataUrl, mime });
+      return { ok: true, assetId, mime };
+    }
+    case 'get_asset': {
+      const a = _fb.assets.get(args[0]);
+      return a ? { ok: true, assetId: args[0], ...a } : { ok: false, error: '资源不存在' };
+    }
+    case 'set_window_theme':
+      return { ok: true, theme: args[0] };
+    case 'list_note_history':
+      return { ok: true, versions: [] };
+    case 'scan_lan_topology':
+      return { ok: false, error: '仅桌面版支持扫描' };
+    case 'sync_get_status':
+      return { ok: true, available: false, configured: false, deviceLabel: '润记 Windows', deviceId: '', deviceCount: 0, relayHost: '' };
+    case 'sync_list_devices':
+      return { ok: true, devices: [] };
+    case 'sync_list_inbox':
+      return { ok: true, items: [] };
+    case 'quick_capture': {
+      const [text = '', tags = []] = args;
+      const created = browserFallback('create_note', {
+        type: 'text',
+        title: (text.split('\n')[0] || '速记').slice(0, 28),
+        tags: tags || [],
+        content: { html: `<p>${text}</p>`, embeds: [] },
+      });
+      return created;
+    }
+    case 'update_tray_settings':
+      _fb.config.minimizeToTray = Boolean(args[0]);
+      _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
+      return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
+    default:
+      return { ok: false, error: `预览模式暂不支持 ${method}` };
+  }
+}
+
+/* ---------- 对外统一 API 门面 ---------- */
+export const api = {
+  ready: waitForBridge,
+  isDesktop: hasDesktopBridge,
+
+  get_vault_status: () => callPy('get_vault_status'),
+  init_vault: (mode, password = '') => callPy('init_vault', mode, password),
+  unlock_vault: (password = '') => callPy('unlock_vault', password),
+  lock_vault: () => callPy('lock_vault'),
+  set_or_change_password: (currentPassword, newPassword) =>
+    callPy('set_or_change_password', currentPassword, newPassword),
+
+  get_config: () => callPy('get_config'),
+  save_config: (cfg) => callPy('save_config', cfg),
+
+  list_notes: (filters = null) => callPy('list_notes', filters),
+  get_note: (noteId) => callPy('get_note', noteId),
+  create_note: (payload) => callPy('create_note', payload),
+  save_note: (note) => callPy('save_note', note),
+  delete_note: (noteId, permanent = false) => callPy('delete_note', noteId, permanent),
+  restore_note: (noteId) => callPy('restore_note', noteId),
+  duplicate_note: (noteId) => callPy('duplicate_note', noteId),
+  search_notes: (query) => callPy('search_notes', query),
+
+  get_templates: () => callPy('get_templates'),
+  create_from_template: (templateId, notebookId = null) =>
+    callPy('create_from_template', templateId, notebookId),
+
+  async save_asset(dataUrl, mime = 'image/png') {
+    const res = await callPy('save_asset', dataUrl, mime);
+    if (res.ok && res.assetId) {
+      assetCache.set(res.assetId, dataUrl);
+    }
+    return res;
+  },
+
+  async get_asset(assetId) {
+    if (!assetId) return { ok: false, error: '无效资源 ID' };
+    if (assetCache.has(assetId)) {
+      return { ok: true, assetId, dataUrl: assetCache.get(assetId), mime: 'image/png' };
+    }
+    const res = await callPy('get_asset', assetId);
+    if (res.ok && res.dataUrl) {
+      assetCache.set(assetId, res.dataUrl);
+    }
+    return res;
+  },
+
+  async getAssetUrl(assetId) {
+    const res = await this.get_asset(assetId);
+    return res.ok ? res.dataUrl : '';
+  },
+
+  export_file: (defaultName, contentOrDataUrl, isBase64 = false) =>
+    callPy('export_file', defaultName, contentOrDataUrl, isBase64),
+  export_backup: () => callPy('export_backup'),
+  restore_backup: () => callPy('restore_backup'),
+  open_data_dir: () => callPy('open_data_dir'),
+  set_window_theme: (theme) => callPy('set_window_theme', theme),
+
+  /* ---------- v2 历史版本 ---------- */
+  list_note_history: (noteId) => callPy('list_note_history', noteId),
+  get_note_version: (noteId, versionId) => callPy('get_note_version', noteId, versionId),
+  create_note_snapshot: (noteId, label = '') => callPy('create_note_snapshot', noteId, label),
+  restore_note_version: (noteId, versionId) => callPy('restore_note_version', noteId, versionId),
+
+  /* ---------- v2 局域网扫描 ---------- */
+  scan_lan_topology: (cidr = null) => callPy('scan_lan_topology', cidr),
+
+  /* ---------- v2 多端同步 ---------- */
+  sync_get_status: () => callPy('sync_get_status'),
+  sync_configure_relay: (uri, label = '润记 Windows') => callPy('sync_configure_relay', uri, label),
+  sync_ping: () => callPy('sync_ping'),
+  sync_pair_offer: (mode = 'qr') => callPy('sync_pair_offer', mode),
+  sync_pair_accept: (uriOrCode, label = '') => callPy('sync_pair_accept', uriOrCode, label),
+  sync_pair_poll: (sessionId) => callPy('sync_pair_poll', sessionId),
+  sync_confirm_sas: (sessionId, sas) => callPy('sync_confirm_sas', sessionId, sas),
+  sync_pair_cancel: (sessionId) => callPy('sync_pair_cancel', sessionId),
+  sync_list_devices: () => callPy('sync_list_devices'),
+  sync_revoke_device: (deviceId) => callPy('sync_revoke_device', deviceId),
+  sync_send_note: (deviceId, noteId) => callPy('sync_send_note', deviceId, noteId),
+  sync_send_oneshot: (noteId) => callPy('sync_send_oneshot', noteId),
+  sync_list_inbox: () => callPy('sync_list_inbox'),
+  sync_pull_inbox: (itemId = null) => callPy('sync_pull_inbox', itemId),
+
+  /* ---------- v2 托盘与速记 ---------- */
+  quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),
+  update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
+    callPy('update_tray_settings', minimizeToTray, hotkey),
+};
+
+export default api;

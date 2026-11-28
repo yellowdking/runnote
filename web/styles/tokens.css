@@ -1,0 +1,136 @@
+/* ==========================================================================
+   润记 (RunNote) — 「润」设计语言变量体系 (Run Design System Tokens)
+   气质：温润如玉、柔而不糊、静而有物 · 同心圆角 · 双层漫反射阴影
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* 浅色主题「羊脂青瓷」 (Celadon & Mutton-Fat Jade) */
+  --bg-window: #F4F2EC;
+  --bg-app: #F4F2EC;
+  --bg-sidebar: #ECEAE2;
+  --bg-surface: #FCFBF8;
+  --bg-surface-hover: #F5F3ED;
+  --bg-pill: rgba(252, 251, 248, 0.88);
+  --bg-float: rgba(252, 251, 248, 0.88);
+  --bg-inset: #F0EFE9;
+  --bg-overlay: rgba(28, 40, 34, 0.26);
+
+  --border-soft: rgba(45, 58, 52, 0.09);
+  --border-strong: rgba(45, 58, 52, 0.16);
+
+  --text-primary: #232B27;
+  --text-secondary: #5B6862;
+  --text-muted: #8B9791;
+
+  --accent: #4B8B78;
+  --accent-jade: #4B8B78;
+  --accent-hover: #3F7A68;
+  --accent-soft: #E5F1EC;
+  --accent-ring: rgba(75, 139, 120, 0.24);
+
+  --amber: #C88A52;
+  --amber-soft: #F7EDE2;
+  --danger: #C75D57;
+  --danger-soft: #F9EAEA;
+  --info: #4D7FA8;
+  --info-soft: #E6F0F7;
+  --success: #4F9473;
+  --success-soft: #E6F3EC;
+
+  --glaze-top: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --dot-grid: rgba(45, 58, 52, 0.15);
+  --line-grid: rgba(45, 58, 52, 0.065);
+
+  /* 双层温润漫反射阴影 */
+  --shadow-xs: 0 1px 3px rgba(28, 40, 34, 0.04);
+  --shadow-sm: 0 2px 8px rgba(28, 40, 34, 0.05), 0 1px 2px rgba(28, 40, 34, 0.04);
+  --shadow-md: 0 10px 28px rgba(28, 40, 34, 0.09), 0 2px 6px rgba(28, 40, 34, 0.04);
+  --shadow-lg: 0 20px 48px rgba(28, 40, 34, 0.14), 0 4px 12px rgba(28, 40, 34, 0.06);
+
+  /* 8 色莫兰迪玉画布色盘 */
+  --palette-ink: #2B3530;
+  --palette-jade: #4B8B78;
+  --palette-blue: #4E7FA8;
+  --palette-amber: #C88A52;
+  --palette-rose: #C4686D;
+  --palette-plum: #8772A8;
+  --palette-bamboo: #6C9A5E;
+  --palette-stone: #8F9994;
+
+  /* 同心圆角阶梯 (Concentric Radii) */
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 14px;
+  --radius-card: 16px;
+  --radius-sheet: 18px;
+  --radius-modal: 24px;
+  --radius-pill: 999px;
+
+  /* 动效与字体 */
+  --ease-run: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 150ms;
+  --dur-mid: 220ms;
+  --dur-slow: 300ms;
+
+  --font-sans: 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI Variable', 'Segoe UI', sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', 'Consolas', monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 深色主题「墨玉微光」 (Ink-Jade Mist) */
+  --bg-window: #161B19;
+  --bg-app: #161B19;
+  --bg-sidebar: #1B221F;
+  --bg-surface: #212A26;
+  --bg-surface-hover: #28332E;
+  --bg-pill: rgba(33, 42, 38, 0.88);
+  --bg-float: rgba(33, 42, 38, 0.88);
+  --bg-inset: #181F1C;
+  --bg-overlay: rgba(6, 10, 8, 0.58);
+
+  --border-soft: rgba(220, 236, 228, 0.09);
+  --border-strong: rgba(220, 236, 228, 0.17);
+
+  --text-primary: #E7EFEA;
+  --text-secondary: #9FB0A7;
+  --text-muted: #6B7D74;
+
+  --accent: #6BB39B;
+  --accent-jade: #6BB39B;
+  --accent-hover: #7CC2AA;
+  --accent-soft: rgba(107, 179, 155, 0.16);
+  --accent-ring: rgba(107, 179, 155, 0.28);
+
+  --amber: #DFA26A;
+  --amber-soft: rgba(223, 162, 106, 0.16);
+  --danger: #E07B75;
+  --danger-soft: rgba(224, 123, 117, 0.16);
+  --info: #6EA1CB;
+  --info-soft: rgba(110, 161, 203, 0.16);
+  --success: #6BB39B;
+  --success-soft: rgba(107, 179, 155, 0.16);
+
+  --glaze-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --dot-grid: rgba(220, 236, 228, 0.13);
+  --line-grid: rgba(220, 236, 228, 0.055);
+
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 3px 10px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-md: 0 12px 30px rgba(0, 0, 0, 0.4), 0 3px 8px rgba(0, 0, 0, 0.25);
+  --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.54), 0 6px 16px rgba(0, 0, 0, 0.34);
+
+  /* 深色墨玉画布色盘（墨玉自动反色为温白） */
+  --palette-ink: #E7EFEA;
+  --palette-jade: #6BB39B;
+  --palette-blue: #6FA2CC;
+  --palette-amber: #DFA26A;
+  --palette-rose: #DC8388;
+  --palette-plum: #A893C7;
+  --palette-bamboo: #86B778;
+  --palette-stone: #9FAEA7;
+}
