@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from . import __app_name__
@@ -21,7 +22,7 @@ TEMP_PREFIX = "RunNote_wv2_"
 
 
 def resolve_web_dir() -> Path:
-    """Resolve bundled `web/` folder for both PyInstaller builds and dev runs."""
+    """Resolve bundled `web/` folder for both PyInstaller onefile/onedir builds and dev runs."""
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidate = Path(meipass) / "web"
@@ -123,7 +124,7 @@ def _bring_window_to_front(window) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="润记 (RunNote)")
-    parser.add_argument("--data-dir", type=str, default=None, help="Override sibling RunNoteData directory")
+    parser.add_argument("--data-dir", type=str, default=None, help="Override sibling RunNoteConfig directory")
     parser.add_argument("--debug", action="store_true", help="Enable WebView2 developer tools")
     parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray & global hotkey")
     args = parser.parse_args(argv)
@@ -131,10 +132,18 @@ def main(argv: list[str] | None = None) -> int:
     sweep_stale_webview_temps()
     ephemeral_dir = create_ephemeral_webview_dir()
 
+    # VaultManager.__init__ immediately creates sibling RunNoteConfig/ (and migrates legacy RunNoteData/)
     vault = VaultManager(data_dir=args.data_dir)
     api = RunNoteApi(vault)
-    tray_state = {"minimize_to_tray": False, "quitting": False, "tray": None}
+    tray_state: dict = {
+        "minimize_to_tray": False,
+        "quitting": False,
+        "closing_flushed": False,
+        "tray": None,
+        "last_size": (1280, 820),
+    }
     cleaned = threading.Event()
+    close_lock = threading.Lock()
 
     def _cleanup():
         if cleaned.is_set():
@@ -171,6 +180,48 @@ def main(argv: list[str] | None = None) -> int:
     )
     api.attach_window(window)
 
+    def _flush_frontend_save(timeout: float = 0.6) -> None:
+        """Run frontend flush off the WinForms STA thread with a strict timeout."""
+        done = threading.Event()
+
+        def _invoke():
+            try:
+                window.evaluate_js("window.__runnoteFlushSave && window.__runnoteFlushSave()")
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_invoke, daemon=True)
+        t.start()
+        done.wait(timeout=timeout)
+        # Brief grace period for any in-flight save_note IPC call to finish
+        time.sleep(0.05)
+
+    def _capture_and_persist_window_size() -> None:
+        try:
+            w = getattr(window, "width", None) or tray_state["last_size"][0]
+            h = getattr(window, "height", None) or tray_state["last_size"][1]
+            if w and h and w >= 960 and h >= 640:
+                tray_state["last_size"] = (int(w), int(h))
+                api.persist_window_size(int(w), int(h))
+        except Exception:
+            pass
+
+    def _finish_close_async() -> None:
+        _flush_frontend_save(timeout=0.6)
+        _capture_and_persist_window_size()
+        tray = tray_state.get("tray")
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
     def _on_tray_show():
         _bring_window_to_front(window)
 
@@ -191,17 +242,12 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     def _on_tray_quit():
-        tray_state["quitting"] = True
-        tray = tray_state.get("tray")
-        if tray is not None:
-            try:
-                tray.stop()
-            except Exception:
-                pass
-        try:
-            window.destroy()
-        except Exception:
-            pass
+        with close_lock:
+            if tray_state["closing_flushed"]:
+                return
+            tray_state["quitting"] = True
+            tray_state["closing_flushed"] = True
+        threading.Thread(target=_finish_close_async, daemon=True).start()
 
     def _handle_tray_settings(minimize_to_tray: bool, hotkey: str) -> dict:
         tray_state["minimize_to_tray"] = bool(minimize_to_tray)
@@ -212,21 +258,50 @@ def main(argv: list[str] | None = None) -> int:
 
     api.set_tray_callback(_handle_tray_settings)
 
-    def _on_closing():
-        if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
-            try:
-                window.hide()
-            except Exception:
-                pass
-            return False
-        return True
+    def _on_resized(width, height):
+        try:
+            if width and height and int(width) >= 960 and int(height) >= 640:
+                tray_state["last_size"] = (int(width), int(height))
+        except Exception:
+            pass
 
+    def _on_closing():
+        # Never call window.evaluate_js() synchronously on the WinForms STA UI thread!
+        with close_lock:
+            if tray_state["closing_flushed"]:
+                return True
+            if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
+                try:
+                    window.hide()
+                except Exception:
+                    pass
+                threading.Thread(
+                    target=lambda: (_flush_frontend_save(timeout=0.6), _capture_and_persist_window_size()),
+                    daemon=True,
+                ).start()
+                return False
+            tray_state["quitting"] = True
+            tray_state["closing_flushed"] = True
+        threading.Thread(target=_finish_close_async, daemon=True).start()
+        return False
+
+    window.events.resized += _on_resized
     window.events.closing += _on_closing
 
     def _on_shown_or_loaded():
         hwnd = get_webview_hwnd(window)
         if hwnd:
             apply_window_theme(hwnd, api._current_theme)
+        # Apply saved window size once unlocked if available
+        if vault.is_unlocked:
+            try:
+                cfg = vault.get_config()
+                sw = int(cfg.get("windowWidth") or 1280)
+                sh = int(cfg.get("windowHeight") or 820)
+                if 960 <= sw <= 2560 and 640 <= sh <= 1600 and (sw != 1280 or sh != 820):
+                    window.resize(sw, sh)
+            except Exception:
+                pass
 
     window.events.shown += _on_shown_or_loaded
     window.events.loaded += _on_shown_or_loaded

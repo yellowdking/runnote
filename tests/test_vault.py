@@ -55,7 +55,7 @@ class TestPortableVault(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.data_dir = self.root / "RunNoteData"
+        self.data_dir = self.root / "RunNoteConfig"
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -348,6 +348,107 @@ class TestPortableVault(unittest.TestCase):
         vm.unlock("HistPass123")
         self.assertEqual(vm.load_sync_state(), sync_blob)
         self.assertGreaterEqual(len(vm.list_note_history(note["id"])), 1)
+
+    def test_v11_runnoteconfig_autocreate_legacy_migration_ocr_bootstrap_and_gc(self):
+        # 1. Auto-create RunNoteConfig immediately on VaultManager init
+        fresh_dir = self.root / "fresh" / "RunNoteConfig"
+        self.assertFalse(fresh_dir.exists())
+        fresh_vm = VaultManager(data_dir=fresh_dir, kdf_params=TEST_KDF)
+        self.assertTrue(fresh_dir.is_dir())
+        self.assertFalse(fresh_vm.exists)
+
+        # 2. Legacy sibling RunNoteData -> RunNoteConfig seamless migration
+        mig_parent = self.root / "upgrade"
+        legacy_dir = mig_parent / "RunNoteData"
+        legacy_vm = VaultManager(data_dir=legacy_dir, kdf_params=TEST_KDF)
+        legacy_vm.init_vault("password", "MigratePass1")
+        created, _ = legacy_vm.create_note({"type": "text", "title": "旧版数据", "content": {"html": "<p>LEGACY_OK</p>", "embeds": []}})
+        legacy_vm.lock()
+
+        new_dir = mig_parent / "RunNoteConfig"
+        upgraded_vm = VaultManager(data_dir=new_dir, kdf_params=TEST_KDF)
+        self.assertTrue(upgraded_vm.exists)
+        upgraded_vm.unlock("MigratePass1")
+        self.assertIn("LEGACY_OK", upgraded_vm.get_note(created["id"])["content"]["html"])
+
+        # 3. ocr_bootstrap.json import -> encrypted config.enc + secure deletion + key masking
+        secret_key = "ocr_TEST_SECRET_KEY_ABCDEF123456"
+        boot = new_dir / "ocr_bootstrap.json"
+        boot.write_text(
+            f'{{"endpoint": "http://127.0.0.1:18620/", "apiKey": "{secret_key}", "autoIndex": true}}',
+            encoding="utf-8",
+        )
+        upgraded_vm.lock()
+        upgraded_vm.unlock("MigratePass1")
+        self.assertFalse(boot.exists(), "ocr_bootstrap.json must be deleted after import")
+        self.assertNotIn(secret_key.encode("utf-8"), (new_dir / "config.enc").read_bytes())
+
+        api = RunNoteApi(upgraded_vm)
+        pub_ocr = api.ocr_get_config()
+        self.assertTrue(pub_ocr["ok"])
+        self.assertEqual(pub_ocr["endpoint"], "http://127.0.0.1:18620/")
+        self.assertTrue(pub_ocr["hasKey"])
+        self.assertNotIn(secret_key, str(pub_ocr))
+        self.assertNotIn(secret_key, str(api.get_config()))
+
+        # Saving config with empty api_key preserves existing key
+        saved_ocr = api.ocr_save_config("http://127.0.0.1:19999", "", False)
+        self.assertTrue(saved_ocr["ok"])
+        self.assertTrue(saved_ocr["hasKey"])
+        self.assertFalse(saved_ocr["autoIndex"])
+        self.assertEqual(upgraded_vm.get_ocr_credentials()["apiKey"], secret_key)
+
+        # 4. update_note_ocr_text returns structured dict
+        ocr_res = upgraded_vm.update_note_ocr_text(created["id"], "手写关键词XYZ", append=True)
+        self.assertTrue(ocr_res["updated"])
+        self.assertIn("手写关键词XYZ", ocr_res["ocrText"])
+
+        # 5. prune_orphan_assets preserves live, trashed, and history assets while deleting orphans
+        a_live, _ = upgraded_vm.save_asset("data:image/png;base64," + base64.b64encode(b"LIVE_ASSET_1").decode(), "image/png")
+        a_hist, _ = upgraded_vm.save_asset("data:image/png;base64," + base64.b64encode(b"HIST_ASSET_2").decode(), "image/png")
+        a_orphan, _ = upgraded_vm.save_asset("data:image/png;base64," + base64.b64encode(b"ORPHAN_ASSET_3").decode(), "image/png")
+
+        n_asset, _ = upgraded_vm.create_note(
+            {
+                "type": "text",
+                "title": "含图笔记",
+                "content": {"html": f'<figure data-asset-id="{a_hist}"></figure>', "embeds": []},
+            }
+        )
+        upgraded_vm.create_note_snapshot(n_asset["id"], label="保留历史图")
+        n_asset["content"] = {"html": f'<figure data-asset-id="{a_live}"></figure>', "embeds": []}
+        upgraded_vm.save_note(n_asset, skip_auto_history=True)
+
+        pruned = upgraded_vm.prune_orphan_assets()
+        self.assertEqual(pruned, 1)
+        self.assertTrue((new_dir / "assets" / f"{a_live}.rna").is_file())
+        self.assertTrue((new_dir / "assets" / f"{a_hist}.rna").is_file())
+        self.assertFalse((new_dir / "assets" / f"{a_orphan}.rna").is_file())
+
+        # 6. End-to-end RunNoteApi OCR bridge wiring (mocked ocr_client)
+        from unittest import mock
+
+        with mock.patch("runnote.ocr_client.ocr_ping", return_value={"ok": True, "latencyMs": 42, "statusText": "已连通 42ms"}) as m_ping:
+            ping_res = api.ocr_ping()
+            self.assertTrue(ping_res["ok"])
+            self.assertEqual(ping_res["latencyMs"], 42)
+            m_ping.assert_called_once()
+
+        with mock.patch("runnote.ocr_client.ocr_recognize_bytes", return_value={"ok": True, "text": "桥接识别词999", "elapsedMs": 88}):
+            rec_res = api.ocr_recognize_asset(a_live, n_asset["id"], True)
+            self.assertTrue(rec_res["ok"])
+            self.assertEqual(rec_res["text"], "桥接识别词999")
+            self.assertTrue(rec_res["updated"])
+            hits = api.search_notes("桥接识别词999")
+            self.assertTrue(hits["ok"])
+            self.assertEqual(len(hits["results"]), 1)
+            self.assertEqual(hits["results"][0]["matchSource"], "ocr")
+
+            tiny_b64 = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()
+            du_res = api.ocr_recognize_data_url(tiny_b64, n_asset["id"], False)
+            self.assertTrue(du_res["ok"])
+            self.assertEqual(du_res["text"], "桥接识别词999")
+            self.assertFalse(du_res["updated"])
 
 
 if __name__ == "__main__":

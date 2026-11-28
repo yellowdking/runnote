@@ -52,8 +52,24 @@ def _normalize_sync_state(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _decode_data_url(data_url: str) -> tuple[bytes, str]:
+    raw = (data_url or "").strip()
+    if not raw:
+        raise ValueError("图片数据为空")
+    mime = "image/png"
+    b64_part = raw
+    if raw.startswith("data:"):
+        header, sep, body = raw.partition(",")
+        if not sep:
+            raise ValueError("图片数据格式无效")
+        b64_part = body
+        if ";base64" in header:
+            mime = header[5:].split(";")[0] or mime
+    return base64.b64decode(b64_part), mime
+
+
 class RunNoteApi:
-    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v2 engines."""
+    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v1.1 engines."""
 
     def __init__(
         self,
@@ -75,11 +91,12 @@ class RunNoteApi:
         self._on_tray_settings = cb
 
     def _get_sync_engine(self):
-        if self._sync_engine is None:
-            from .sync_engine import SyncEngine
+        with self._lock:
+            if self._sync_engine is None:
+                from .sync_engine import SyncEngine
 
-            self._sync_engine = SyncEngine(self._vault)
-        return self._sync_engine
+                self._sync_engine = SyncEngine(self._vault)
+            return self._sync_engine
 
     def shutdown(self) -> None:
         if self._sync_engine is not None:
@@ -114,6 +131,24 @@ class RunNoteApi:
                     bool(cfg.get("minimizeToTray", False)),
                     str(cfg.get("quickCaptureHotkey") or "Ctrl+Alt+N"),
                 )
+            except Exception:
+                pass
+
+    def persist_window_size(self, width: int, height: int) -> None:
+        """Persist sane desktop window bounds into encrypted config.enc when unlocked."""
+        try:
+            w = max(960, min(2560, int(width)))
+            h = max(640, min(1600, int(height)))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return
+            try:
+                cur = self._vault.get_config()
+                if cur.get("windowWidth") == w and cur.get("windowHeight") == h:
+                    return
+                self._vault.save_config({"windowWidth": w, "windowHeight": h})
             except Exception:
                 pass
 
@@ -163,7 +198,7 @@ class RunNoteApi:
     # ---- Config ----
 
     def get_config(self) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "config": self._vault.get_config()})
+        return self._safe_call(lambda: {"ok": True, "config": self._vault.get_public_config()})
 
     def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
         def _run():
@@ -202,6 +237,11 @@ class RunNoteApi:
     def delete_note(self, note_id: str, permanent: bool = False) -> dict[str, Any]:
         def _run():
             self._vault.delete_note(note_id, permanent=bool(permanent))
+            if permanent:
+                try:
+                    self._vault.prune_orphan_assets()
+                except Exception:
+                    pass
             return {"ok": True}
 
         return self._safe_call(_run)
@@ -219,7 +259,7 @@ class RunNoteApi:
     def search_notes(self, query: str = "") -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, "results": self._vault.search_notes(query or "")})
 
-    # ---- v2: Version History ----
+    # ---- Version History ----
 
     def list_note_history(self, note_id: str) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, "versions": self._vault.list_note_history(note_id)})
@@ -239,7 +279,161 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
-    # ---- v2: LAN Discovery ----
+    # ---- v1.1: Remote OCR Service (lock-free network I/O) ----
+
+    def ocr_get_config(self) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, **self._vault.get_ocr_public_config()})
+
+    def ocr_save_config(
+        self,
+        endpoint: str = "",
+        api_key: str = "",
+        auto_index: bool = True,
+    ) -> dict[str, Any]:
+        def _run():
+            ep_in = (endpoint or "").strip()
+            key_in = api_key if api_key == "__CLEAR__" else (api_key or "").strip()
+            if ep_in:
+                try:
+                    from .ocr_client import parse_ocr_config
+
+                    parsed = parse_ocr_config(ep_in, "" if key_in == "__CLEAR__" else key_in)
+                    ep_in = parsed.endpoint
+                    if key_in != "__CLEAR__" and parsed.api_key:
+                        key_in = parsed.api_key
+                except ValueError as exc:
+                    return _err(str(exc), code="INVALID_ENDPOINT")
+            return {
+                "ok": True,
+                **self._vault.save_ocr_config(
+                    endpoint=ep_in,
+                    api_key=key_in,
+                    auto_index=bool(auto_index),
+                ),
+            }
+
+        return self._safe_call(_run)
+
+    def _resolve_ocr_credentials(self, endpoint: str = "", api_key: str = "") -> tuple[str, str]:
+        with self._lock:
+            saved = self._vault.get_ocr_credentials() if self._vault.is_unlocked else {"endpoint": "", "apiKey": ""}
+        ep = (endpoint or "").strip() or saved["endpoint"]
+        key = (api_key or "").strip() or saved["apiKey"]
+        return ep, key
+
+    def ocr_ping(self, endpoint: str = "", api_key: str = "") -> dict[str, Any]:
+        try:
+            ep, key = self._resolve_ocr_credentials(endpoint, api_key)
+        except Exception as exc:
+            return _err(f"读取配置失败：{exc}", code="OCR_CONFIG_ERROR")
+        if not ep:
+            return _err("请先填写服务地址", code="OCR_NOT_CONFIGURED")
+
+        # Network I/O strictly outside self._lock
+        try:
+            from . import ocr_client
+
+            res = ocr_client.ocr_ping(ep, key)
+            if isinstance(res, dict):
+                return res
+            return _err("连接测试失败", code="OCR_ERROR")
+        except Exception as exc:
+            return _err(f"连接失败：{exc}", code="OCR_ERROR")
+
+    def _ocr_recognize_bytes_and_index(
+        self,
+        raw_bytes: bytes,
+        mime: str,
+        *,
+        note_id: str | None = None,
+        update_index: bool = False,
+        append: bool = True,
+    ) -> dict[str, Any]:
+        ep, key = self._resolve_ocr_credentials()
+        if not ep:
+            return _err("未配置文字识别服务", code="OCR_NOT_CONFIGURED")
+
+        # Network I/O strictly outside self._lock
+        try:
+            from . import ocr_client
+
+            res = ocr_client.ocr_recognize_bytes(raw_bytes, mime=mime, endpoint=ep, api_key=key)
+        except Exception as exc:
+            return _err(f"识别失败：{exc}", code="OCR_ERROR")
+
+        if not isinstance(res, dict) or not res.get("ok"):
+            return _err(
+                (res or {}).get("error") or "识别失败",
+                code=(res or {}).get("code") or "OCR_ERROR",
+            )
+
+        text = str(res.get("text") or "").strip()
+        updated = False
+        if update_index and note_id and text:
+            with self._lock:
+                if self._vault.is_unlocked and note_id in self._vault._index:
+                    idx_res = self._vault.update_note_ocr_text(note_id, text, append=append)
+                    updated = bool(idx_res.get("updated", False))
+
+        return {
+            "ok": True,
+            "text": text,
+            "elapsedMs": int(res.get("elapsedMs") or 0),
+            "updated": updated,
+        }
+
+    def ocr_recognize_asset(
+        self,
+        asset_id: str,
+        note_id: str | None = None,
+        update_index: bool = True,
+    ) -> dict[str, Any]:
+        # Read encrypted asset under lock, then release before network OCR call
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            try:
+                raw_bytes, mime = self._vault.get_asset_bytes(asset_id)
+            except FileNotFoundError:
+                return _err("找不到图片资源", code="NOT_FOUND")
+            except ValueError as exc:
+                return _err(str(exc), code="INVALID_ARGUMENT")
+            except Exception as exc:
+                return _err(f"读取图片失败：{exc}", code="INTERNAL_ERROR")
+
+        return self._ocr_recognize_bytes_and_index(
+            raw_bytes,
+            mime,
+            note_id=note_id,
+            update_index=bool(update_index),
+            append=True,
+        )
+
+    def ocr_recognize_data_url(
+        self,
+        data_url: str,
+        note_id: str | None = None,
+        update_index: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            note_type = (self._vault._index.get(note_id) or {}).get("type", "text") if note_id else "text"
+
+        try:
+            raw_bytes, mime = _decode_data_url(data_url)
+        except Exception as exc:
+            return _err(f"图片数据无效：{exc}", code="INVALID_ARGUMENT")
+
+        return self._ocr_recognize_bytes_and_index(
+            raw_bytes,
+            mime,
+            note_id=note_id,
+            update_index=bool(update_index),
+            append=(note_type == "text"),
+        )
+
+    # ---- LAN Discovery (lock-free network I/O) ----
 
     def scan_lan_topology(self, cidr: str | None = None) -> dict[str, Any]:
         try:
@@ -250,11 +444,12 @@ class RunNoteApi:
         except Exception as exc:
             return _err(f"扫描失败：{exc}", code="SCAN_ERROR")
 
-    # ---- v2: Multi-Device Encrypted Sync (synctool) ----
+    # ---- Multi-Device Encrypted Sync (synctool, lock-free I/O) ----
 
     def _run_sync(self, fn):
-        if not self._vault.is_unlocked:
-            return _err("请先解锁", code="VAULT_LOCKED")
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
         try:
             engine = self._get_sync_engine()
             res = fn(engine)
@@ -318,7 +513,7 @@ class RunNoteApi:
 
         return self._run_sync(_do)
 
-    # ---- v2: Tray & Global Quick Capture ----
+    # ---- Tray & Global Quick Capture ----
 
     def quick_capture(self, text: str = "", tags: list[str] | None = None) -> dict[str, Any]:
         with self._lock:

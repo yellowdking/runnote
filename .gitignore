@@ -4,8 +4,10 @@ dist/
 *.spec
 vendor/
 
-# Portable local user data
+# Portable local user data & bootstrap secrets
+RunNoteConfig/
 RunNoteData/
+ocr_bootstrap.json
 
 # Python caches & tests
 __pycache__/

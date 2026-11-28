@@ -1,9 +1,9 @@
 """Portable encrypted vault storage engine for 润记 (RunNote).
 
 Directory layout strictly beside the executable / project root:
-    RunNoteData/
+    RunNoteConfig/
     ├── vault.json                  # Manifest: version, vaultId, authMode, KDF params/salt, wrapped DEK
-    ├── config.enc                  # AES-256-GCM: theme, idleLockMin, notebooks, tray prefs, lastNoteId
+    ├── config.enc                  # AES-256-GCM: theme, idleLockMin, notebooks, tray/window/OCR prefs
     ├── index.enc                   # AES-256-GCM: note metadata + searchText + ocrText (RAM search)
     ├── sync_state.enc              # AES-256-GCM: encrypted synctool keystore/config archive
     ├── notes/<uuid>.rn             # Per-note AES-256-GCM encrypted envelope
@@ -73,6 +73,7 @@ VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology"}
 TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
 
 
 def utc_now_iso() -> str:
@@ -87,13 +88,41 @@ def resolve_app_dir() -> Path:
 
 
 def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
-    """Resolve the sibling RunNoteData directory (never %AppData%)."""
+    """Resolve the sibling RunNoteConfig directory (never %AppData%)."""
     if custom_dir:
         return Path(custom_dir).resolve()
     env_dir = os.environ.get("RUNNOTE_DATA_DIR")
     if env_dir:
         return Path(env_dir).resolve()
-    return resolve_app_dir() / "RunNoteData"
+    return resolve_app_dir() / "RunNoteConfig"
+
+
+def mask_secret_key(key: str) -> str:
+    clean = (key or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 10:
+        return "••••"
+    return f"{clean[:6]}…{clean[-4:]}"
+
+
+def _secure_delete_file(path: Path) -> None:
+    """Best-effort zero overwrite + fsync + unlink for sensitive bootstrap files."""
+    if not path.is_file():
+        return
+    try:
+        size = path.stat().st_size
+        if size > 0:
+            with open(path, "r+b") as f:
+                f.write(b"\x00" * size)
+                f.flush()
+                os.fsync(f.fileno())
+    except OSError:
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _strip_html(markup: str) -> str:
@@ -110,6 +139,22 @@ def _content_fingerprint(note: dict[str, Any]) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> None:
+    if isinstance(obj, str):
+        if len(obj) == 64 and obj in known_ids:
+            found.add(obj)
+        elif len(obj) >= 64:
+            for m in ASSET_HEX_RE.findall(obj):
+                if m in known_ids:
+                    found.add(m)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_asset_hashes(v, known_ids, found)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_asset_hashes(item, known_ids, found)
 
 
 def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
@@ -214,6 +259,13 @@ def default_config() -> dict[str, Any]:
         "lastNoteId": None,
         "minimizeToTray": False,
         "quickCaptureHotkey": "Ctrl+Alt+N",
+        "windowWidth": 1280,
+        "windowHeight": 820,
+        "ocr": {
+            "endpoint": "",
+            "apiKey": "",
+            "autoIndex": True,
+        },
     }
 
 
@@ -222,7 +274,7 @@ class VaultLockedError(Exception):
 
 
 class VaultManager:
-    """Manages the portable encrypted RunNoteData folder."""
+    """Manages the portable encrypted RunNoteConfig folder."""
 
     def __init__(
         self,
@@ -233,6 +285,10 @@ class VaultManager:
         history_max_per_note: int = HISTORY_MAX_PER_NOTE,
     ):
         self.data_dir = resolve_data_dir(data_dir)
+        self._migrate_legacy_data_dir()
+        # Ensure sibling RunNoteConfig/ exists immediately upon app startup
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
         self.notes_dir = self.data_dir / "notes"
         self.history_dir = self.data_dir / "history"
         self.assets_dir = self.data_dir / "assets"
@@ -241,6 +297,7 @@ class VaultManager:
         self.config_path = self.data_dir / "config.enc"
         self.index_path = self.data_dir / "index.enc"
         self.sync_state_path = self.data_dir / "sync_state.enc"
+        self.ocr_bootstrap_path = self.data_dir / "ocr_bootstrap.json"
 
         self._kdf_params = dict(kdf_params or DEFAULT_KDF_PARAMS)
         self._history_min_interval_sec = float(history_min_interval_sec)
@@ -251,7 +308,31 @@ class VaultManager:
         self._index: dict[str, dict[str, Any]] = {}
         self._last_snapshot_meta: dict[str, tuple[float, str]] = {}
 
+    def _migrate_legacy_data_dir(self) -> None:
+        """Seamlessly migrate legacy sibling RunNoteData -> RunNoteConfig on upgrade."""
+        if self.data_dir.name != "RunNoteConfig":
+            return
+        if (self.data_dir / "vault.json").is_file():
+            return
+        legacy_dir = self.data_dir.parent / "RunNoteData"
+        if not (legacy_dir / "vault.json").is_file():
+            return
+        try:
+            if not self.data_dir.exists():
+                shutil.move(str(legacy_dir), str(self.data_dir))
+                return
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            for item in list(legacy_dir.iterdir()):
+                dest = self.data_dir / item.name
+                if not dest.exists():
+                    shutil.move(str(item), str(dest))
+            if not any(legacy_dir.iterdir()):
+                legacy_dir.rmdir()
+        except OSError:
+            pass
+
     @property
+    #
     def is_unlocked(self) -> bool:
         return self._dek is not None
 
@@ -276,6 +357,33 @@ class VaultManager:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+
+    def _consume_ocr_bootstrap(self) -> bool:
+        """Import optional RunNoteConfig/ocr_bootstrap.json into encrypted config.enc and wipe it."""
+        if not self.ocr_bootstrap_path.is_file():
+            return False
+        imported = False
+        try:
+            raw = json.loads(self.ocr_bootstrap_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                endpoint = str(raw.get("endpoint") or "").strip()
+                api_key = str(raw.get("apiKey") or raw.get("api_key") or "").strip()
+                auto_index = bool(raw.get("autoIndex", True))
+                if endpoint or api_key:
+                    ocr_cfg = dict(self._config.get("ocr") or default_config()["ocr"])
+                    if endpoint:
+                        ocr_cfg["endpoint"] = endpoint
+                    if api_key:
+                        ocr_cfg["apiKey"] = api_key
+                    ocr_cfg["autoIndex"] = auto_index
+                    self._config["ocr"] = ocr_cfg
+                    self._persist_config()
+                    imported = True
+        except Exception:
+            pass
+        finally:
+            _secure_delete_file(self.ocr_bootstrap_path)
+        return imported
 
     def status(self) -> dict[str, Any]:
         manifest = self._manifest or self._read_manifest()
@@ -358,9 +466,10 @@ class VaultManager:
         self._config["lastNoteId"] = first_note_id
         self._persist_config()
         self._persist_index()
+        self._consume_ocr_bootstrap()
         return {
             "status": self.status(),
-            "config": copy.deepcopy(self._config),
+            "config": self.get_public_config(),
             "notes": self.list_notes(),
         }
 
@@ -405,7 +514,13 @@ class VaultManager:
                     file_id="config",
                 )
                 merged = default_config()
-                merged.update(loaded_cfg)
+                if isinstance(loaded_cfg, dict):
+                    loaded_ocr = loaded_cfg.get("ocr")
+                    merged.update(loaded_cfg)
+                    ocr_defaults = default_config()["ocr"]
+                    if isinstance(loaded_ocr, dict):
+                        ocr_defaults.update(loaded_ocr)
+                    merged["ocr"] = ocr_defaults
                 self._config = merged
             except VaultCorruptionError:
                 self._config = default_config()
@@ -413,6 +528,8 @@ class VaultManager:
         else:
             self._config = default_config()
             self._persist_config()
+
+        self._consume_ocr_bootstrap()
 
         self._index = {}
         rebuilt = False
@@ -438,7 +555,7 @@ class VaultManager:
 
         return {
             "status": self.status(),
-            "config": copy.deepcopy(self._config),
+            "config": self.get_public_config(),
             "notes": self.list_notes(),
         }
 
@@ -555,8 +672,60 @@ class VaultManager:
         atomic_write_bytes(self.index_path, blob)
 
     def get_config(self) -> dict[str, Any]:
+        """Return full internal config (including secret OCR key; backend use only)."""
         self._require_unlocked()
         return copy.deepcopy(self._config)
+
+    def get_public_config(self) -> dict[str, Any]:
+        """Return config sanitized for JS bridge (never exposes raw OCR secret key)."""
+        self._require_unlocked()
+        cfg = copy.deepcopy(self._config)
+        cfg["ocr"] = self.get_ocr_public_config()
+        return cfg
+
+    def get_ocr_credentials(self) -> dict[str, Any]:
+        self._require_unlocked()
+        ocr_cfg = self._config.get("ocr") or {}
+        return {
+            "endpoint": str(ocr_cfg.get("endpoint") or "").strip(),
+            "apiKey": str(ocr_cfg.get("apiKey") or "").strip(),
+            "autoIndex": bool(ocr_cfg.get("autoIndex", True)),
+        }
+
+    def get_ocr_public_config(self) -> dict[str, Any]:
+        creds = self.get_ocr_credentials()
+        has_key = bool(creds["apiKey"])
+        return {
+            "endpoint": creds["endpoint"],
+            "hasKey": has_key,
+            "maskedKey": mask_secret_key(creds["apiKey"]),
+            "autoIndex": creds["autoIndex"],
+            "configured": bool(creds["endpoint"]),
+        }
+
+    def save_ocr_config(
+        self,
+        endpoint: str = "",
+        api_key: str | None = "",
+        auto_index: bool = True,
+    ) -> dict[str, Any]:
+        self._require_unlocked()
+        current = self.get_ocr_credentials()
+        clean_ep = str(endpoint or "").strip().rstrip("/")
+        if api_key == "__CLEAR__":
+            new_key = ""
+        elif api_key is None or str(api_key).strip() == "":
+            new_key = current["apiKey"]
+        else:
+            new_key = str(api_key).strip()
+
+        self._config["ocr"] = {
+            "endpoint": clean_ep,
+            "apiKey": new_key,
+            "autoIndex": bool(auto_index),
+        }
+        self._persist_config()
+        return self.get_ocr_public_config()
 
     def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
         self._require_unlocked()
@@ -570,12 +739,22 @@ class VaultManager:
             "lastNoteId",
             "minimizeToTray",
             "quickCaptureHotkey",
+            "windowWidth",
+            "windowHeight",
         }
         for k, v in cfg.items():
             if k in allowed_keys:
                 self._config[k] = v
-        self._persist_config()
-        return copy.deepcopy(self._config)
+        if isinstance(cfg.get("ocr"), dict):
+            ocr_in = cfg["ocr"]
+            self.save_ocr_config(
+                endpoint=ocr_in.get("endpoint", self.get_ocr_credentials()["endpoint"]),
+                api_key=ocr_in.get("apiKey", ""),
+                auto_index=ocr_in.get("autoIndex", self.get_ocr_credentials()["autoIndex"]),
+            )
+        else:
+            self._persist_config()
+        return self.get_public_config()
 
     def _note_path(self, note_id: str) -> Path:
         if not SAFE_ID_RE.match(note_id):
@@ -734,7 +913,6 @@ class VaultManager:
         now_mono = time.monotonic()
         last = self._last_snapshot_meta.get(note_id)
         if last is None:
-            # Check latest persisted snapshot on disk if any
             hdir = self._note_history_dir(note_id)
             existing = sorted(hdir.glob("*.rnh"), key=lambda p: p.name, reverse=True) if hdir.is_dir() else []
             if existing:
@@ -819,7 +997,6 @@ class VaultManager:
         if not isinstance(target_note, dict):
             raise VaultCorruptionError("历史版本内容损坏")
 
-        # Always snapshot current state before restoring
         self._write_history_snapshot(current, label="恢复前", auto=True)
 
         restored = copy.deepcopy(current)
@@ -867,13 +1044,18 @@ class VaultManager:
 
         return now, public_summary(self._index[note_id])
 
-    def update_note_ocr(self, note_id: str, text: str, *, append: bool = False) -> bool:
+    def get_note_ocr_text(self, note_id: str) -> str:
+        self._require_unlocked()
+        entry = self._index.get(note_id)
+        return str(entry.get("ocrText", "")) if entry else ""
+
+    def update_note_ocr_text(self, note_id: str, ocr_text: str, append: bool = True) -> dict[str, Any]:
         """Persist OCR-extracted text inside encrypted index.enc for instant Ctrl+K search."""
         self._require_unlocked()
         entry = self._index.get(note_id)
         if entry is None:
-            return False
-        cleaned = WS_RE.sub(" ", (text or "")).strip()
+            raise FileNotFoundError("找不到该笔记")
+        cleaned = WS_RE.sub(" ", (ocr_text or "")).strip()
         if append and entry.get("ocrText"):
             if cleaned and cleaned not in entry["ocrText"]:
                 merged = f"{entry['ocrText']} {cleaned}".strip()
@@ -882,11 +1064,22 @@ class VaultManager:
         else:
             merged = cleaned
         merged = merged[:4000]
-        if merged == entry.get("ocrText", ""):
+        updated = merged != entry.get("ocrText", "")
+        if updated:
+            entry["ocrText"] = merged
+            self._persist_index()
+        return {
+            "updated": updated,
+            "ocrText": merged,
+            "summary": public_summary(entry),
+        }
+
+    def update_note_ocr(self, note_id: str, text: str, *, append: bool = False) -> bool:
+        """Backward-compatible wrapper around update_note_ocr_text."""
+        self._require_unlocked()
+        if note_id not in self._index:
             return False
-        entry["ocrText"] = merged
-        self._persist_index()
-        return True
+        return bool(self.update_note_ocr_text(note_id, text, append=append)["updated"])
 
     def delete_note(self, note_id: str, permanent: bool = False) -> None:
         self._require_unlocked()
@@ -1025,7 +1218,7 @@ class VaultManager:
             file_id="sync_state",
         )
 
-    # ---- Encrypted Assets ----
+    # ---- Encrypted Assets & Orphan GC ----
 
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
         dek = self._require_unlocked()
@@ -1045,7 +1238,7 @@ class VaultManager:
             atomic_write_bytes(asset_path, blob)
         return asset_id, detected_mime
 
-    def get_asset(self, asset_id: str) -> tuple[str, str]:
+    def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
         dek = self._require_unlocked()
         if not re.match(r"^[a-f0-9]{64}$", asset_id):
             raise ValueError("无效的资源 ID")
@@ -1059,8 +1252,66 @@ class VaultManager:
         meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
         raw_bytes = payload[4 + meta_len :]
         mime = meta.get("mime", "image/png")
+        return raw_bytes, mime
+
+    def get_asset(self, asset_id: str) -> tuple[str, str]:
+        raw_bytes, mime = self.get_asset_bytes(asset_id)
         data_url = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
         return data_url, mime
+
+    def prune_orphan_assets(self) -> int:
+        """Safely delete `.rna` assets unreferenced by ANY note (incl. trashed) or history snapshot."""
+        dek = self._require_unlocked()
+        if not self.assets_dir.is_dir():
+            return 0
+
+        asset_files = {
+            p.stem: p
+            for p in self.assets_dir.glob("*.rna")
+            if re.match(r"^[a-f0-9]{64}$", p.stem)
+        }
+        if not asset_files:
+            return 0
+
+        known_ids = set(asset_files.keys())
+        referenced: set[str] = set()
+
+        # Scan every note on disk (active + trashed)
+        if self.notes_dir.is_dir():
+            for p in self.notes_dir.glob("*.rn"):
+                try:
+                    note = decrypt_json(p.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=p.stem)
+                except VaultCorruptionError:
+                    # Abort GC rather than risk deleting an asset referenced by an unreadable file
+                    return 0
+                _collect_asset_hashes(note, known_ids, referenced)
+
+        # Scan every history snapshot on disk
+        if self.history_dir.is_dir():
+            for note_dir in self.history_dir.iterdir():
+                if not note_dir.is_dir() or not SAFE_ID_RE.match(note_dir.name):
+                    continue
+                for p in note_dir.glob("*.rnh"):
+                    try:
+                        rec = decrypt_json(
+                            p.read_bytes(),
+                            dek,
+                            expected_kind=KIND_HISTORY,
+                            file_id=f"hist:{note_dir.name}:{p.stem}",
+                        )
+                    except VaultCorruptionError:
+                        return 0
+                    _collect_asset_hashes(rec, known_ids, referenced)
+
+        removed = 0
+        for aid, path in asset_files.items():
+            if aid not in referenced:
+                try:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     def export_backup(self, dest_path: str | Path) -> int:
         """Package already-encrypted vault files into a .rnbak ZIP (zero plaintext)."""

@@ -1,4 +1,4 @@
-"""Build a standalone portable Windows package `dist/RunNote/RunNote.exe` via PyInstaller."""
+"""Build a single-file portable Windows executable `dist/RunNote.exe` via PyInstaller."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import urllib.request
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -22,6 +23,16 @@ ICON_PATH = BUILD_DIR / "runnote.ico"
 SYNCTOOL_REPO = "yellowdking/synctool"
 SYNCTOOL_FALLBACK_TAG = "v0.3.1"
 SYNCTOOL_ASSET_NAME = "synctool_windows_amd64.exe"
+
+EXCLUDED_STDLIB_MODULES = [
+    "tkinter",
+    "unittest",
+    "pydoc",
+    "doctest",
+    "sqlite3",
+    "xmlrpc",
+    "test",
+]
 
 
 def _make_png_rgba(size: int) -> bytes:
@@ -77,17 +88,25 @@ def _make_png_rgba(size: int) -> bytes:
     )
 
 
-def generate_ico(dest: Path) -> Path:
+def generate_ico(dest: Path, sizes: tuple[int, ...] = (16, 32, 48, 64, 256)) -> Path:
+    """Generate a crisp multi-resolution Windows .ico file (PNG-encoded ICO frames)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    png_data = _make_png_rgba(64)
-    header = struct.pack("<HHH", 0, 1, 1)
-    entry = struct.pack("<BBBBHHII", 64, 64, 0, 0, 1, 32, len(png_data), 6 + 16)
-    dest.write_bytes(header + entry + png_data)
+    images = [(sz, _make_png_rgba(sz)) for sz in sizes]
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries = bytearray()
+    blobs = bytearray()
+    for sz, png_data in images:
+        dim = 0 if sz >= 256 else sz
+        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_data), offset))
+        blobs.extend(png_data)
+        offset += len(png_data)
+    dest.write_bytes(header + bytes(entries) + bytes(blobs))
     return dest
 
 
 def _http_get_bytes(url: str, timeout: int = 30) -> bytes:
-    headers = {"User-Agent": "RunNote-Portable-Builder/1.0"}
+    headers = {"User-Agent": "RunNote-Portable-Builder/1.1"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and "github.com" in url:
         headers["Authorization"] = f"Bearer {token}"
@@ -183,13 +202,26 @@ def build() -> int:
                     extra_binaries.extend(["--add-binary", f"{candidate}{sep}."])
                     seen_names.add(candidate.name.lower())
 
+    # Bundle synctool.exe directly INSIDE the single-file executable under bin/
+    if synctool_bin and synctool_bin.is_file():
+        extra_binaries.extend(["--add-binary", f"{synctool_bin}{sep}bin"])
+
+    exclude_flags: list[str] = []
+    for mod in EXCLUDED_STDLIB_MODULES:
+        exclude_flags.extend(["--exclude-module", mod])
+
+    # Remove stale legacy onedir folder so dist/ contains clean single-file RunNote.exe
+    legacy_onedir = DIST_DIR / "RunNote"
+    if legacy_onedir.is_dir():
+        shutil.rmtree(legacy_onedir, ignore_errors=True)
+
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onedir",
+        "--onefile",
         "--windowed",
         "--name",
         "RunNote",
@@ -206,6 +238,7 @@ def build() -> int:
         "--add-data",
         f"{ico}{sep}.",
         *extra_binaries,
+        *exclude_flags,
         "--collect-all",
         "webview",
         "--collect-submodules",
@@ -220,6 +253,8 @@ def build() -> int:
         "runnote.tray",
         "--hidden-import",
         "runnote.sync_engine",
+        "--hidden-import",
+        "runnote.ocr_client",
         str(entry_script),
     ]
     print("Running:", " ".join(cmd))
@@ -227,21 +262,25 @@ def build() -> int:
     if proc.returncode != 0:
         return proc.returncode
 
-    dist_app_dir = DIST_DIR / "RunNote"
-    if synctool_bin and synctool_bin.is_file():
-        bin_dir = dist_app_dir / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(synctool_bin, bin_dir / "synctool.exe")
-        print(f"[OK] Bundled synctool.exe -> {bin_dir / 'synctool.exe'}")
+    # Ensure clean dist/ output (no stray RunNoteConfig or RunNoteData)
+    for stray in (DIST_DIR / "RunNoteConfig", DIST_DIR / "RunNoteData"):
+        if stray.exists():
+            shutil.rmtree(stray, ignore_errors=True)
 
-    # Ensure clean portable output (no stray test data)
-    stale_data = dist_app_dir / "RunNoteData"
-    if stale_data.exists():
-        shutil.rmtree(stale_data, ignore_errors=True)
+    exe_path = DIST_DIR / "RunNote.exe"
+    if not exe_path.is_file():
+        print(f"[ERROR] Expected single-file executable missing: {exe_path}", file=sys.stderr)
+        return 1
 
-    exe_path = dist_app_dir / "RunNote.exe"
-    print(f"\n[OK] Portable build ready: {exe_path}")
-    print("Copy the entire dist/RunNote/ folder anywhere; encrypted RunNoteData/ will live right beside RunNote.exe.")
+    # Also produce RunNote-windows-x64.zip containing the single RunNote.exe
+    zip_path = DIST_DIR / "RunNote-windows-x64.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(exe_path, arcname="RunNote.exe")
+
+    size_mb = exe_path.stat().st_size / (1024 * 1024)
+    print(f"\n[OK] Single-file portable build ready: {exe_path} ({size_mb:.2f} MiB)")
+    print(f"[OK] Portable ZIP ready: {zip_path}")
+    print("Run RunNote.exe anywhere; encrypted RunNoteConfig/ will auto-create right beside it.")
     return 0
 
 
