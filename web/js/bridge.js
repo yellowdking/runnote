@@ -61,6 +61,7 @@ const _fb = {
     sidebarCollapsed: false,
     minimizeToTray: false,
     quickCaptureHotkey: 'Ctrl+Alt+N',
+    ocr: { endpoint: '', apiKey: '', autoIndex: true },
     notebooks: [
       { id: 'nb-default', name: '默认笔记本', color: 'jade' },
       { id: 'nb-network', name: '网络架构', color: 'blue' },
@@ -99,7 +100,7 @@ function browserFallback(method, ...args) {
         exists: _fb.exists,
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
-        dataDir: '.\\RunNoteData (预览模式)',
+        dataDir: '.\\RunNoteConfig (预览模式)',
         appVersion: '1.0.0',
         isPortable: true,
       };
@@ -285,6 +286,22 @@ function browserFallback(method, ...args) {
       _fb.config.minimizeToTray = Boolean(args[0]);
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
+    case 'ocr_get_config': {
+      const o = _fb.config.ocr || { endpoint: '', apiKey: '', autoIndex: true };
+      return { ok: true, endpoint: o.endpoint || '', hasKey: Boolean(o.apiKey), maskedKey: o.apiKey ? '••••' : '', autoIndex: Boolean(o.autoIndex), configured: Boolean(o.endpoint) };
+    }
+    case 'ocr_save_config': {
+      const [ep = '', key = '', autoIdx = true] = args;
+      const cur = _fb.config.ocr || { endpoint: '', apiKey: '', autoIndex: true };
+      const nextKey = key === '__CLEAR__' ? '' : (key ? key : cur.apiKey);
+      _fb.config.ocr = { endpoint: ep.trim(), apiKey: nextKey, autoIndex: Boolean(autoIdx) };
+      return browserFallback('ocr_get_config');
+    }
+    case 'ocr_ping':
+      return { ok: false, error: '未配置识别服务' };
+    case 'ocr_recognize_asset':
+    case 'ocr_recognize_data_url':
+      return { ok: false, error: '未配置识别服务' };
     default:
       return { ok: false, error: `预览模式暂不支持 ${method}` };
   }
@@ -379,6 +396,16 @@ export const api = {
   quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),
   update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
     callPy('update_tray_settings', minimizeToTray, hotkey),
+
+  /* ---------- v1.1 文字识别 (OCR) ---------- */
+  ocr_get_config: () => callPy('ocr_get_config'),
+  ocr_save_config: (endpoint, apiKey = '', autoIndex = true) =>
+    callPy('ocr_save_config', endpoint, apiKey, autoIndex),
+  ocr_ping: (endpoint = '', apiKey = '') => callPy('ocr_ping', endpoint, apiKey),
+  ocr_recognize_asset: (assetId, noteId = null, updateIndex = true) =>
+    callPy('ocr_recognize_asset', assetId, noteId, updateIndex),
+  ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false) =>
+    callPy('ocr_recognize_data_url', dataUrl, noteId, updateIndex),
 };
 
 export default api;

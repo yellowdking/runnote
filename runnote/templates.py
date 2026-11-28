@@ -90,7 +90,7 @@ TEMPLATES: list[dict[str, Any]] = [
         "content": {
             "html": (
                 "<h1>润记</h1>"
-                "<p>支持图文、涂鸦、思维导图与网络拓扑，数据保存在同级 <code>RunNoteData</code> 目录中。</p>"
+                "<p>支持图文、涂鸦、思维导图与网络拓扑，数据保存在同级 <code>RunNoteConfig</code> 目录中。</p>"
                 "<h2>常用操作</h2>"
                 "<ul>"
                 "<li><strong>图文</strong>：支持 <code>#</code> 标题、<code>- [ ]</code> 待办、<code>Ctrl+V</code> 贴图及插入画板快照。</li>"

@@ -102,7 +102,7 @@ function markdownToHtml(md = '') {
   return out.join('');
 }
 
-/** 安全清洗 HTML（移除脚本与危险事件属性，并升级 checklist 模板为交互式圆角待办） */
+/** 安全清洗 HTML（移除脚本、外源内联样式与危险事件，保留图片包装属性并升级 checklist） */
 function sanitizeHtml(html = '') {
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
@@ -110,9 +110,16 @@ function sanitizeHtml(html = '') {
   tpl.content.querySelectorAll('*').forEach((el) => {
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || (name === 'href' && attr.value.trim().toLowerCase().startsWith('javascript:'))) {
+      if (
+        name.startsWith('on') ||
+        name === 'style' ||
+        (name === 'href' && attr.value.trim().toLowerCase().startsWith('javascript:'))
+      ) {
         el.removeAttribute(attr.name);
       }
+    }
+    if (el.classList?.contains('text-image-wrap')) {
+      el.setAttribute('contenteditable', 'false');
     }
   });
   // 将后端模板的 <ul class="checklist"><li data-checked="..."> 转为交互式圆角待办项
@@ -182,7 +189,7 @@ function domToMarkdown(rootEl, embeds = []) {
       }
     } else if (child.classList.contains('text-image-wrap')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
-      lines.push(`![加密图片](asset://${assetId})`);
+      lines.push(`![图片](asset://${assetId})`);
     } else {
       const text = serializeInline(child).trim();
       if (text) lines.push(text);
@@ -190,7 +197,7 @@ function domToMarkdown(rootEl, embeds = []) {
   }
 
   if (embeds && embeds.length) {
-    lines.push('', '---', '## 关联图示快照');
+    lines.push('', '---', '## 关联图示');
     for (const emb of embeds) {
       lines.push(`- [${emb.title || '未命名图示'}](runnote://note/${emb.sourceNoteId}) (${emb.type})`);
     }
@@ -244,10 +251,17 @@ export function createEditor(container, note, ctx) {
       </div>
       <div class="text-toolbar-group">
         <button class="text-tool-btn accent" data-cmd="embed" title="插入图示">${icons.ui('link', 14)}<span>插入图示</span></button>
+        <button class="text-tool-btn" data-cmd="ocr-file" title="识图">${icons.ui('scan', 14)}<span>识图</span></button>
       </div>
     </div>
     <span class="text-wordcount" id="te-wordcount">0 字</span>
   `;
+
+  const ocrFileInput = document.createElement('input');
+  ocrFileInput.type = 'file';
+  ocrFileInput.accept = 'image/*';
+  ocrFileInput.style.display = 'none';
+  wrap.appendChild(ocrFileInput);
 
   const scrollArea = document.createElement('div');
   scrollArea.className = 'text-editor-scroll';
@@ -283,7 +297,204 @@ export function createEditor(container, note, ctx) {
     <button class="text-tool-btn" data-cmd="todo" title="待办">${icons.ui('checklist', 13)}</button>
   `;
   wrap.appendChild(selPill);
+
+  // 图片悬停悬浮操作胶囊 (识图 / 放大)
+  const imgActionsPill = document.createElement('div');
+  imgActionsPill.className = 'text-image-actions hidden';
+  imgActionsPill.innerHTML = `
+    <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
+    <button type="button" class="text-tool-btn" data-img-act="zoom">${icons.ui('zoomIn', 13)}<span>放大</span></button>
+  `;
+  wrap.appendChild(imgActionsPill);
+
   container.appendChild(wrap);
+
+  let hoveredFigure = null;
+  let hideImgPillTimer = null;
+  let activeOcrCard = null;
+  let activeLightbox = null;
+
+  function closeOcrCard() {
+    if (activeOcrCard) {
+      activeOcrCard.remove();
+      activeOcrCard = null;
+    }
+  }
+
+  function closeLightbox() {
+    if (activeLightbox) {
+      activeLightbox.remove();
+      activeLightbox = null;
+    }
+  }
+
+  function openLightbox(src) {
+    if (!src) return;
+    closeLightbox();
+    const lb = document.createElement('div');
+    lb.className = 'lightbox-backdrop';
+    lb.innerHTML = `
+      <div class="lightbox-card">
+        <img src="${src}" alt="图片预览" />
+        <button type="button" class="icon-btn lightbox-close" title="关闭">${icons.ui('close', 16)}</button>
+      </div>
+    `;
+    lb.addEventListener('click', (e) => {
+      if (e.target === lb || e.target.closest('.lightbox-close')) closeLightbox();
+    });
+    document.body.appendChild(lb);
+    activeLightbox = lb;
+  }
+
+  function insertPlainTextParagraphsAfter(targetEl, text) {
+    const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim() !== '');
+    if (!lines.length) return;
+    let cursor = targetEl;
+    for (const line of lines) {
+      const p = document.createElement('p');
+      p.textContent = line;
+      cursor.after(p);
+      cursor = p;
+    }
+    emitChange();
+  }
+
+  function insertPlainTextAtCursor(text) {
+    const lines = String(text || '').split(/\r?\n/);
+    editable.focus();
+    const html = lines.map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`).join('');
+    document.execCommand('insertHTML', false, html);
+    emitChange();
+  }
+
+  function showOcrResultCard(anchorRect, { title = '识图结果', text = '', loading = false, targetFigure = null } = {}) {
+    closeOcrCard();
+    const card = document.createElement('div');
+    card.className = 'ocr-result-card';
+    card.innerHTML = `
+      <div class="ocr-result-head">
+        <span data-ocr-title>${escapeHtml(loading ? '识别中…' : title)}</span>
+        <button type="button" class="icon-btn" style="width:24px;height:24px;" data-ocr-act="close">${icons.ui('close', 14)}</button>
+      </div>
+      <textarea class="ocr-result-textarea" data-ocr-text placeholder="${loading ? '识别中…' : ''}">${escapeHtml(text)}</textarea>
+      <div class="ocr-result-footer">
+        <button type="button" class="btn btn-soft btn-sm" data-ocr-act="copy">复制</button>
+        <button type="button" class="btn btn-primary btn-sm" data-ocr-act="insert">${targetFigure ? '插入下方' : '插入'}</button>
+      </div>
+    `;
+    document.body.appendChild(card);
+    activeOcrCard = card;
+
+    const cw = card.offsetWidth || 340;
+    const ch = card.offsetHeight || 220;
+    const left = Math.max(14, Math.min(window.innerWidth - cw - 14, (anchorRect?.left ?? window.innerWidth / 2 - cw / 2)));
+    const top = Math.max(54, Math.min(window.innerHeight - ch - 14, (anchorRect?.bottom ?? 120) + 8));
+    card.style.left = `${left}px`;
+    card.style.top = `${top}px`;
+
+    card.addEventListener('click', async (e) => {
+      const act = e.target.closest('[data-ocr-act]')?.dataset.ocrAct;
+      if (!act) return;
+      const val = (card.querySelector('[data-ocr-text]')?.value || '').trim();
+      if (act === 'close') {
+        closeOcrCard();
+      } else if (act === 'copy') {
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          ctx.onNotify?.('已复制', 'info');
+        } catch {
+          ctx.onNotify?.('复制失败', 'warn');
+        }
+      } else if (act === 'insert') {
+        if (!val) return;
+        if (targetFigure && editable.contains(targetFigure)) {
+          insertPlainTextParagraphsAfter(targetFigure, val);
+        } else {
+          insertPlainTextAtCursor(val);
+        }
+        closeOcrCard();
+        ctx.onNotify?.('已插入文字', 'info');
+      }
+    });
+    return card;
+  }
+
+  async function runOcrOnFigure(fig) {
+    if (!fig) return;
+    const assetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
+    const imgSrc = fig.querySelector('img')?.getAttribute('src') || '';
+    const rect = fig.getBoundingClientRect();
+    const card = showOcrResultCard(rect, { loading: true, targetFigure: fig });
+    try {
+      let res;
+      if (assetId && ctx.api?.ocr_recognize_asset) {
+        res = await ctx.api.ocr_recognize_asset(assetId, note.id, true);
+      } else if (imgSrc && ctx.api?.ocr_recognize_data_url) {
+        res = await ctx.api.ocr_recognize_data_url(imgSrc, note.id, true);
+      } else {
+        res = { ok: false, error: '未配置识别服务' };
+      }
+      if (!activeOcrCard || activeOcrCard !== card) return;
+      const titleEl = card.querySelector('[data-ocr-title]');
+      const ta = card.querySelector('[data-ocr-text]');
+      if (!res?.ok) {
+        titleEl.textContent = '识别失败';
+        ta.value = res?.error || '识别失败';
+        ctx.onNotify?.(res?.error || '识别失败', 'error');
+      } else {
+        titleEl.textContent = '识图结果';
+        ta.value = res.text || '';
+        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
+      }
+    } catch {
+      if (activeOcrCard === card) {
+        card.querySelector('[data-ocr-title]').textContent = '识别失败';
+      }
+      ctx.onNotify?.('识别失败', 'error');
+    }
+  }
+
+  function showImgActionsFor(fig) {
+    if (!fig) return;
+    if (hideImgPillTimer) {
+      clearTimeout(hideImgPillTimer);
+      hideImgPillTimer = null;
+    }
+    hoveredFigure = fig;
+    const rect = fig.getBoundingClientRect();
+    imgActionsPill.classList.remove('hidden');
+    const pw = imgActionsPill.offsetWidth || 124;
+    const left = Math.max(12, Math.min(window.innerWidth - pw - 12, rect.right - pw - 10));
+    const top = Math.max(54, rect.top + 10);
+    imgActionsPill.style.left = `${left}px`;
+    imgActionsPill.style.top = `${top}px`;
+  }
+
+  function scheduleHideImgActions() {
+    if (hideImgPillTimer) clearTimeout(hideImgPillTimer);
+    hideImgPillTimer = setTimeout(() => {
+      imgActionsPill.classList.add('hidden');
+      hoveredFigure = null;
+    }, 180);
+  }
+
+  imgActionsPill.addEventListener('mouseenter', () => {
+    if (hideImgPillTimer) {
+      clearTimeout(hideImgPillTimer);
+      hideImgPillTimer = null;
+    }
+  });
+  imgActionsPill.addEventListener('mouseleave', scheduleHideImgActions);
+  imgActionsPill.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-img-act]')?.dataset.imgAct;
+    if (!act || !hoveredFigure) return;
+    if (act === 'zoom') {
+      openLightbox(hoveredFigure.querySelector('img')?.getAttribute('src'));
+    } else if (act === 'ocr') {
+      runOcrOnFigure(hoveredFigure);
+    }
+  });
 
   const wordCountEl = toolbar.querySelector('#te-wordcount');
 
@@ -292,7 +503,7 @@ export function createEditor(container, note, ctx) {
     wordCountEl.textContent = `${text.length} 字`;
   }
 
-  /** 将 DOM 中加密图片的瞬时 dataURL 替换为仅保留 data-asset-id 的轻量结构以便落盘 */
+  /** 将 DOM 中本地图片的瞬时 dataURL 替换为仅保留 data-asset-id 的轻量结构以便落盘 */
   function serializeCleanHtml() {
     const clone = editable.cloneNode(true);
     clone.querySelectorAll('.text-todo-item').forEach((item) => {
@@ -338,7 +549,7 @@ export function createEditor(container, note, ctx) {
     ctx.onChange(getContent());
   }
 
-  /** 恢复 DOM 中带有 data-asset-id 的本地加密图片 */
+  /** 恢复 DOM 中带有 data-asset-id 的本地图片 */
   async function hydrateImages() {
     const imgs = editable.querySelectorAll('img[data-asset-id]');
     for (const img of imgs) {
@@ -496,6 +707,10 @@ export function createEditor(container, note, ctx) {
       case 'todo':
         insertTodoAtCursor('');
         return;
+      case 'ocr-file':
+        ocrFileInput.value = '';
+        ocrFileInput.click();
+        return;
       case 'embed':
         if (typeof ctx.onRequestInsertEmbed === 'function') {
           ctx.onRequestInsertEmbed(async (embedMeta) => {
@@ -637,31 +852,106 @@ export function createEditor(container, note, ctx) {
     sel?.addRange(range);
   }
 
-  /** 粘贴图片加密保存至 assets/*.rna */
-  async function handlePaste(e) {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const item of items) {
-      if (item.type && item.type.startsWith('image/')) {
-        e.preventDefault();
-        const file = item.getAsFile();
-        if (!file) return;
-        const dataUrl = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        });
-        const assetRes = await ctx.onSaveAsset(dataUrl, item.type || 'image/png');
-        const assetId = assetRes?.assetId || '';
-        const html = `<figure class="text-image-wrap" contenteditable="false" data-asset-id="${escapeHtml(assetId)}"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="粘贴图片" /></figure><p><br></p>`;
-        document.execCommand('insertHTML', false, html);
-        emitChange();
-        ctx.onNotify?.('已插入图片', 'info');
-        return;
-      }
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function insertImageFile(file) {
+    if (!file || !file.type?.startsWith('image/')) return;
+    const dataUrl = await readFileAsDataUrl(file);
+    const assetRes = await ctx.onSaveAsset(dataUrl, file.type || 'image/png');
+    const assetId = assetRes?.assetId || '';
+    const html = `<figure class="text-image-wrap" contenteditable="false" data-asset-id="${escapeHtml(assetId)}"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
+    editable.focus();
+    document.execCommand('insertHTML', false, html);
+    emitChange();
+    ctx.onNotify?.('已插入图片', 'info');
+    if (assetId && ctx.ocrAutoIndex?.() && ctx.api?.ocr_recognize_asset) {
+      ctx.api.ocr_recognize_asset(assetId, note.id, true).catch(() => {});
     }
   }
+
+  ocrFileInput.addEventListener('change', async () => {
+    const file = ocrFileInput.files?.[0];
+    if (!file) return;
+    const dataUrl = await readFileAsDataUrl(file);
+    const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
+    const card = showOcrResultCard(btnRect, { loading: true });
+    try {
+      const res = ctx.api?.ocr_recognize_data_url
+        ? await ctx.api.ocr_recognize_data_url(dataUrl, note.id, true)
+        : { ok: false, error: '未配置识别服务' };
+      if (!activeOcrCard || activeOcrCard !== card) return;
+      const titleEl = card.querySelector('[data-ocr-title]');
+      const ta = card.querySelector('[data-ocr-text]');
+      if (!res?.ok) {
+        titleEl.textContent = '识别失败';
+        ta.value = res?.error || '识别失败';
+        ctx.onNotify?.(res?.error || '识别失败', 'error');
+      } else {
+        titleEl.textContent = '识图结果';
+        ta.value = res.text || '';
+        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
+      }
+    } catch {
+      if (activeOcrCard === card) card.querySelector('[data-ocr-title]').textContent = '识别失败';
+      ctx.onNotify?.('识别失败', 'error');
+    }
+  });
+
+  /** 粘贴图片保存至本地资源；粘贴外部网页文本自动去杂乱样式 */
+  async function handlePaste(e) {
+    const items = e.clipboardData?.items;
+    if (items) {
+      for (const item of items) {
+        if (item.type && item.type.startsWith('image/')) {
+          e.preventDefault();
+          const file = item.getAsFile();
+          if (file) await insertImageFile(file);
+          return;
+        }
+      }
+    }
+    const plain = e.clipboardData?.getData('text/plain');
+    if (typeof plain === 'string') {
+      e.preventDefault();
+      document.execCommand('insertText', false, plain);
+      emitChange();
+    }
+  }
+
+  let dragDepth = 0;
+  const hasDraggedFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  const onDragEnter = (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    wrap.classList.add('is-dragover');
+  };
+  const onDragOver = (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+  };
+  const onDragLeave = (e) => {
+    if (!hasDraggedFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) wrap.classList.remove('is-dragover');
+  };
+  const onDrop = async (e) => {
+    dragDepth = 0;
+    wrap.classList.remove('is-dragover');
+    const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type?.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    for (const file of files) {
+      await insertImageFile(file);
+    }
+  };
 
   function updateSelectionPill() {
     const sel = window.getSelection();
@@ -697,6 +987,26 @@ export function createEditor(container, note, ctx) {
       const item = cb.closest('.text-todo-item');
       item?.classList.toggle('done', cb.checked);
       emitChange();
+      return;
+    }
+    const img = e.target.closest('.text-image-wrap img');
+    if (img) {
+      openLightbox(img.getAttribute('src'));
+    }
+  };
+
+  const onEditableMouseOver = (e) => {
+    const fig = e.target.closest('.text-image-wrap');
+    if (fig) showImgActionsFor(fig);
+  };
+  const onEditableMouseOut = (e) => {
+    const fig = e.target.closest('.text-image-wrap');
+    if (fig && !fig.contains(e.relatedTarget)) scheduleHideImgActions();
+  };
+  const onDocKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      closeLightbox();
+      closeOcrCard();
     }
   };
 
@@ -706,9 +1016,19 @@ export function createEditor(container, note, ctx) {
   editable.addEventListener('keydown', handleMarkdownShortcuts);
   editable.addEventListener('paste', handlePaste);
   editable.addEventListener('click', onEditableClick);
+  editable.addEventListener('mouseover', onEditableMouseOver);
+  editable.addEventListener('mouseout', onEditableMouseOut);
   editable.addEventListener('input', onInput);
+  wrap.addEventListener('dragenter', onDragEnter);
+  wrap.addEventListener('dragover', onDragOver);
+  wrap.addEventListener('dragleave', onDragLeave);
+  wrap.addEventListener('drop', onDrop);
   document.addEventListener('selectionchange', onSelectionChange);
-  scrollArea.addEventListener('scroll', hideSelectionPill);
+  document.addEventListener('keydown', onDocKeyDown);
+  scrollArea.addEventListener('scroll', () => {
+    hideSelectionPill();
+    imgActionsPill.classList.add('hidden');
+  });
 
   function restoreSnapshot(snapStr) {
     if (!snapStr) return;
@@ -811,11 +1131,20 @@ export function createEditor(container, note, ctx) {
     undo,
     redo,
     destroy() {
+      closeOcrCard();
+      closeLightbox();
       document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('keydown', onDocKeyDown);
       editable.removeEventListener('keydown', handleMarkdownShortcuts);
       editable.removeEventListener('paste', handlePaste);
       editable.removeEventListener('click', onEditableClick);
+      editable.removeEventListener('mouseover', onEditableMouseOver);
+      editable.removeEventListener('mouseout', onEditableMouseOut);
       editable.removeEventListener('input', onInput);
+      wrap.removeEventListener('dragenter', onDragEnter);
+      wrap.removeEventListener('dragover', onDragOver);
+      wrap.removeEventListener('dragleave', onDragLeave);
+      wrap.removeEventListener('drop', onDrop);
       container.innerHTML = '';
     },
   };

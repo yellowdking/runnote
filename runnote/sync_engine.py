@@ -576,6 +576,10 @@ def find_synctool_binary(custom_path: str | Path | None = None) -> Path | None:
     if env_bin:
         candidates.append(Path(env_bin))
 
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "bin" / exe_name)
+
     root = _app_root_dir()
     candidates.extend(
         [
@@ -1371,6 +1375,15 @@ class SyncEngine:
             file_specs.append((apath, "asset"))
             asset_metas.append({"assetId": aid, "mime": mime or "application/octet-stream", "fileName": fname})
 
+        ocr_text = ""
+        if hasattr(self._vault, "get_note_ocr_text"):
+            try:
+                ocr_text = str(self._vault.get_note_ocr_text(note_id) or "")
+            except Exception:
+                ocr_text = ""
+        elif hasattr(self._vault, "_index") and isinstance(self._vault._index, dict):
+            ocr_text = str((self._vault._index.get(note_id) or {}).get("ocrText") or "")
+
         inline_meta = {
             "format": 1,
             "noteId": str(note.get("id") or ""),
@@ -1379,6 +1392,7 @@ class SyncEngine:
             "updatedAt": str(note.get("updatedAt") or ""),
             "assetCount": len(asset_metas),
             "assets": asset_metas,
+            "ocrText": ocr_text[:4000],
         }
         meta_file = stage_dir / "meta.json"
         meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -1462,6 +1476,16 @@ class SyncEngine:
         else:
             _, summary = self._vault.create_note(note_payload)
             imported_item = {"id": summary["id"], "title": summary["title"], "type": summary["type"]}
+
+        imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
+        if imported_ocr:
+            try:
+                if hasattr(self._vault, "update_note_ocr_text"):
+                    self._vault.update_note_ocr_text(imported_item["id"], imported_ocr, append=False)
+                elif hasattr(self._vault, "update_note_ocr"):
+                    self._vault.update_note_ocr(imported_item["id"], imported_ocr, append=False)
+            except Exception:
+                pass
         return [imported_item]
 
     # ---- Send & Receive ----

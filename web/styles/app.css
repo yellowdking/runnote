@@ -1832,3 +1832,28 @@ body {
 .run-switch input:checked + .run-switch-track::after {
   transform: translateX(18px);
 }
+
+/* 速记识别状态胶囊 & 设置行内连通状态 */
+.qc-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ocr-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ocr-status-inline.ok { color: var(--success); }
+.ocr-status-inline.err { color: var(--danger); }
