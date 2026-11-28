@@ -1,0 +1,522 @@
+"""JS-to-Python API bridge exposed via `window.pywebview.api`."""
+
+from __future__ import annotations
+
+import base64
+import html as html_lib
+import os
+import subprocess
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from .crypto import VaultAuthError, VaultCorruptionError
+from .templates import get_template_list
+from .vault import VaultLockedError, VaultManager
+from .win_dwm import apply_window_theme, get_webview_hwnd
+
+SYNC_STATE_MAP = {
+    "waiting": "pending",
+    "pending": "pending",
+    "awaiting_sas": "sas_required",
+    "sas_required": "sas_required",
+    "paired": "completed",
+    "sent": "completed",
+    "completed": "completed",
+    "failed": "failed",
+    "cancelled": "cancelled",
+}
+
+
+def _err(message: str, code: str | None = None, **extra: Any) -> dict[str, Any]:
+    res: dict[str, Any] = {"ok": False, "error": message}
+    if code:
+        res["code"] = code
+    res.update(extra)
+    return res
+
+
+def _normalize_sync_state(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    raw_state = out.get("state")
+    if isinstance(raw_state, str) and raw_state in SYNC_STATE_MAP:
+        out["state"] = SYNC_STATE_MAP[raw_state]
+    if "device" in out and isinstance(out["device"], dict) and not out.get("peerLabel"):
+        lbl = out["device"].get("label")
+        if lbl:
+            out["peerLabel"] = lbl
+    return out
+
+
+class RunNoteApi:
+    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v2 engines."""
+
+    def __init__(
+        self,
+        vault: VaultManager,
+        *,
+        on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
+    ):
+        self._vault = vault
+        self._lock = threading.RLock()
+        self._window: Any = None
+        self._current_theme: str = "light"
+        self._on_tray_settings = on_tray_settings
+        self._sync_engine: Any = None
+
+    def attach_window(self, window: Any) -> None:
+        self._window = window
+
+    def set_tray_callback(self, cb: Callable[[bool, str], dict[str, Any] | None] | None) -> None:
+        self._on_tray_settings = cb
+
+    def _get_sync_engine(self):
+        if self._sync_engine is None:
+            from .sync_engine import SyncEngine
+
+            self._sync_engine = SyncEngine(self._vault)
+        return self._sync_engine
+
+    def shutdown(self) -> None:
+        if self._sync_engine is not None:
+            try:
+                self._sync_engine.close()
+            except Exception:
+                pass
+
+    def _safe_call(self, fn):
+        try:
+            with self._lock:
+                return fn()
+        except VaultAuthError as exc:
+            return _err(str(exc), code="WRONG_PASSWORD")
+        except VaultLockedError as exc:
+            return _err(str(exc), code="VAULT_LOCKED")
+        except PermissionError as exc:
+            return _err(str(exc), code="NO_PASSWORD_SET")
+        except VaultCorruptionError as exc:
+            return _err(str(exc), code="CORRUPT_DATA")
+        except FileNotFoundError as exc:
+            return _err(str(exc), code="NOT_FOUND")
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_ARGUMENT")
+        except Exception as exc:
+            return _err(f"操作失败：{exc}", code="INTERNAL_ERROR")
+
+    def _apply_tray_from_config(self, cfg: dict[str, Any]) -> None:
+        if self._on_tray_settings and isinstance(cfg, dict):
+            try:
+                self._on_tray_settings(
+                    bool(cfg.get("minimizeToTray", False)),
+                    str(cfg.get("quickCaptureHotkey") or "Ctrl+Alt+N"),
+                )
+            except Exception:
+                pass
+
+    # ---- Vault & Auth ----
+
+    def get_vault_status(self) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, **self._vault.status()})
+
+    def init_vault(self, mode: str = "password", password: str = "") -> dict[str, Any]:
+        def _run():
+            data = self._vault.init_vault(mode=mode, password=password or "")
+            self._apply_tray_from_config(data.get("config", {}))
+            return {"ok": True, **data}
+
+        return self._safe_call(_run)
+
+    def unlock_vault(self, password: str = "") -> dict[str, Any]:
+        def _run():
+            data = self._vault.unlock(password=password or "")
+            cfg = data.get("config", {})
+            theme = cfg.get("theme", "light")
+            self._apply_theme_internal(theme)
+            self._apply_tray_from_config(cfg)
+            return {"ok": True, **data}
+
+        return self._safe_call(_run)
+
+    def lock_vault(self) -> dict[str, Any]:
+        def _run():
+            if self._sync_engine is not None:
+                try:
+                    self._sync_engine.lock()
+                except Exception:
+                    pass
+            return {"ok": True, "status": self._vault.lock()}
+
+        return self._safe_call(_run)
+
+    def set_or_change_password(self, current_password: str = "", new_password: str = "") -> dict[str, Any]:
+        return self._safe_call(
+            lambda: {
+                "ok": True,
+                "status": self._vault.set_or_change_password(current_password or "", new_password or ""),
+            }
+        )
+
+    # ---- Config ----
+
+    def get_config(self) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "config": self._vault.get_config()})
+
+    def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        def _run():
+            saved = self._vault.save_config(cfg)
+            if isinstance(cfg, dict):
+                if "theme" in cfg:
+                    self._apply_theme_internal(cfg["theme"])
+                if "minimizeToTray" in cfg or "quickCaptureHotkey" in cfg:
+                    self._apply_tray_from_config(saved)
+            return {"ok": True, "config": saved}
+
+        return self._safe_call(_run)
+
+    # ---- Notes & Search ----
+
+    def list_notes(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "notes": self._vault.list_notes(filters)})
+
+    def get_note(self, note_id: str) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "note": self._vault.get_note(note_id)})
+
+    def create_note(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        def _run():
+            note, summary = self._vault.create_note(payload or {})
+            return {"ok": True, "note": note, "summary": summary}
+
+        return self._safe_call(_run)
+
+    def save_note(self, note: dict[str, Any]) -> dict[str, Any]:
+        def _run():
+            updated_at, summary = self._vault.save_note(note)
+            return {"ok": True, "updatedAt": updated_at, "summary": summary}
+
+        return self._safe_call(_run)
+
+    def delete_note(self, note_id: str, permanent: bool = False) -> dict[str, Any]:
+        def _run():
+            self._vault.delete_note(note_id, permanent=bool(permanent))
+            return {"ok": True}
+
+        return self._safe_call(_run)
+
+    def restore_note(self, note_id: str) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "summary": self._vault.restore_note(note_id)})
+
+    def duplicate_note(self, note_id: str) -> dict[str, Any]:
+        def _run():
+            note, summary = self._vault.duplicate_note(note_id)
+            return {"ok": True, "note": note, "summary": summary}
+
+        return self._safe_call(_run)
+
+    def search_notes(self, query: str = "") -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "results": self._vault.search_notes(query or "")})
+
+    # ---- v2: Version History ----
+
+    def list_note_history(self, note_id: str) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "versions": self._vault.list_note_history(note_id)})
+
+    def get_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "version": self._vault.get_note_version(note_id, version_id)})
+
+    def create_note_snapshot(self, note_id: str, label: str = "") -> dict[str, Any]:
+        return self._safe_call(
+            lambda: {"ok": True, "version": self._vault.create_note_snapshot(note_id, label=label or "")}
+        )
+
+    def restore_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
+        def _run():
+            note, summary = self._vault.restore_note_version(note_id, version_id)
+            return {"ok": True, "note": note, "summary": summary}
+
+        return self._safe_call(_run)
+
+    # ---- v2: LAN Discovery ----
+
+    def scan_lan_topology(self, cidr: str | None = None) -> dict[str, Any]:
+        try:
+            from .lan_scan import scan_lan_topology as _scan_lan
+
+            clean_cidr = (cidr or "").strip() or None
+            return _scan_lan(cidr=clean_cidr)
+        except Exception as exc:
+            return _err(f"扫描失败：{exc}", code="SCAN_ERROR")
+
+    # ---- v2: Multi-Device Encrypted Sync (synctool) ----
+
+    def _run_sync(self, fn):
+        if not self._vault.is_unlocked:
+            return _err("请先解锁", code="VAULT_LOCKED")
+        try:
+            engine = self._get_sync_engine()
+            res = fn(engine)
+            if isinstance(res, dict):
+                return _normalize_sync_state(res)
+            return {"ok": True, "result": res}
+        except Exception as exc:
+            return _err(f"同步失败：{exc}", code="SYNC_ERROR")
+
+    def sync_get_status(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.get_status())
+
+    def sync_configure_relay(self, uri: str = "", label: str = "润记 Windows") -> dict[str, Any]:
+        def _do(e):
+            res = e.configure_relay(uri or "", device_label=label or "润记 Windows")
+            if res.get("ok") and "status" not in res:
+                res["status"] = e.get_status()
+            return res
+
+        return self._run_sync(_do)
+
+    def sync_ping(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.ping())
+
+    def sync_pair_offer(self, mode: str = "qr") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.pair_offer(mode=mode or "qr"))
+
+    def sync_pair_accept(self, uri_or_code: str = "", label: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.pair_accept(uri_or_code or "", label=(label or "").strip() or None))
+
+    def sync_pair_poll(self, session_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.pair_poll(session_id or ""))
+
+    def sync_confirm_sas(self, session_id: str = "", sas: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.pair_confirm_sas(session_id or "", sas or ""))
+
+    def sync_pair_cancel(self, session_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.pair_cancel(session_id or ""))
+
+    def sync_list_devices(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.list_devices())
+
+    def sync_revoke_device(self, device_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.revoke_device(device_id or ""))
+
+    def sync_send_note(self, device_id: str = "", note_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.send_note(device_id or "", note_id or ""))
+
+    def sync_send_oneshot(self, note_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.send_oneshot(note_id or ""))
+
+    def sync_list_inbox(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.list_inbox())
+
+    def sync_pull_inbox(self, item_id: str | None = None) -> dict[str, Any]:
+        def _do(e):
+            res = e.pull_inbox(item_id=item_id or None)
+            if res.get("ok") and "count" not in res:
+                res["count"] = len(res.get("imported") or [])
+            return res
+
+        return self._run_sync(_do)
+
+    # ---- v2: Tray & Global Quick Capture ----
+
+    def quick_capture(self, text: str = "", tags: list[str] | None = None) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="LOCKED")
+            raw = (text or "").strip()
+            if not raw:
+                return _err("请输入内容", code="INVALID_ARGUMENT")
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            title = (lines[0][:36] if lines else "速记") or "速记"
+            body_html = "".join(f"<p>{html_lib.escape(ln)}</p>" for ln in raw.splitlines() if ln.strip()) or "<p></p>"
+            cfg = self._vault.get_config()
+            nbs = cfg.get("notebooks") or []
+            default_nb = nbs[0]["id"] if nbs else None
+            clean_tags = [str(t).lstrip("#").strip() for t in (tags or []) if str(t).lstrip("#").strip()]
+            if "速记" not in clean_tags:
+                clean_tags.append("速记")
+            note, summary = self._vault.create_note(
+                {
+                    "type": "text",
+                    "title": title,
+                    "notebookId": default_nb,
+                    "tags": clean_tags,
+                    "content": {"html": body_html, "embeds": []},
+                }
+            )
+            return {"ok": True, "note": note, "summary": summary}
+
+    def update_tray_settings(self, minimize_to_tray: bool = False, hotkey: str = "Ctrl+Alt+N") -> dict[str, Any]:
+        def _run():
+            clean_min = bool(minimize_to_tray)
+            clean_hk = (hotkey or "Ctrl+Alt+N").strip() or "Ctrl+Alt+N"
+            if self._on_tray_settings:
+                res = self._on_tray_settings(clean_min, clean_hk)
+                if isinstance(res, dict) and not res.get("ok", True):
+                    return _err(res.get("error") or "快捷键设置失败", code="HOTKEY_ERROR")
+            saved = self._vault.save_config(
+                {
+                    "minimizeToTray": clean_min,
+                    "quickCaptureHotkey": clean_hk,
+                }
+            )
+            return {
+                "ok": True,
+                "minimizeToTray": bool(saved.get("minimizeToTray", clean_min)),
+                "quickCaptureHotkey": str(saved.get("quickCaptureHotkey", clean_hk)),
+            }
+
+        return self._safe_call(_run)
+
+    # ---- Templates ----
+
+    def get_templates(self) -> dict[str, Any]:
+        return {"ok": True, "templates": get_template_list()}
+
+    def create_from_template(self, template_id: str, notebook_id: str | None = None) -> dict[str, Any]:
+        def _run():
+            note, summary = self._vault.create_from_template(template_id, notebook_id=notebook_id)
+            return {"ok": True, "note": note, "summary": summary}
+
+        return self._safe_call(_run)
+
+    # ---- Encrypted Assets ----
+
+    def save_asset(self, data_url: str, mime: str = "image/png") -> dict[str, Any]:
+        def _run():
+            asset_id, detected_mime = self._vault.save_asset(data_url, mime=mime or "image/png")
+            return {"ok": True, "assetId": asset_id, "mime": detected_mime}
+
+        return self._safe_call(_run)
+
+    def get_asset(self, asset_id: str) -> dict[str, Any]:
+        def _run():
+            data_url, mime = self._vault.get_asset(asset_id)
+            return {"ok": True, "assetId": asset_id, "dataUrl": data_url, "mime": mime}
+
+        return self._safe_call(_run)
+
+    # ---- Export, Backup & OS ----
+
+    def _pick_save_path(self, default_name: str, file_types: tuple[str, ...]) -> str | None:
+        if self._window is None:
+            return None
+        import webview
+
+        dialog_type = getattr(webview.FileDialog, "SAVE", getattr(webview, "SAVE_DIALOG", 30))
+        res = self._window.create_file_dialog(
+            dialog_type,
+            save_filename=default_name,
+            file_types=file_types,
+        )
+        if not res:
+            return None
+        if isinstance(res, (list, tuple)):
+            return str(res[0]) if res else None
+        return str(res)
+
+    def _pick_open_path(self, file_types: tuple[str, ...]) -> str | None:
+        if self._window is None:
+            return None
+        import webview
+
+        dialog_type = getattr(webview.FileDialog, "OPEN", getattr(webview, "OPEN_DIALOG", 10))
+        res = self._window.create_file_dialog(
+            dialog_type,
+            allow_multiple=False,
+            file_types=file_types,
+        )
+        if not res:
+            return None
+        if isinstance(res, (list, tuple)):
+            return str(res[0]) if res else None
+        return str(res)
+
+    def export_file(
+        self,
+        default_name: str,
+        content_or_data_url: str,
+        is_base64: bool = False,
+    ) -> dict[str, Any]:
+        def _run():
+            ext = Path(default_name).suffix.lower()
+            if ext == ".png":
+                ftypes = ("PNG 图片 (*.png)", "所有文件 (*.*)")
+            elif ext == ".svg":
+                ftypes = ("SVG 矢量图 (*.svg)", "所有文件 (*.*)")
+            elif ext == ".md":
+                ftypes = ("Markdown 文档 (*.md)", "所有文件 (*.*)")
+            else:
+                ftypes = ("所有文件 (*.*)",)
+
+            chosen = self._pick_save_path(default_name, ftypes)
+            if not chosen:
+                return _err("已取消导出", code="CANCELLED", cancelled=True)
+
+            target = Path(chosen)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if is_base64 or content_or_data_url.startswith("data:"):
+                b64_part = content_or_data_url
+                if b64_part.startswith("data:"):
+                    _, _, b64_part = b64_part.partition(",")
+                target.write_bytes(base64.b64decode(b64_part))
+            else:
+                target.write_text(content_or_data_url, encoding="utf-8")
+            return {"ok": True, "path": str(target)}
+
+        return self._safe_call(_run)
+
+    def export_backup(self) -> dict[str, Any]:
+        def _run():
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            chosen = self._pick_save_path(
+                f"RunNote_Backup_{ts}.rnbak",
+                ("润记加密备份 (*.rnbak)", "所有文件 (*.*)"),
+            )
+            if not chosen:
+                return _err("已取消备份", code="CANCELLED", cancelled=True)
+            count = self._vault.export_backup(chosen)
+            return {"ok": True, "path": chosen, "fileCount": count}
+
+        return self._safe_call(_run)
+
+    def restore_backup(self) -> dict[str, Any]:
+        def _run():
+            chosen = self._pick_open_path(("润记加密备份 (*.rnbak)", "所有文件 (*.*)"))
+            if not chosen:
+                return _err("已取消恢复", code="CANCELLED", cancelled=True)
+            if self._sync_engine is not None:
+                try:
+                    self._sync_engine.lock()
+                except Exception:
+                    pass
+            res = self._vault.restore_backup(chosen)
+            return {"ok": True, **res}
+
+        return self._safe_call(_run)
+
+    def open_data_dir(self) -> dict[str, Any]:
+        def _run():
+            path = self._vault.data_dir
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+            return {"ok": True, "path": str(path)}
+
+        return self._safe_call(_run)
+
+    def _apply_theme_internal(self, theme: str) -> None:
+        self._current_theme = "dark" if theme == "dark" else "light"
+        hwnd = get_webview_hwnd(self._window)
+        if hwnd:
+            apply_window_theme(hwnd, self._current_theme)
+
+    def set_window_theme(self, theme: str = "light") -> dict[str, Any]:
+        def _run():
+            self._apply_theme_internal(theme)
+            return {"ok": True, "theme": self._current_theme}
+
+        return self._safe_call(_run)

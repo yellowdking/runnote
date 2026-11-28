@@ -1,0 +1,23 @@
+# Build & packaging outputs
+build/
+dist/
+*.spec
+vendor/
+
+# Portable local user data
+RunNoteData/
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & editor settings
+.venv/
+venv/
+.idea/
+.vscode/
+*.log
