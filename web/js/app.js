@@ -35,6 +35,7 @@ const state = {
   pendingSave: false,
   historyOpen: false,
   pendingQuickCapture: false,
+  ocrConfig: { endpoint: '', hasKey: false, maskedKey: '', autoIndex: true, configured: false },
   activeModalCleanup: null,
   lastActivityTs: Date.now(),
   idleInterval: null,
@@ -345,6 +346,16 @@ async function enterWorkspace(bundle) {
   if (tplRes.ok && Array.isArray(tplRes.templates)) {
     state.templates = tplRes.templates;
   }
+  const ocrRes = await api.ocr_get_config();
+  if (ocrRes.ok) {
+    state.ocrConfig = {
+      endpoint: ocrRes.endpoint || '',
+      hasKey: Boolean(ocrRes.hasKey),
+      maskedKey: ocrRes.maskedKey || '',
+      autoIndex: ocrRes.autoIndex !== false,
+      configured: Boolean(ocrRes.configured || ocrRes.endpoint),
+    };
+  }
 
   await refreshNoteList();
   renderNavSection();
@@ -602,6 +613,26 @@ function buildEditorContext() {
     },
     async getAssetUrl(assetId) {
       return await api.getAssetUrl(assetId);
+    },
+    ocrAutoIndex() {
+      return Boolean(state.ocrConfig?.configured && state.ocrConfig?.autoIndex);
+    },
+    async onCreateTextFromOcr(title, text) {
+      const paras = String(text || '')
+        .split(/\r?\n/)
+        .map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`)
+        .join('');
+      const res = await api.create_note({
+        type: 'text',
+        title: title || '识字笔记',
+        notebookId: state.activeNote?.notebookId || state.config.notebooks[0]?.id || 'nb-default',
+        content: { html: paras || '<p><br></p>', embeds: [] },
+      });
+      if (res.ok && res.note) {
+        await refreshNoteList();
+        await openNoteById(res.note.id);
+        notify('已新建图文', 'info');
+      }
     },
   };
 }
@@ -1094,6 +1125,31 @@ function openSettingsModal(focusPassword = false) {
         </div>
 
         <div class="setting-group">
+          <div class="setting-group-title">${icons.ui('scan', 15)}<span>文字识别</span></div>
+          <div style="display:flex;flex-direction:column;gap:9px;">
+            <input id="set-ocr-endpoint" class="run-input" type="text" placeholder="服务地址 (http://...)" value="${escapeHtml(state.ocrConfig?.endpoint || '')}" autocomplete="off" />
+            <div class="input-eye-wrap">
+              <input id="set-ocr-key" class="run-input" type="password" placeholder="${state.ocrConfig?.hasKey ? '密钥已保存（留空不变）' : '密钥'}" autocomplete="off" />
+              <button type="button" class="input-eye-btn" data-toggle-eye="set-ocr-key" title="显示/隐藏">${icons.ui('eye', 16)}</button>
+            </div>
+            <div class="setting-row">
+              <span>自动索引图片</span>
+              <label class="run-switch">
+                <input id="set-ocr-auto" type="checkbox" ${state.ocrConfig?.autoIndex !== false ? 'checked' : ''} />
+                <span class="run-switch-track"></span>
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span id="set-ocr-status" class="ocr-status-inline"></span>
+              <div style="display:flex;gap:8px;">
+                <button id="btn-ocr-ping" class="btn btn-soft btn-sm" type="button">测试</button>
+                <button id="btn-ocr-save" class="btn btn-primary btn-sm" type="button">保存</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
           <div class="setting-group-title">${icons.ui('backup', 15)}<span>同步与备份</span></div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button id="btn-set-sync" class="btn btn-soft btn-sm" type="button">多端同步</button>
@@ -1131,6 +1187,62 @@ function openSettingsModal(focusPassword = false) {
   trayMinToggle.addEventListener('change', saveTrayCfg);
   trayHotkeySelect.addEventListener('change', saveTrayCfg);
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
+  bindEyeToggles(backdrop);
+
+  // 拉取最新 OCR 配置状态并绑定测试/保存
+  api.ocr_get_config().then((res) => {
+    if (!res?.ok) return;
+    state.ocrConfig = {
+      endpoint: res.endpoint || '',
+      hasKey: Boolean(res.hasKey),
+      maskedKey: res.maskedKey || '',
+      autoIndex: res.autoIndex !== false,
+      configured: Boolean(res.configured || res.endpoint),
+    };
+    const epEl = $('set-ocr-endpoint');
+    const keyEl = $('set-ocr-key');
+    const autoEl = $('set-ocr-auto');
+    if (epEl && !epEl.value) epEl.value = state.ocrConfig.endpoint;
+    if (keyEl) keyEl.placeholder = state.ocrConfig.hasKey ? '密钥已保存（留空不变）' : '密钥';
+    if (autoEl) autoEl.checked = state.ocrConfig.autoIndex;
+  });
+
+  $('btn-ocr-ping')?.addEventListener('click', async () => {
+    const ep = $('set-ocr-endpoint')?.value.trim() || '';
+    const key = $('set-ocr-key')?.value.trim() || '';
+    const stEl = $('set-ocr-status');
+    stEl.className = 'ocr-status-inline';
+    stEl.textContent = '测试中…';
+    const res = await api.ocr_ping(ep, key);
+    if (res.ok) {
+      stEl.className = 'ocr-status-inline ok';
+      stEl.textContent = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+    } else {
+      stEl.className = 'ocr-status-inline err';
+      stEl.textContent = res.error || '连接失败';
+    }
+  });
+
+  $('btn-ocr-save')?.addEventListener('click', async () => {
+    const ep = $('set-ocr-endpoint')?.value.trim() || '';
+    const key = $('set-ocr-key')?.value.trim() || '';
+    const autoIdx = Boolean($('set-ocr-auto')?.checked);
+    const res = await api.ocr_save_config(ep, key, autoIdx);
+    if (!res.ok) return notify(res.error || '保存失败', 'error');
+    state.ocrConfig = {
+      endpoint: res.endpoint || '',
+      hasKey: Boolean(res.hasKey),
+      maskedKey: res.maskedKey || '',
+      autoIndex: res.autoIndex !== false,
+      configured: Boolean(res.configured || res.endpoint),
+    };
+    const keyEl = $('set-ocr-key');
+    if (keyEl) {
+      keyEl.value = '';
+      keyEl.placeholder = state.ocrConfig.hasKey ? '密钥已保存（留空不变）' : '密钥';
+    }
+    notify('已保存', 'info');
+  });
 
   idleSelect.addEventListener('change', async () => {
     state.config.idleLockMin = Number(idleSelect.value);
@@ -1854,11 +1966,12 @@ function openQuickCaptureModal() {
         <div style="display:flex;align-items:center;gap:7px;">
           ${icons.ui('zap', 16)}
           <h2 class="modal-title">速记</h2>
+          <span id="qc-ocr-pill" class="qc-status-pill hidden">识别中…</span>
         </div>
         <button class="icon-btn" id="qc-close">${icons.ui('close', 16)}</button>
       </div>
       <div class="modal-body" style="gap:12px;">
-        <textarea id="qc-text" class="quick-capture-textarea" placeholder="记下此刻灵感…"></textarea>
+        <textarea id="qc-text" class="quick-capture-textarea" placeholder="记下此刻灵感，或粘贴截图…"></textarea>
         <input id="qc-tags" class="run-input" style="height:36px;" type="text" placeholder="#标签（可选，空格分隔）" autocomplete="off" />
         <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">
           <button id="qc-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
@@ -1904,6 +2017,41 @@ function openQuickCaptureModal() {
       submitCapture();
     }
   });
+  textEl.addEventListener('paste', async (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type && item.type.startsWith('image/')) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (!file) return;
+        const ocrPill = $('qc-ocr-pill');
+        ocrPill?.classList.remove('hidden');
+        try {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          });
+          const res = await api.ocr_recognize_data_url(dataUrl, null, false);
+          if (res.ok && res.text) {
+            const start = textEl.selectionStart ?? textEl.value.length;
+            const end = textEl.selectionEnd ?? textEl.value.length;
+            textEl.value = textEl.value.slice(0, start) + res.text + textEl.value.slice(end);
+            textEl.selectionStart = textEl.selectionEnd = start + res.text.length;
+          } else {
+            notify(res.error || '未识别到文字', 'warn');
+          }
+        } catch {
+          notify('识别失败', 'error');
+        } finally {
+          ocrPill?.classList.add('hidden');
+        }
+        return;
+      }
+    }
+  });
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) closeModals();
   });
@@ -1913,6 +2061,15 @@ function openQuickCaptureModal() {
 
 window.__runnoteOpenQuickCapture = () => {
   openQuickCaptureModal();
+};
+
+window.__runnoteFlushSave = () => {
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  if (!state.pendingSave || !state.activeNote) return Promise.resolve(true);
+  return flushPendingSave().then(() => true).catch(() => false);
 };
 
 /* ==========================================================================
@@ -2188,6 +2345,19 @@ function initStaticUI() {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       openQuickCaptureModal();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      if (state.status?.unlocked) {
+        const mode = state.activeNote?.type && state.filterView !== 'trash' ? state.activeNote.type : 'text';
+        createNewNote(mode);
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      e.preventDefault();
+      if (state.status?.unlocked) openSettingsModal(false);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {

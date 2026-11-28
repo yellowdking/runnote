@@ -49,7 +49,7 @@ const SHAPE_KINDS = [
 const ICONS = {
   select: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5L15.2 10.6L10.3 11.4L8.2 16.2L5 3.5Z"/></svg>`,
   pen: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M13.8 3.6a2 2 0 0 1 2.8 2.8L7.4 15.6l-3.9 1.1 1.1-3.9L13.8 3.6Z"/><path d="M11.8 5.6l2.8 2.8"/></svg>`,
-  highlighter: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.7 3.7l4.6 4.6-6.9 6.9a1.6 1.6 0 0 1-1.1.5H5.2l-1.5-1.5 7.5-7.5"/><path d="M3.5 16.8h13"/></svg>`,
+  highlighter: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.7 3.7l4.6 4.6-6.9 6.9a1.6 1.6 1.6 0 0 1-1.1.5H5.2l-1.5-1.5 7.5-7.5"/><path d="M3.5 16.8h13"/></svg>`,
   eraser: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.6 4.2l4.7 4.7a1.5 1.5 0 0 1 0 2.1l-4.5 4.5a1.5 1.5 0 0 1-1.1.4H6.5L3.7 13a1.5 1.5 0 0 1 0-2.1l5.8-6.7a1.5 1.5 0 0 1 2.1 0Z"/><path d="M7.6 8.3l4.6 4.6"/><path d="M11.5 15.9h5"/></svg>`,
   shape: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="8.5" height="8.5" rx="2.4"/><circle cx="13.4" cy="13.4" r="3.4"/></svg>`,
   rect: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="13" height="11" rx="3"/></svg>`,
@@ -66,6 +66,7 @@ const ICONS = {
   blank: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"><rect x="3.8" y="3.8" width="12.4" height="12.4" rx="2.6"/></svg>`,
   minus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5.5 10h9"/></svg>`,
   plus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 5.5v9M5.5 10h9"/></svg>`,
+  scan: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.2V5.4A1.4 1.4 0 0 1 5.4 4h1.8M12.8 4h1.8A1.4 1.4 0 0 1 16 5.4v1.8M16 12.8v1.8a1.4 1.4 0 0 1-1.4 1.4h-1.8M7.2 16H5.4A1.4 1.4 0 0 1 4 14.6v-1.8"/><path d="M6.2 10h7.6"/></svg>`,
 };
 
 function injectStyles() {
@@ -173,6 +174,20 @@ function injectStyles() {
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
+}
+.rn-sketch-root.is-compact .rn-sketch-toolbar {
+  left: 16px;
+  transform: none;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.rn-sketch-root.is-compact .rn-sketch-toolbar .rn-sketch-btn,
+.rn-sketch-root.is-compact .rn-sketch-toolbar .rn-sketch-swatch-trigger {
+  width: 31px;
+  height: 31px;
+}
+.rn-sketch-root.is-compact .rn-sketch-viewport-pill {
+  right: 16px;
 }
 .rn-sketch-viewport-pill {
   right: 18px;
@@ -1272,12 +1287,29 @@ export function createEditor(container, note, ctx = {}) {
   clearPopover.className = 'rn-sketch-popover';
   clearPopover.innerHTML = `
     <div class="rn-sketch-popover-row">
-      <span class="rn-sketch-confirm-text">清空当前画布？</span>
+      <span class="rn-sketch-confirm-text">清空画布？</span>
       <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-cancel" data-act="cancel-clear">取消</button>
-      <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-ok" data-act="confirm-clear">确认清空</button>
+      <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-ok" data-act="confirm-clear">清空</button>
     </div>
   `;
   root.appendChild(clearPopover);
+
+  const ocrPopover = document.createElement('div');
+  ocrPopover.className = 'rn-sketch-popover';
+  ocrPopover.style.width = '340px';
+  ocrPopover.style.maxWidth = 'calc(100% - 32px)';
+  ocrPopover.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+      <span style="font-size:13px;font-weight:600;" data-ocr-title>识字结果</span>
+      <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-cancel" style="padding:2px 8px;" data-ocr-act="close">×</button>
+    </div>
+    <textarea data-ocr-text style="width:100%;min-height:96px;max-height:200px;padding:8px 10px;border-radius:12px;border:1px solid var(--border-soft,rgba(45,58,52,0.12));background:var(--bg-surface,#FCFBF8);color:var(--text-primary,#232B27);font-family:inherit;font-size:13px;line-height:1.6;resize:vertical;outline:none;box-sizing:border-box;user-select:text;-webkit-user-select:text;"></textarea>
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;width:100%;">
+      <button type="button" class="rn-sketch-confirm-btn rn-sketch-confirm-cancel" data-ocr-act="copy">复制</button>
+      <button type="button" class="rn-sketch-confirm-btn" style="background:var(--accent,#4B8B78);color:#fff;" data-ocr-act="new-note">新建图文</button>
+    </div>
+  `;
+  root.appendChild(ocrPopover);
 
   // Bottom-right viewport pill
   const vpPill = document.createElement('div');
@@ -1322,13 +1354,14 @@ export function createEditor(container, note, ctx = {}) {
   const swatchTrigger = document.createElement('button');
   swatchTrigger.type = 'button';
   swatchTrigger.className = 'rn-sketch-swatch-trigger';
-  swatchTrigger.title = '莫兰迪玉配色与笔触粗细';
+  swatchTrigger.title = '配色与粗细';
   const swatchDot = document.createElement('span');
   swatchDot.className = 'rn-sketch-swatch-dot';
   swatchTrigger.appendChild(swatchDot);
   toolbar.appendChild(swatchTrigger);
 
   toolbar.appendChild(sep());
+  toolbar.appendChild(makeToolBtn('ocr', ICONS.scan, '识字'));
   toolbar.appendChild(makeToolBtn('undo', ICONS.undo, '撤销 (Ctrl+Z)'));
   toolbar.appendChild(makeToolBtn('redo', ICONS.redo, '重做 (Ctrl+Y)'));
   toolbar.appendChild(makeToolBtn('clear', ICONS.trash, '清空画布', 'is-danger'));
@@ -1423,6 +1456,7 @@ export function createEditor(container, note, ctx = {}) {
     stylePopover.classList.toggle('is-open', openPopover === 'style');
     shapePopover.classList.toggle('is-open', openPopover === 'shape');
     clearPopover.classList.toggle('is-open', openPopover === 'clear');
+    ocrPopover.classList.toggle('is-open', openPopover === 'ocr');
   }
 
   function setTool(tool) {
@@ -1510,6 +1544,63 @@ export function createEditor(container, note, ctx = {}) {
   });
   toolButtons.undo.addEventListener('click', () => { setPopover(null); undo(); });
   toolButtons.redo.addEventListener('click', () => { setPopover(null); redo(); });
+  toolButtons.ocr.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!ctx.api?.ocr_recognize_data_url) {
+      ctx.onNotify?.('未配置识别服务', 'warn');
+      return;
+    }
+    if (state.strokes.length === 0 && state.shapes.length === 0) {
+      ctx.onNotify?.('画布为空', 'warn');
+      return;
+    }
+    const titleEl = ocrPopover.querySelector('[data-ocr-title]');
+    const textEl = ocrPopover.querySelector('[data-ocr-text]');
+    titleEl.textContent = '识别中…';
+    textEl.value = '';
+    openPopover = null;
+    setPopover('ocr');
+    toolButtons.ocr.disabled = true;
+    try {
+      const png = await renderToPng(1800, false, true);
+      const res = await ctx.api.ocr_recognize_data_url(png, note.id, true);
+      if (!res?.ok) {
+        titleEl.textContent = '识别失败';
+        textEl.value = res?.error || '识别失败';
+        ctx.onNotify?.(res?.error || '识别失败', 'error');
+      } else {
+        titleEl.textContent = '识字结果';
+        textEl.value = res.text || '';
+        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
+      }
+    } catch {
+      titleEl.textContent = '识别失败';
+      ctx.onNotify?.('识别失败', 'error');
+    } finally {
+      toolButtons.ocr.disabled = false;
+    }
+  });
+  ocrPopover.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const act = e.target?.dataset?.ocrAct;
+    if (!act) return;
+    const textVal = (ocrPopover.querySelector('[data-ocr-text]')?.value || '').trim();
+    if (act === 'close') {
+      setPopover(null);
+    } else if (act === 'copy') {
+      if (!textVal) return;
+      try {
+        await navigator.clipboard.writeText(textVal);
+        ctx.onNotify?.('已复制', 'info');
+      } catch {
+        ctx.onNotify?.('复制失败', 'warn');
+      }
+    } else if (act === 'new-note') {
+      if (!textVal) return;
+      setPopover(null);
+      ctx.onCreateTextFromOcr?.(`${note.title || '手写'} · 识字`, textVal);
+    }
+  });
   toolButtons.clear.addEventListener('click', (e) => {
     e.stopPropagation();
     if (state.strokes.length === 0 && state.shapes.length === 0) return;
@@ -2244,7 +2335,8 @@ export function createEditor(container, note, ctx = {}) {
       !toolbar.contains(e.target) &&
       !stylePopover.contains(e.target) &&
       !shapePopover.contains(e.target) &&
-      !clearPopover.contains(e.target)
+      !clearPopover.contains(e.target) &&
+      !ocrPopover.contains(e.target)
     ) {
       setPopover(null);
     }
@@ -2335,6 +2427,7 @@ export function createEditor(container, note, ctx = {}) {
     if (rect.width < 2 || rect.height < 2) return;
     viewWidth = rect.width;
     viewHeight = rect.height;
+    root.classList.toggle('is-compact', viewWidth < 940);
     dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(viewWidth * dpr);
     canvas.height = Math.round(viewHeight * dpr);
@@ -2444,8 +2537,9 @@ export function createEditor(container, note, ctx = {}) {
     return { x: cx - w / 2, y: cy - h / 2, w, h, empty: false };
   }
 
-  async function renderToPng(maxDim = 2400, rounded = false) {
+  async function renderToPng(maxDim = 2400, rounded = false, forceLight = false) {
     commitTextEditor();
+    const renderTheme = forceLight ? 'light' : theme;
     const frame = getExportFrame();
     let scale = 2;
     if (Math.max(frame.w, frame.h) * scale > maxDim) {
@@ -2455,7 +2549,7 @@ export function createEditor(container, note, ctx = {}) {
     off.width = Math.max(1, Math.round(frame.w * scale));
     off.height = Math.max(1, Math.round(frame.h * scale));
     const octx = off.getContext('2d');
-    const tc = getThemeColors(theme);
+    const tc = getThemeColors(renderTheme);
 
     octx.save();
     octx.scale(scale, scale);
@@ -2466,11 +2560,11 @@ export function createEditor(container, note, ctx = {}) {
       octx.clip();
     }
 
-    drawBackgroundPattern(octx, frame.w, frame.h, { x: -frame.x, y: -frame.y, zoom: 1 }, state.background, theme);
+    drawBackgroundPattern(octx, frame.w, frame.h, { x: -frame.x, y: -frame.y, zoom: 1 }, forceLight ? 'blank' : state.background, renderTheme);
 
     octx.translate(-frame.x, -frame.y);
-    for (const st of state.strokes) drawStroke(octx, st, theme, 1);
-    for (const sh of state.shapes) drawShape(octx, sh, theme, 1);
+    for (const st of state.strokes) drawStroke(octx, st, renderTheme, 1);
+    for (const sh of state.shapes) drawShape(octx, sh, renderTheme, 1);
 
     if (frame.empty) {
       octx.fillStyle = tc.textMuted;

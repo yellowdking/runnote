@@ -504,8 +504,9 @@
   outline: none;
 }
 
-/* 粘贴加密图片 */
+/* 粘贴与拖入图片 */
 .text-image-wrap {
+  position: relative;
   margin: 14px 0;
   padding: 8px;
   border-radius: var(--radius-card);
@@ -513,6 +514,12 @@
   border: 1px solid var(--border-soft);
   display: inline-block;
   max-width: 100%;
+  transition: border-color var(--dur-fast) var(--ease-run), box-shadow var(--dur-fast) var(--ease-run);
+}
+
+.text-image-wrap:hover {
+  border-color: var(--accent-ring);
+  box-shadow: var(--shadow-sm);
 }
 
 .text-image-wrap img {
@@ -521,6 +528,150 @@
   max-height: 460px;
   border-radius: var(--radius-sm);
   object-fit: contain;
+  cursor: zoom-in;
+}
+
+/* 拖入图片高亮 */
+.text-editor-wrap.is-dragover::after {
+  content: '松开即可插入图片';
+  position: absolute;
+  inset: 12px;
+  z-index: 60;
+  border-radius: var(--radius-sheet);
+  border: 2px dashed var(--accent);
+  background: var(--bg-pill);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent);
+  pointer-events: none;
+}
+
+/* 图片悬停圆角悬浮操作胶囊 (识图 / 放大) */
+.text-image-actions {
+  position: fixed;
+  z-index: 82;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-pill);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-md), var(--glaze-top);
+  animation: run-fade-in 120ms var(--ease-run);
+}
+
+.text-image-actions.hidden {
+  display: none;
+}
+
+/* 识图结果柔润浮层卡片 */
+.ocr-result-card {
+  position: fixed;
+  z-index: 95;
+  width: 340px;
+  max-width: calc(100vw - 28px);
+  padding: 12px 14px;
+  border-radius: var(--radius-sheet);
+  background: var(--bg-pill);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-lg), var(--glaze-top);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: run-fade-in 150ms var(--ease-run);
+}
+
+.ocr-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ocr-result-textarea {
+  width: 100%;
+  min-height: 112px;
+  max-height: 220px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
+}
+
+.ocr-result-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.ocr-result-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 圆角图片放大灯箱 */
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 220;
+  background: var(--bg-overlay);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  animation: run-fade-in 160ms var(--ease-run);
+}
+
+.lightbox-card {
+  position: relative;
+  max-width: 92vw;
+  max-height: 88vh;
+  padding: 12px;
+  border-radius: var(--radius-modal);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-lg), var(--glaze-top);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lightbox-card img {
+  display: block;
+  max-width: calc(92vw - 24px);
+  max-height: calc(88vh - 24px);
+  border-radius: var(--radius-card);
+  object-fit: contain;
+}
+
+.lightbox-close {
+  position: absolute;
+  top: 18px;
+  right: 18px;
+  background: var(--bg-pill);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-sm);
 }
 
 /* 选中文字悬浮格式胶囊 */
