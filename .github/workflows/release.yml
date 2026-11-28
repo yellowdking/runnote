@@ -1,0 +1,93 @@
+name: Build & Release RunNote (Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Fetch synctool binary
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool.exe'"
+
+      - name: Run unit & integration tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build portable Windows package
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/build_portable.py
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          if (Test-Path "dist/RunNote/RunNoteData") {
+            Remove-Item -Recurse -Force "dist/RunNote/RunNoteData"
+          }
+          Compress-Archive -Path "dist/RunNote" -DestinationPath "dist/RunNote-windows-x64.zip" -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RunNote-windows-x64
+          path: dist/RunNote-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Auto-tag and publish GitHub Release on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = (Get-Content "VERSION" -Raw).Trim()
+          if (-not $ver) { throw "VERSION file is empty" }
+          $tag = "v$ver"
+          $existing = git ls-remote --tags origin "refs/tags/$tag"
+          if (-not $existing) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a $tag -m "Release $tag"
+            git push origin "refs/tags/$tag"
+            gh release create $tag "dist/RunNote-windows-x64.zip" --title "润记 RunNote $tag" --generate-notes
+          } else {
+            Write-Host "Tag $tag already exists; skipping auto-release."
+          }
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RunNote-windows-x64.zip
+          generate_release_notes: true
