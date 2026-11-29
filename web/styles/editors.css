@@ -283,6 +283,8 @@
   background: var(--bg-surface);
   flex-shrink: 0;
   flex-wrap: wrap;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .text-toolbar-group {
@@ -352,6 +354,8 @@
   font-size: 14.5px;
   line-height: 1.78;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .text-content:empty::before {
