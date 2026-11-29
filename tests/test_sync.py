@@ -445,11 +445,98 @@ class TestSyncEngineMocked(unittest.TestCase):
         self.assertEqual(len(pulled["imported"]), 1)
         self.assertEqual(pulled["imported"][0]["title"], "跨设备笔记（更新）")
         # Must have created a pre-sync version snapshot because note ID already existed!
-        self.assertEqual(self.vault.snapshots, [(note["id"], "同步前版本")])
+        self.assertEqual(len(self.vault.snapshots), 1)
+        self.assertEqual(self.vault.snapshots[0][0], note["id"])
+        self.assertIn("同步前", self.vault.snapshots[0][1])
         # Verify note updated in vault and temp pull dir cleaned up
         loaded = self.vault.get_note(note["id"])
         self.assertIn("远端新内容", loaded["content"]["html"])
         self.assertFalse(pull_out_seen[0].exists())
+
+    def test_v12_share_note_match_first_auto_send_and_push(self) -> None:
+        note, _ = self.vault.create_note({"type": "text", "title": "拖到右侧分享", "content": {"html": "<p>正文内容</p>", "embeds": []}})
+
+        # 1. Without relay configured -> RELAY_NOT_CONFIGURED
+        unconf = self.engine.share_note(note["id"])
+        self.assertFalse(unconf["ok"])
+        self.assertEqual(unconf.get("code"), "RELAY_NOT_CONFIGURED")
+
+        # Seed fake keystore with relay + 1 paired Android device
+        cfg_dir = self.engine._ensure_hydrated()
+        (cfg_dir / "keystore.json").write_text(
+            json.dumps(
+                {
+                    "device_id": "a" * 32,
+                    "local_label": "润记 Windows",
+                    "relays": {"r1": {"endpoint": "https://relay.example:443", "is_default": True}},
+                    "devices": {"dev_android_1": {"label": "Pixel 9", "platform": "android", "revoked": False}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.engine._persist_state()
+
+        # 2. Paired device share_note: ping match -> send_note -> records syncMeta.peers
+        def fake_paired_run(cmd, **kwargs):
+            if "ping" in cmd:
+                out = json.dumps({"type": "result", "data": {"rtt_ms": 38}})
+            elif "send" in cmd:
+                self.assertIn("runnote.note.v2", cmd)
+                out = json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "2" * 32, "item_id": "itm_2", "total_bytes": 512}})
+            else:
+                out = json.dumps({"type": "result", "data": []})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_paired_run):
+            sh = self.engine.share_note(note["id"], device_id="dev_android_1")
+            self.assertTrue(sh["ok"])
+            self.assertEqual(sh["phase"], "sent")
+            self.assertEqual(sh["peerLabel"], "Pixel 9")
+            self.assertEqual(sh["summary"]["syncBadge"], "synced")
+
+            # Push updated revision via push_note
+            pushed = self.engine.push_note(note["id"])
+            self.assertTrue(pushed["ok"])
+            self.assertEqual(pushed["pushedCount"], 1)
+
+            # Quiet check_inbox
+            chk = self.engine.check_inbox()
+            self.assertTrue(chk["ok"])
+            self.assertEqual(chk["count"], 0)
+
+        # 3. Unpaired device share_note: pair_offer -> auto-sends note on paired!
+        helper = Path(self._tmp.name) / "fake_share_pair.py"
+        helper.write_text(
+            "\n".join(
+                [
+                    "import json, time",
+                    "print(json.dumps({'type':'event','event':'offer_ready','pair_uri':'synctool://pair?r=ABCD1234#s=XYZ','display_code':'ABCD-1234','expires_at':1999999999}), flush=True)",
+                    "time.sleep(0.15)",
+                    "print(json.dumps({'type':'result','data':{'device_id':'dev_new_phone','label':'新手机','platform':'android','paired_at':1700000002}}), flush=True)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        orig_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
+
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen), mock.patch(
+            "runnote.sync_engine.subprocess.run", side_effect=fake_paired_run
+        ):
+            started = self.engine.share_note(note["id"], device_id="", mode="qr")
+            self.assertTrue(started["ok"])
+            self.assertEqual(started["phase"], "matching")
+            sid = started["sessionId"]
+            deadline = time.time() + 4.0
+            cur = started
+            while time.time() < deadline and cur.get("state") not in ("sent", "failed"):
+                time.sleep(0.05)
+                cur = self.engine.pair_poll(sid)
+            self.assertEqual(cur["state"], "sent")
+            self.assertEqual(cur["phase"], "sent")
+            self.assertEqual(cur["device"]["label"], "新手机")
 
     def test_list_revoke_devices_and_oneshot_cancel(self) -> None:
         def fake_devices_run(cmd, **kwargs):

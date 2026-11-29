@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from .crypto import VaultAuthError, VaultCorruptionError
 from .templates import get_template_list
-from .vault import VaultLockedError, VaultManager
+from .vault import DEFAULT_OCR_PORT, VaultLockedError, VaultManager
 from .win_dwm import apply_window_theme, get_webview_hwnd
 
 SYNC_STATE_MAP = {
@@ -22,12 +22,16 @@ SYNC_STATE_MAP = {
     "pending": "pending",
     "awaiting_sas": "sas_required",
     "sas_required": "sas_required",
+    "sending": "sending",
     "paired": "completed",
     "sent": "completed",
+    "received": "completed",
     "completed": "completed",
     "failed": "failed",
     "cancelled": "cancelled",
 }
+
+AUTOPUSH_DEBOUNCE_SEC = 6.0
 
 
 def _err(message: str, code: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -69,7 +73,7 @@ def _decode_data_url(data_url: str) -> tuple[bytes, str]:
 
 
 class RunNoteApi:
-    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v1.1 engines."""
+    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v1.2 engines."""
 
     def __init__(
         self,
@@ -83,6 +87,7 @@ class RunNoteApi:
         self._current_theme: str = "light"
         self._on_tray_settings = on_tray_settings
         self._sync_engine: Any = None
+        self._autopush_timers: dict[str, threading.Timer] = {}
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -98,7 +103,40 @@ class RunNoteApi:
                 self._sync_engine = SyncEngine(self._vault)
             return self._sync_engine
 
+    def _cancel_all_autopush_timers(self) -> None:
+        with self._lock:
+            for timer in self._autopush_timers.values():
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self._autopush_timers.clear()
+
+    def _schedule_autopush_if_needed(self, note_id: str, summary: dict[str, Any]) -> None:
+        if not summary.get("autoPush") or summary.get("syncBadge") != "dirty":
+            return
+
+        def _fire():
+            with self._lock:
+                self._autopush_timers.pop(note_id, None)
+                if not self._vault.is_unlocked:
+                    return
+            try:
+                self.sync_push_note(note_id)
+            except Exception:
+                pass
+
+        with self._lock:
+            prev = self._autopush_timers.pop(note_id, None)
+            if prev is not None:
+                prev.cancel()
+            t = threading.Timer(AUTOPUSH_DEBOUNCE_SEC, _fire)
+            t.daemon = True
+            self._autopush_timers[note_id] = t
+            t.start()
+
     def shutdown(self) -> None:
+        self._cancel_all_autopush_timers()
         if self._sync_engine is not None:
             try:
                 self._sync_engine.close()
@@ -178,6 +216,7 @@ class RunNoteApi:
 
     def lock_vault(self) -> dict[str, Any]:
         def _run():
+            self._cancel_all_autopush_timers()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
@@ -212,7 +251,7 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
-    # ---- Notes & Search ----
+    # ---- Notes, Reordering, Markdown Import & Search ----
 
     def list_notes(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, "notes": self._vault.list_notes(filters)})
@@ -227,9 +266,42 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
+    def import_markdown_note(
+        self,
+        title: str = "",
+        markdown_text: str = "",
+        notebook_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run():
+            note, summary = self._vault.import_markdown_note(
+                title=title or "",
+                markdown_text=markdown_text or "",
+                notebook_id=notebook_id,
+            )
+            return {"ok": True, "note": note, "summary": summary}
+
+        return self._safe_call(_run)
+
+    def reorder_note(
+        self,
+        note_id: str,
+        before_id: str | None = None,
+        after_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _run():
+            new_order, notes = self._vault.reorder_note(
+                note_id,
+                before_id=before_id or None,
+                after_id=after_id or None,
+            )
+            return {"ok": True, "noteId": note_id, "sortOrder": new_order, "notes": notes}
+
+        return self._safe_call(_run)
+
     def save_note(self, note: dict[str, Any]) -> dict[str, Any]:
         def _run():
             updated_at, summary = self._vault.save_note(note)
+            self._schedule_autopush_if_needed(summary["id"], summary)
             return {"ok": True, "updatedAt": updated_at, "summary": summary}
 
         return self._safe_call(_run)
@@ -279,61 +351,58 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
-    # ---- v1.1: Remote OCR Service (lock-free network I/O) ----
+    # ---- v1.2: Zero-Config Built-In OCR Service (IP + Port only, lock-free network I/O) ----
 
     def ocr_get_config(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.get_ocr_public_config()})
 
     def ocr_save_config(
         self,
-        endpoint: str = "",
-        api_key: str = "",
+        host: str = "",
+        port: int | str = DEFAULT_OCR_PORT,
         auto_index: bool = True,
     ) -> dict[str, Any]:
-        def _run():
-            ep_in = (endpoint or "").strip()
-            key_in = api_key if api_key == "__CLEAR__" else (api_key or "").strip()
-            if ep_in:
-                try:
-                    from .ocr_client import parse_ocr_config
-
-                    parsed = parse_ocr_config(ep_in, "" if key_in == "__CLEAR__" else key_in)
-                    ep_in = parsed.endpoint
-                    if key_in != "__CLEAR__" and parsed.api_key:
-                        key_in = parsed.api_key
-                except ValueError as exc:
-                    return _err(str(exc), code="INVALID_ENDPOINT")
-            return {
+        return self._safe_call(
+            lambda: {
                 "ok": True,
                 **self._vault.save_ocr_config(
-                    endpoint=ep_in,
-                    api_key=key_in,
+                    host=host or "",
+                    port=port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT,
                     auto_index=bool(auto_index),
                 ),
             }
+        )
 
-        return self._safe_call(_run)
-
-    def _resolve_ocr_credentials(self, endpoint: str = "", api_key: str = "") -> tuple[str, str]:
+    def _resolve_ocr_target(self, host: str = "", port: int | str = 0) -> tuple[str, int]:
         with self._lock:
-            saved = self._vault.get_ocr_credentials() if self._vault.is_unlocked else {"endpoint": "", "apiKey": ""}
-        ep = (endpoint or "").strip() or saved["endpoint"]
-        key = (api_key or "").strip() or saved["apiKey"]
-        return ep, key
+            saved = (
+                self._vault.get_ocr_public_config()
+                if self._vault.is_unlocked
+                else {"host": "", "port": DEFAULT_OCR_PORT}
+            )
+        raw_host = str(host or "").strip()
+        raw_port = port if port not in (None, "", 0, "0") else None
+        if raw_host:
+            from .vault import normalize_ocr_host_port
 
-    def ocr_ping(self, endpoint: str = "", api_key: str = "") -> dict[str, Any]:
+            return normalize_ocr_host_port(raw_host, raw_port if raw_port is not None else saved["port"])
+        return str(saved["host"]), int(raw_port if raw_port is not None else saved["port"])
+
+    def ocr_ping(self, host: str = "", port: int | str = 0) -> dict[str, Any]:
         try:
-            ep, key = self._resolve_ocr_credentials(endpoint, api_key)
+            target_host, target_port = self._resolve_ocr_target(host, port)
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception as exc:
             return _err(f"读取配置失败：{exc}", code="OCR_CONFIG_ERROR")
-        if not ep:
-            return _err("请先填写服务地址", code="OCR_NOT_CONFIGURED")
+        if not target_host:
+            return _err("请先填写 IP 地址", code="OCR_NOT_CONFIGURED")
 
         # Network I/O strictly outside self._lock
         try:
             from . import ocr_client
 
-            res = ocr_client.ocr_ping(ep, key)
+            res = ocr_client.ocr_ping(target_host, target_port)
             if isinstance(res, dict):
                 return res
             return _err("连接测试失败", code="OCR_ERROR")
@@ -346,18 +415,24 @@ class RunNoteApi:
         mime: str,
         *,
         note_id: str | None = None,
+        asset_id: str | None = None,
         update_index: bool = False,
         append: bool = True,
     ) -> dict[str, Any]:
-        ep, key = self._resolve_ocr_credentials()
-        if not ep:
+        target_host, target_port = self._resolve_ocr_target()
+        if not target_host:
             return _err("未配置文字识别服务", code="OCR_NOT_CONFIGURED")
 
         # Network I/O strictly outside self._lock
         try:
             from . import ocr_client
 
-            res = ocr_client.ocr_recognize_bytes(raw_bytes, mime=mime, endpoint=ep, api_key=key)
+            res = ocr_client.ocr_recognize_bytes(
+                raw_bytes,
+                mime=mime,
+                host=target_host,
+                port=target_port,
+            )
         except Exception as exc:
             return _err(f"识别失败：{exc}", code="OCR_ERROR")
 
@@ -374,6 +449,8 @@ class RunNoteApi:
                 if self._vault.is_unlocked and note_id in self._vault._index:
                     idx_res = self._vault.update_note_ocr_text(note_id, text, append=append)
                     updated = bool(idx_res.get("updated", False))
+                    if asset_id:
+                        self._vault.record_note_ocr_asset(note_id, asset_id)
 
         return {
             "ok": True,
@@ -388,7 +465,6 @@ class RunNoteApi:
         note_id: str | None = None,
         update_index: bool = True,
     ) -> dict[str, Any]:
-        # Read encrypted asset under lock, then release before network OCR call
         with self._lock:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
@@ -405,6 +481,7 @@ class RunNoteApi:
             raw_bytes,
             mime,
             note_id=note_id,
+            asset_id=asset_id,
             update_index=bool(update_index),
             append=True,
         )
@@ -498,11 +575,23 @@ class RunNoteApi:
     def sync_send_note(self, device_id: str = "", note_id: str = "") -> dict[str, Any]:
         return self._run_sync(lambda e: e.send_note(device_id or "", note_id or ""))
 
+    def sync_share_note(self, note_id: str = "", device_id: str = "", mode: str = "qr") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.share_note(note_id or "", device_id=device_id or "", mode=mode or "qr"))
+
+    def sync_push_note(self, note_id: str = "", device_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.push_note(note_id or "", device_id=device_id or ""))
+
+    def sync_set_note_autopush(self, note_id: str = "", enabled: bool = True) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, **self._vault.set_note_autopush(note_id or "", bool(enabled))})
+
     def sync_send_oneshot(self, note_id: str = "") -> dict[str, Any]:
         return self._run_sync(lambda e: e.send_oneshot(note_id or ""))
 
     def sync_list_inbox(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.list_inbox())
+
+    def sync_check_inbox(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.check_inbox())
 
     def sync_pull_inbox(self, item_id: str | None = None) -> dict[str, Any]:
         def _do(e):
@@ -537,7 +626,7 @@ class RunNoteApi:
                     "title": title,
                     "notebookId": default_nb,
                     "tags": clean_tags,
-                    "content": {"html": body_html, "embeds": []},
+                    "content": {"html": body_html, "markdown": raw, "embeds": []},
                 }
             )
             return {"ok": True, "note": note, "summary": summary}
@@ -681,6 +770,7 @@ class RunNoteApi:
             chosen = self._pick_open_path(("润记加密备份 (*.rnbak)", "所有文件 (*.*)"))
             if not chosen:
                 return _err("已取消恢复", code="CANCELLED", cancelled=True)
+            self._cancel_all_autopush_timers()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()

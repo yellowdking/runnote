@@ -44,7 +44,7 @@ SYNCTOOL_RELEASE_URL = (
     f"{SYNCTOOL_VERSION}/synctool_windows_amd64.exe"
 )
 SYNCTOOL_APP_ID = "com.yellowdking.runnote"
-SYNCTOOL_SCHEMA = "runnote.note.v1"
+SYNCTOOL_SCHEMA = "runnote.note.v2"
 
 _ASSET_ID_RE = re.compile(r"^[a-f0-9]{64}$")
 _HTML_ASSET_RE = re.compile(r'data-asset-id=["\']([a-f0-9]{64})["\']', re.IGNORECASE)
@@ -667,6 +667,9 @@ class _SyncSession:
     imported: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
     cleanup_dir: Path | None = None
+    pending_note_id: str = ""
+    phase: str = ""
+    sent_summary: dict[str, Any] | None = None
     ready_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -1006,6 +1009,8 @@ class SyncEngine:
         sub_args: list[str],
         initial_stdin: str | None = None,
         cleanup_dir: Path | None = None,
+        pending_note_id: str = "",
+        phase: str = "",
         wait_ready_sec: float = 8.0,
     ) -> _SyncSession:
         binary = self.bin_path
@@ -1035,6 +1040,8 @@ class SyncEngine:
             proc=proc,
             state="waiting",
             cleanup_dir=cleanup_dir,
+            pending_note_id=pending_note_id,
+            phase=phase,
         )
         with self._lock:
             self._sessions[sid] = sess
@@ -1068,10 +1075,25 @@ class SyncEngine:
 
         rc = sess.proc.wait()
         self._close_proc_pipes(sess.proc)
+
+        should_auto_send = False
+        auto_dev_id = ""
+        auto_dev_label = ""
+        auto_dev_platform = ""
+        auto_note_id = ""
+
         with sess.lock:
-            if sess.state in ("starting", "waiting", "awaiting_sas"):
+            if sess.state in ("starting", "waiting", "awaiting_sas", "sending"):
                 if rc == 0:
-                    if sess.kind in ("pair_offer", "pair_accept"):
+                    if sess.kind == "pair_offer" and sess.pending_note_id and sess.device and sess.device.get("id"):
+                        sess.state = "sending"
+                        sess.phase = "sending"
+                        should_auto_send = True
+                        auto_dev_id = str(sess.device.get("id") or "")
+                        auto_dev_label = str(sess.device.get("label") or "")
+                        auto_dev_platform = str(sess.device.get("platform") or "")
+                        auto_note_id = sess.pending_note_id
+                    elif sess.kind in ("pair_offer", "pair_accept"):
                         sess.state = "paired"
                     elif sess.kind == "oneshot":
                         sess.state = "sent"
@@ -1092,6 +1114,24 @@ class SyncEngine:
                 self._persist_state()
             except Exception:
                 pass
+
+        if should_auto_send and auto_dev_id and auto_note_id:
+            send_res = self.send_note(
+                auto_dev_id,
+                auto_note_id,
+                peer_label=auto_dev_label,
+                peer_platform=auto_dev_platform,
+            )
+            with sess.lock:
+                if sess.state != "cancelled":
+                    if send_res.get("ok"):
+                        sess.state = "sent"
+                        sess.phase = "sent"
+                        sess.sent_summary = send_res.get("summary")
+                        sess.result = send_res
+                    else:
+                        sess.state = "failed"
+                        sess.error = str(send_res.get("error") or "配对成功，发送失败")
 
     def _handle_session_message(self, sess: _SyncSession, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
@@ -1141,7 +1181,6 @@ class SyncEngine:
             with sess.lock:
                 sess.result = data
                 if sess.kind in ("pair_offer", "pair_accept"):
-                    sess.state = "paired"
                     if isinstance(data, dict):
                         sess.device = {
                             "id": str(data.get("device_id") or ""),
@@ -1149,6 +1188,11 @@ class SyncEngine:
                             "platform": str(data.get("platform") or ""),
                             "createdAt": _ts_to_iso(data.get("paired_at")),
                         }
+                    if sess.kind == "pair_offer" and sess.pending_note_id:
+                        sess.state = "sending"
+                        sess.phase = "sending"
+                    else:
+                        sess.state = "paired"
                 elif sess.kind == "oneshot":
                     sess.state = "sent"
                 elif sess.kind == "recv":
@@ -1171,6 +1215,8 @@ class SyncEngine:
                 "kind": sess.kind,
                 "mode": sess.mode,
                 "state": sess.state,
+                "phase": sess.phase,
+                "noteId": sess.pending_note_id,
                 "uri": sess.uri,
                 "code": sess.code,
                 "qrSvg": sess.qr_svg,
@@ -1181,6 +1227,8 @@ class SyncEngine:
                 "device": sess.device,
                 "imported": list(sess.imported),
             }
+            if sess.sent_summary is not None:
+                payload["summary"] = sess.sent_summary
             if sess.result is not None and sess.kind == "oneshot":
                 payload["result"] = sess.result
             if sess.error:
@@ -1346,9 +1394,21 @@ class SyncEngine:
         _walk(note.get("content"))
         return found
 
-    def _stage_note_for_send(self, note_id: str) -> tuple[Path, Path, list[tuple[Path, str]]]:
-        """Decrypt note + referenced assets into a private temp dir for `synctool send`."""
+    def _stage_note_for_send(self, note_id: str) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
+        """Decrypt note + referenced assets into a private temp dir for `synctool send` (runnote.note.v2)."""
+        from .vault import compute_note_content_hash, html_to_markdown
+
         note = self._vault.get_note(note_id)
+        export_note = json.loads(json.dumps(note, ensure_ascii=False))
+        export_note["schemaVersion"] = 2
+
+        # Populate canonical markdown alongside HTML for Android Jetpack Compose interoperability
+        if export_note.get("type") == "text":
+            content = export_note.get("content") if isinstance(export_note.get("content"), dict) else {}
+            if content.get("html") and not content.get("markdown"):
+                content["markdown"] = html_to_markdown(str(content.get("html") or ""))
+            export_note["content"] = content
+
         stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_send_{os.getpid()}_"))
         try:
             os.chmod(stage_dir, 0o700)
@@ -1356,12 +1416,12 @@ class SyncEngine:
             pass
 
         note_file = stage_dir / "note.json"
-        note_file.write_text(json.dumps(note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        note_file.write_text(json.dumps(export_note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
         file_specs: list[tuple[Path, str]] = [(note_file, "note")]
         asset_metas: list[dict[str, str]] = []
 
-        for idx, aid in enumerate(self._collect_note_asset_ids(note)):
+        for idx, aid in enumerate(self._collect_note_asset_ids(export_note)):
             try:
                 data_url, mime = self._vault.get_asset(aid)
             except Exception:
@@ -1373,7 +1433,14 @@ class SyncEngine:
             apath = stage_dir / fname
             apath.write_bytes(raw_bytes)
             file_specs.append((apath, "asset"))
-            asset_metas.append({"assetId": aid, "mime": mime or "application/octet-stream", "fileName": fname})
+            asset_metas.append(
+                {
+                    "assetId": aid,
+                    "sha256": aid,
+                    "mime": mime or "application/octet-stream",
+                    "fileName": fname,
+                }
+            )
 
         ocr_text = ""
         if hasattr(self._vault, "get_note_ocr_text"):
@@ -1384,27 +1451,46 @@ class SyncEngine:
         elif hasattr(self._vault, "_index") and isinstance(self._vault._index, dict):
             ocr_text = str((self._vault._index.get(note_id) or {}).get("ocrText") or "")
 
+        sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
+        content_hash = compute_note_content_hash(note)
+        rev = max(1, int(sync_meta.get("rev") or 1))
+        base_hash = str(sync_meta.get("baseHash") or "")
+        ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
+
+        origin_device_id = ""
+        if self._ephemeral_dir and self._ephemeral_dir.exists():
+            ks = self._read_keystore_dict(self._ephemeral_dir)
+            origin_device_id = str(ks.get("device_id") or "")
+
         inline_meta = {
-            "format": 1,
+            "schemaVersion": 2,
+            "format": 2,
             "noteId": str(note.get("id") or ""),
             "title": str(note.get("title") or "未命名笔记")[:120],
             "noteType": str(note.get("type") or "text"),
+            "rev": rev,
+            "contentHash": content_hash,
+            "baseHash": base_hash,
+            "sortOrder": float(note.get("sortOrder", 0.0)),
+            "originDeviceId": origin_device_id,
+            "originPlatform": "windows",
             "updatedAt": str(note.get("updatedAt") or ""),
             "assetCount": len(asset_metas),
             "assets": asset_metas,
             "ocrText": ocr_text[:4000],
+            "ocrAssetIds": ocr_asset_ids,
         }
         meta_file = stage_dir / "meta.json"
         meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        return stage_dir, meta_file, file_specs
+        return stage_dir, meta_file, file_specs, inline_meta
 
     def _import_pulled_parcel(self, manifest: Any, files: list[str]) -> list[dict[str, Any]]:
         if not isinstance(manifest, dict):
             return []
         inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
         blobs_meta = manifest.get("blobs") if isinstance(manifest.get("blobs"), list) else []
+        sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
 
-        # Map asset filename -> expected mime from inline_payload or blob descriptors
         mime_by_name: dict[str, str] = {}
         for am in inline.get("assets") or []:
             if isinstance(am, dict) and am.get("fileName"):
@@ -1421,7 +1507,7 @@ class SyncEngine:
             if not fpath.is_file():
                 continue
             fname = fpath.name
-            if note_payload is None and (fname == "note.json" or fname.startswith("note_") and fname.endswith(".json")):
+            if note_payload is None and (fname == "note.json" or (fname.startswith("note_") and fname.endswith(".json"))):
                 try:
                     parsed = json.loads(fpath.read_text(encoding="utf-8"))
                     if isinstance(parsed, dict) and ("content" in parsed or "title" in parsed):
@@ -1431,14 +1517,12 @@ class SyncEngine:
                     pass
             asset_files.append(fpath)
 
-        # Import decrypted assets back into encrypted vault assets/
         for af in asset_files:
             raw = af.read_bytes()
             mime = mime_by_name.get(af.name) or _EXT_TO_MIME.get(af.suffix.lower(), "application/octet-stream")
             data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
             self._vault.save_asset(data_url, mime=mime)
 
-        # Fallback if a plain text parcel came from another synctool client
         if note_payload is None:
             if isinstance(inline.get("note"), dict):
                 note_payload = inline["note"]
@@ -1448,49 +1532,76 @@ class SyncEngine:
                 note_payload = {
                     "type": "text",
                     "title": title,
-                    "content": {"html": f"<p>{text_body}</p>", "embeds": []},
+                    "content": {"html": f"<p>{text_body}</p>", "markdown": text_body, "embeds": []},
                 }
             else:
                 return []
 
+        sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
+        sender_label = str(sender.get("label") or "已配对设备").strip()
+        sender_platform = str(sender.get("platform") or inline.get("originPlatform") or "").strip()
+
+        if hasattr(self._vault, "apply_incoming_sync_note"):
+            merge_res = self._vault.apply_incoming_sync_note(
+                note_payload,
+                sender_id=sender_id,
+                sender_label=sender_label,
+                sender_platform=sender_platform,
+                incoming_meta=inline,
+                snapshot_cb=getattr(self._vault, "create_note_snapshot", None),
+            )
+            summary = merge_res["summary"]
+            item: dict[str, Any] = {
+                "id": summary["id"],
+                "title": summary["title"],
+                "type": summary["type"],
+                "action": merge_res.get("action", "updated"),
+                "summary": summary,
+            }
+            if merge_res.get("conflictCopy"):
+                item["conflictCopy"] = merge_res["conflictCopy"]
+            return [item]
+
+        # Legacy fallback for custom mock vaults without apply_incoming_sync_note
         note_id = str(note_payload.get("id") or "").strip()
-        imported_item: dict[str, Any]
         if note_id:
-            # If note already exists locally, snapshot current state before overwriting
-            exists_locally = False
             try:
                 self._vault.get_note(note_id)
-                exists_locally = True
-            except FileNotFoundError:
-                exists_locally = False
-            except Exception:
-                exists_locally = False
-
-            if exists_locally and hasattr(self._vault, "create_note_snapshot"):
-                try:
-                    self._vault.create_note_snapshot(note_id, label="同步前版本")
-                except Exception:
-                    pass
-            _, summary = self._vault.save_note(note_payload)
-            imported_item = {"id": summary["id"], "title": summary["title"], "type": summary["type"]}
-        else:
-            _, summary = self._vault.create_note(note_payload)
-            imported_item = {"id": summary["id"], "title": summary["title"], "type": summary["type"]}
-
-        imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
-        if imported_ocr:
-            try:
-                if hasattr(self._vault, "update_note_ocr_text"):
-                    self._vault.update_note_ocr_text(imported_item["id"], imported_ocr, append=False)
-                elif hasattr(self._vault, "update_note_ocr"):
-                    self._vault.update_note_ocr(imported_item["id"], imported_ocr, append=False)
+                if hasattr(self._vault, "create_note_snapshot"):
+                    self._vault.create_note_snapshot(note_id, label="同步前")
             except Exception:
                 pass
-        return [imported_item]
+            _, summary = self._vault.save_note(note_payload)
+        else:
+            _, summary = self._vault.create_note(note_payload)
+        imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
+        if imported_ocr and hasattr(self._vault, "update_note_ocr_text"):
+            try:
+                self._vault.update_note_ocr_text(summary["id"], imported_ocr, append=False)
+            except Exception:
+                pass
+        return [{"id": summary["id"], "title": summary["title"], "type": summary["type"], "action": "updated"}]
 
-    # ---- Send & Receive ----
+    # ---- Send, Share & Receive ----
 
-    def send_note(self, device_id: str, note_id: str) -> dict[str, Any]:
+    def _lookup_device_meta(self, device_id: str) -> tuple[str, str]:
+        if not self._ephemeral_dir or not self._ephemeral_dir.exists():
+            return "", ""
+        ks = self._read_keystore_dict(self._ephemeral_dir)
+        devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+        info = devices.get(device_id)
+        if isinstance(info, dict):
+            return str(info.get("label") or ""), str(info.get("platform") or "")
+        return "", ""
+
+    def send_note(
+        self,
+        device_id: str,
+        note_id: str,
+        *,
+        peer_label: str = "",
+        peer_platform: str = "",
+    ) -> dict[str, Any]:
         dev_id = (device_id or "").strip()
         if not dev_id:
             return {"ok": False, "error": "请选择目标设备"}
@@ -1502,7 +1613,7 @@ class SyncEngine:
         stage_dir: Path | None = None
         try:
             self._ensure_hydrated()
-            stage_dir, meta_file, file_specs = self._stage_note_for_send(note_id)
+            stage_dir, meta_file, file_specs, inline_meta = self._stage_note_for_send(note_id)
             args = [
                 "send",
                 "--to",
@@ -1519,13 +1630,36 @@ class SyncEngine:
             if rc != 0 or err_obj is not None or not isinstance(data, dict):
                 return {"ok": False, "error": _map_sync_error(err_obj, "发送笔记失败")}
             self._persist_state()
-            return {
+
+            ks_label, ks_platform = self._lookup_device_meta(dev_id)
+            eff_label = peer_label or ks_label or "已配对设备"
+            eff_platform = peer_platform or ks_platform
+            summary = None
+            if hasattr(self._vault, "record_note_synced"):
+                try:
+                    summary = self._vault.record_note_synced(
+                        note_id,
+                        dev_id,
+                        eff_label,
+                        eff_platform,
+                        synced_hash=inline_meta.get("contentHash"),
+                        synced_rev=inline_meta.get("rev"),
+                        local_device_id=inline_meta.get("originDeviceId") or "",
+                    )
+                except Exception:
+                    summary = None
+
+            out: dict[str, Any] = {
                 "ok": True,
                 "msgId": str(data.get("msg_id") or ""),
                 "itemId": str(data.get("item_id") or ""),
                 "mode": str(data.get("mode") or ""),
                 "totalBytes": int(data.get("total_bytes") or 0),
+                "peerLabel": eff_label,
             }
+            if summary is not None:
+                out["summary"] = summary
+            return out
         except FileNotFoundError:
             return {"ok": False, "error": "找不到该笔记"}
         except PermissionError as exc:
@@ -1536,6 +1670,131 @@ class SyncEngine:
             return {"ok": False, "error": "发送笔记失败"}
         finally:
             _secure_delete_dir(stage_dir)
+
+    def share_note(self, note_id: str, device_id: str = "", mode: str = "qr") -> dict[str, Any]:
+        """Unified 'Match-First -> Auto-Send' entry for the right-side share drop dock."""
+        if not note_id:
+            return {"ok": False, "error": "请选择要分享的笔记"}
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        try:
+            cfg_dir = self._ensure_hydrated()
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        ks = self._read_keystore_dict(cfg_dir)
+        info = self._extract_status_from_keystore(ks)
+        if not info["configured"]:
+            return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
+
+        # Ensure note exists before matching/sending
+        try:
+            self._vault.get_note(note_id)
+        except FileNotFoundError:
+            return {"ok": False, "error": "找不到该笔记"}
+
+        dev_id = (device_id or "").strip()
+        if dev_id:
+            # Paired device: fast match/reachability verification -> immediate v2 send
+            ping_res = self.ping()
+            if not ping_res.get("ok"):
+                return {"ok": False, "error": ping_res.get("error") or "无法连接中继服务"}
+
+            ks_label, ks_platform = self._lookup_device_meta(dev_id)
+            send_res = self.send_note(dev_id, note_id, peer_label=ks_label, peer_platform=ks_platform)
+            if not send_res.get("ok"):
+                return send_res
+            return {
+                "ok": True,
+                "state": "completed",
+                "phase": "sent",
+                "noteId": note_id,
+                "deviceId": dev_id,
+                "peerLabel": send_res.get("peerLabel") or ks_label or "已配对设备",
+                "latencyMs": int(ping_res.get("latencyMs") or 0),
+                "summary": send_res.get("summary"),
+            }
+
+        # Unpaired / New device: start pair offer (--include-relay) bound to pending_note_id
+        m = (mode or "qr").strip().lower()
+        if m not in ("qr", "sas"):
+            m = "qr"
+        args = ["pair", "offer", "--mode", m, "--include-relay"]
+        try:
+            sess = self._spawn_session(
+                kind="pair_offer",
+                mode=m,
+                sub_args=args,
+                pending_note_id=note_id,
+                phase="matching",
+                wait_ready_sec=10.0,
+            )
+            return self._serialize_session(sess)
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "发起匹配失败"}
+
+    def push_note(self, note_id: str, device_id: str = "") -> dict[str, Any]:
+        """Push updated revision of a synced note to its paired peer(s)."""
+        if not note_id:
+            return {"ok": False, "error": "请选择笔记"}
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        try:
+            note = self._vault.get_note(note_id)
+        except FileNotFoundError:
+            return {"ok": False, "error": "找不到该笔记"}
+
+        dev_id = (device_id or "").strip()
+        sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
+        peers = sync_meta.get("peers") if isinstance(sync_meta.get("peers"), dict) else {}
+
+        targets: list[tuple[str, str, str]] = []
+        if dev_id:
+            pinfo = peers.get(dev_id) or {}
+            targets.append((dev_id, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
+        else:
+            for pid, pinfo in peers.items():
+                if pid and not pid.startswith("peer:") and isinstance(pinfo, dict):
+                    targets.append((pid, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
+
+        if not targets:
+            return {"ok": False, "error": "该笔记尚未关联设备"}
+
+        pushed = 0
+        last_err = ""
+        latest_summary = None
+        for pid, plabel, pplat in targets:
+            res = self.send_note(pid, note_id, peer_label=plabel, peer_platform=pplat)
+            if res.get("ok"):
+                pushed += 1
+                if res.get("summary"):
+                    latest_summary = res["summary"]
+            else:
+                last_err = str(res.get("error") or "发送失败")
+
+        if pushed == 0:
+            return {"ok": False, "error": last_err or "同步失败"}
+        return {"ok": True, "pushedCount": pushed, "summary": latest_summary}
+
+    def check_inbox(self) -> dict[str, Any]:
+        """Quiet inbox check for topbar badge polling (never noisy when unconfigured)."""
+        if self.bin_path is None or not getattr(self._vault, "is_unlocked", False):
+            return {"ok": True, "count": 0, "items": []}
+        try:
+            cfg_dir = self._ensure_hydrated()
+            ks = self._read_keystore_dict(cfg_dir)
+            if not self._extract_status_from_keystore(ks)["configured"]:
+                return {"ok": True, "count": 0, "items": []}
+        except Exception:
+            return {"ok": True, "count": 0, "items": []}
+
+        res = self.list_inbox()
+        if not res.get("ok"):
+            return {"ok": True, "count": 0, "items": []}
+        items = res.get("items") or []
+        return {"ok": True, "count": len(items), "items": items}
 
     def send_oneshot(self, note_id: str, mode: str = "qr") -> dict[str, Any]:
         m = (mode or "qr").strip().lower()
@@ -1549,7 +1808,7 @@ class SyncEngine:
         stage_dir: Path | None = None
         try:
             self._ensure_hydrated()
-            stage_dir, meta_file, file_specs = self._stage_note_for_send(note_id)
+            stage_dir, meta_file, file_specs, _ = self._stage_note_for_send(note_id)
             args = [
                 "send",
                 "--oneshot",

@@ -371,32 +371,31 @@ class TestPortableVault(unittest.TestCase):
         upgraded_vm.unlock("MigratePass1")
         self.assertIn("LEGACY_OK", upgraded_vm.get_note(created["id"])["content"]["html"])
 
-        # 3. ocr_bootstrap.json import -> encrypted config.enc + secure deletion + key masking
-        secret_key = "ocr_TEST_SECRET_KEY_ABCDEF123456"
-        boot = new_dir / "ocr_bootstrap.json"
-        boot.write_text(
-            f'{{"endpoint": "http://127.0.0.1:18620/", "apiKey": "{secret_key}", "autoIndex": true}}',
-            encoding="utf-8",
-        )
+        # 3. Legacy ocr {endpoint, apiKey} auto-migrates to {host, port, autoIndex} (no apiKey!)
+        upgraded_vm._config["ocr"] = {
+            "endpoint": "http://127.0.0.1:18620/v1/ocr",
+            "apiKey": "legacy-key-should-be-dropped",
+            "autoIndex": True,
+        }
+        upgraded_vm._persist_config()
         upgraded_vm.lock()
         upgraded_vm.unlock("MigratePass1")
-        self.assertFalse(boot.exists(), "ocr_bootstrap.json must be deleted after import")
-        self.assertNotIn(secret_key.encode("utf-8"), (new_dir / "config.enc").read_bytes())
 
         api = RunNoteApi(upgraded_vm)
         pub_ocr = api.ocr_get_config()
         self.assertTrue(pub_ocr["ok"])
-        self.assertEqual(pub_ocr["endpoint"], "http://127.0.0.1:18620/")
-        self.assertTrue(pub_ocr["hasKey"])
-        self.assertNotIn(secret_key, str(pub_ocr))
-        self.assertNotIn(secret_key, str(api.get_config()))
+        self.assertEqual(pub_ocr["host"], "127.0.0.1")
+        self.assertEqual(pub_ocr["port"], 18620)
+        self.assertTrue(pub_ocr["configured"])
+        self.assertNotIn("apiKey", pub_ocr)
+        self.assertNotIn("legacy-key-should-be-dropped", str(api.get_config()))
 
-        # Saving config with empty api_key preserves existing key
-        saved_ocr = api.ocr_save_config("http://127.0.0.1:19999", "", False)
+        # Save host:port combo -> auto-splits cleanly
+        saved_ocr = api.ocr_save_config("127.0.0.1:19999", 0, False)
         self.assertTrue(saved_ocr["ok"])
-        self.assertTrue(saved_ocr["hasKey"])
+        self.assertEqual(saved_ocr["host"], "127.0.0.1")
+        self.assertEqual(saved_ocr["port"], 19999)
         self.assertFalse(saved_ocr["autoIndex"])
-        self.assertEqual(upgraded_vm.get_ocr_credentials()["apiKey"], secret_key)
 
         # 4. update_note_ocr_text returns structured dict
         ocr_res = upgraded_vm.update_note_ocr_text(created["id"], "手写关键词XYZ", append=True)
@@ -425,20 +424,21 @@ class TestPortableVault(unittest.TestCase):
         self.assertTrue((new_dir / "assets" / f"{a_hist}.rna").is_file())
         self.assertFalse((new_dir / "assets" / f"{a_orphan}.rna").is_file())
 
-        # 6. End-to-end RunNoteApi OCR bridge wiring (mocked ocr_client)
+        # 6. End-to-end RunNoteApi OCR bridge wiring (v1.2 IP + Port, mocked ocr_client)
         from unittest import mock
 
         with mock.patch("runnote.ocr_client.ocr_ping", return_value={"ok": True, "latencyMs": 42, "statusText": "已连通 42ms"}) as m_ping:
             ping_res = api.ocr_ping()
             self.assertTrue(ping_res["ok"])
             self.assertEqual(ping_res["latencyMs"], 42)
-            m_ping.assert_called_once()
+            m_ping.assert_called_once_with("127.0.0.1", 19999)
 
         with mock.patch("runnote.ocr_client.ocr_recognize_bytes", return_value={"ok": True, "text": "桥接识别词999", "elapsedMs": 88}):
             rec_res = api.ocr_recognize_asset(a_live, n_asset["id"], True)
             self.assertTrue(rec_res["ok"])
             self.assertEqual(rec_res["text"], "桥接识别词999")
             self.assertTrue(rec_res["updated"])
+            self.assertIn(a_live, upgraded_vm.get_note(n_asset["id"])["syncMeta"]["ocrAssetIds"])
             hits = api.search_notes("桥接识别词999")
             self.assertTrue(hits["ok"])
             self.assertEqual(len(hits["results"]), 1)
@@ -449,6 +449,92 @@ class TestPortableVault(unittest.TestCase):
             self.assertTrue(du_res["ok"])
             self.assertEqual(du_res["text"], "桥接识别词999")
             self.assertFalse(du_res["updated"])
+
+    def test_v12_reorder_markdown_import_and_3way_sync_merge(self):
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("local")
+        api = RunNoteApi(vm)
+
+        # 1. Markdown import places note at top sortOrder
+        imp = api.import_markdown_note("", "# 导入测试\n\n- [x] 已完成\n- [ ] 待办项\n\n**加粗** 与 `代码`")
+        self.assertTrue(imp["ok"])
+        self.assertEqual(imp["note"]["title"], "导入测试")
+        self.assertIn('data-checked="true"', imp["note"]["content"]["html"])
+        self.assertIn("<strong>加粗</strong>", imp["note"]["content"]["html"])
+
+        # 2. Drag reorder within unpinned group & persistence across unlock
+        unpinned = [n for n in vm.list_notes() if not n["pinned"]]
+        self.assertGreaterEqual(len(unpinned), 3)
+        n0, n1, n2 = unpinned[0]["id"], unpinned[1]["id"], unpinned[2]["id"]
+        ro = api.reorder_note(n2, before_id=n0, after_id=n1)
+        self.assertTrue(ro["ok"])
+        reordered_unpinned = [n["id"] for n in ro["notes"] if not n["pinned"]]
+        self.assertEqual(reordered_unpinned[:3], [n0, n2, n1])
+
+        # 3. Deterministic 3-way sync merge: created -> unchanged -> fast-forward -> conflict
+        note_id = n0
+        orig = vm.get_note(note_id)
+        from runnote.vault import compute_note_content_hash
+
+        orig_hash = compute_note_content_hash(orig)
+        vm.record_note_synced(note_id, "dev-android-1", "Pixel 9", "android", synced_hash=orig_hash, synced_rev=1)
+        self.assertEqual(vm._index[note_id]["syncBadge"], "synced")
+
+        # AutoPush toggle
+        ap_res = api.sync_set_note_autopush(note_id, True)
+        self.assertTrue(ap_res["ok"])
+        self.assertTrue(ap_res["autoPush"])
+        self.assertTrue(ap_res["summary"]["autoPush"])
+
+        # Fast-forward update from Android (baseHash == local contentHash)
+        inc_ff = dict(orig)
+        inc_ff["title"] = "Android 更新标题"
+        inc_ff["content"] = {"html": "<p>来自手机的新增内容</p>", "markdown": "来自手机的新增内容", "embeds": []}
+        inc_ff["updatedAt"] = "2099-01-01T00:00:01Z"
+        ff_res = vm.apply_incoming_sync_note(
+            inc_ff,
+            sender_id="dev-android-1",
+            sender_label="Pixel 9",
+            sender_platform="android",
+            incoming_meta={"rev": 2, "baseHash": orig_hash, "ocrText": "手机OCR文字"},
+        )
+        self.assertEqual(ff_res["action"], "updated")
+        self.assertEqual(vm.get_note(note_id)["title"], "Android 更新标题")
+        self.assertTrue(any(v["label"] == "同步前" for v in vm.list_note_history(note_id)))
+
+        # Idempotent unchanged pull
+        same_res = vm.apply_incoming_sync_note(
+            inc_ff,
+            sender_id="dev-android-1",
+            sender_label="Pixel 9",
+            sender_platform="android",
+            incoming_meta={"rev": 2, "baseHash": orig_hash},
+        )
+        self.assertEqual(same_res["action"], "unchanged")
+
+        # Concurrent conflict: both Windows & Android edit offline from ff_hash
+        ff_hash = compute_note_content_hash(vm.get_note(note_id))
+        local_edit = vm.get_note(note_id)
+        local_edit["content"] = {"html": "<p>Windows 离线修改</p>", "embeds": []}
+        vm.save_note(local_edit, skip_auto_history=True)
+        self.assertEqual(vm._index[note_id]["syncBadge"], "dirty")
+
+        inc_conflict = dict(local_edit)
+        inc_conflict["content"] = {"html": "<p>Android 离线并发修改</p>", "embeds": []}
+        inc_conflict["updatedAt"] = "2099-02-01T00:00:00Z"
+        conf_res = vm.apply_incoming_sync_note(
+            inc_conflict,
+            sender_id="dev-android-1",
+            sender_label="Pixel 9",
+            sender_platform="android",
+            incoming_meta={"rev": 3, "baseHash": ff_hash},
+        )
+        self.assertEqual(conf_res["action"], "conflict")
+        self.assertIn("conflictCopy", conf_res)
+        self.assertIn("冲突副本", conf_res["conflictCopy"]["title"])
+        # Newer Android edit is on main note, Windows edit preserved in sibling copy
+        self.assertIn("Android 离线并发修改", vm.get_note(note_id)["content"]["html"])
+        self.assertIn("Windows 离线修改", vm.get_note(conf_res["conflictCopy"]["id"])["content"]["html"])
 
 
 if __name__ == "__main__":

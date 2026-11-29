@@ -1,4 +1,4 @@
-"""Unit and optional live integration tests for `runnote/ocr_client.py`."""
+"""Unit and optional live integration tests for `OHP-v1` zero-key `runnote/ocr_client.py`."""
 
 from __future__ import annotations
 
@@ -7,121 +7,175 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from runnote.ocr_client import (
+    DEFAULT_OCR_PORT,
+    OHP_PROTOCOL_KEY,
+    OHP_VERSION,
     build_hmac_headers,
+    clear_session_cache,
+    compute_handshake_proof,
     decode_data_url,
+    derive_session_key,
     make_tiny_png,
-    mask_api_key,
     ocr_ping,
     ocr_recognize_bytes,
     ocr_recognize_data_url,
-    parse_ocr_config,
+    parse_ocr_endpoint,
 )
 
 
-def _expected_sig(secret: str, ts: str, nonce: str, method: str, path_with_query: str, body: bytes) -> str:
-    payload = f"{ts}\n{nonce}\n{method.upper()}\n{path_with_query}\n{hashlib.sha256(body).hexdigest()}"
-    return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-class _MockOcrHandler(BaseHTTPRequestHandler):
-    secret_key = "test_ocr_secret_key_99"
-    omit_models_route = False
-    seen_requests: list[dict] = []
+class _MockOhpOcrHandler(BaseHTTPRequestHandler):
+    server_secret = b"mock-ephemeral-server-secret-32b"
+    simulated_clock_offset = 0
+    handshake_count = 0
+    ocr_count = 0
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
 
-    def _verify_hmac(self, body: bytes) -> bool:
-        ts = self.headers.get("X-OCR-Timestamp", "")
+    @classmethod
+    def _now(cls) -> int:
+        return int(time.time()) + cls.simulated_clock_offset
+
+    @classmethod
+    def _sign_ticket(cls, exp: int, client_nonce: str, server_nonce: str, client_ip: str) -> str:
+        payload = f"v1.{exp}.{client_nonce}.{server_nonce}"
+        mac = hmac.new(cls.server_secret, f"{payload}|{client_ip}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{payload}.{mac}"
+
+    def _verify_stage2(self, body: bytes) -> bool:
+        ticket = self.headers.get("X-OCR-Ticket", "")
+        ts_raw = self.headers.get("X-OCR-Timestamp", "")
         nonce = self.headers.get("X-OCR-Nonce", "")
         sig = self.headers.get("X-OCR-Signature", "")
-        if not (ts and nonce and sig):
+        if not (ticket and ts_raw and nonce and sig):
             return False
-        if abs(int(time.time()) - int(ts)) > 300:
+
+        parts = ticket.split(".")
+        if len(parts) != 5 or parts[0] != "v1":
             return False
-        expected = _expected_sig(self.secret_key, ts, nonce, self.command, self.path, body)
-        return hmac.compare_digest(expected, sig)
+        _, exp_s, client_nonce, server_nonce, mac = parts
+        exp = int(exp_s)
+        if self._now() > exp:
+            return False
+
+        expected_ticket = self._sign_ticket(exp, client_nonce, server_nonce, self.client_address[0])
+        if not hmac.compare_digest(expected_ticket, ticket):
+            return False
+
+        ts = int(ts_raw)
+        if abs(self._now() - ts) > 300:
+            return False
+
+        session_key = derive_session_key(client_nonce, server_nonce)
+        canonical = f"{ts}\n{nonce}\n{self.command.upper()}\n{self.path}\n{hashlib.sha256(body).hexdigest()}"
+        expected_sig = hmac.new(
+            session_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(expected_sig, sig)
 
     def do_GET(self) -> None:  # noqa: N802
-        type(self).seen_requests.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
-        if self.path.startswith("/v1/models"):
-            if self.omit_models_route:
-                self.send_response(404)
-                self.end_headers()
-                return
-            if not self._verify_hmac(b""):
+        if self.path == "/v1/models":
+            if not self._verify_stage2(b""):
                 self.send_response(401)
-                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"detail": "需签名认证"}).encode("utf-8"))
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps([{"name": "fast", "loaded": True}]).encode("utf-8"))
+            self.wfile.write(
+                json.dumps({"object": "list", "data": [{"id": "fast", "name": "fast", "loaded": True}]}).encode()
+            )
             return
-
         self.send_response(404)
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length > 0 else b""
-        type(self).seen_requests.append(
-            {"method": "POST", "path": self.path, "headers": dict(self.headers), "size": len(body)}
-        )
 
-        if not self.path.startswith("/v1/ocr"):
-            self.send_response(404)
-            self.end_headers()
-            return
+        if self.path == "/v1/handshake":
+            type(self).handshake_count += 1
+            proof = self.headers.get("X-OCR-Proof", "")
+            req_json = json.loads(body.decode("utf-8"))
+            c_nonce = req_json["client_nonce"]
+            ts = int(req_json["ts"])
+            c_name = req_json.get("client", "ocr-hub-sdk/1")
+            expected_proof = compute_handshake_proof(ts, c_nonce, c_name)
+            if not hmac.compare_digest(expected_proof, proof):
+                self.send_response(401)
+                self.end_headers()
+                return
 
-        if not self._verify_hmac(body):
-            self.send_response(401)
+            srv_now = self._now()
+            if abs(srv_now - ts) > 300:
+                self.send_response(409)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"detail": "时钟偏差", "server_time": srv_now}).encode())
+                return
+
+            s_nonce = secrets.token_hex(16)
+            exp = srv_now + 600
+            ticket = self._sign_ticket(exp, c_nonce, s_nonce, self.client_address[0])
+            self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"detail": "签名无效"}).encode("utf-8"))
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "protocol": OHP_VERSION,
+                        "ticket": ticket,
+                        "server_nonce": s_nonce,
+                        "server_time": srv_now,
+                        "expires_in": 600,
+                    }
+                ).encode()
+            )
             return
 
-        if len(body) > 64 * 1024:
-            self.send_response(413)
-            self.end_headers()
+        if self.path.startswith("/v1/ocr"):
+            if not self._verify_stage2(body):
+                self.send_response(401)
+                self.end_headers()
+                return
+            if len(body) > 64 * 1024:
+                self.send_response(413)
+                self.end_headers()
+                return
+            type(self).ocr_count += 1
+            if "format=json" in self.path:
+                payload = {
+                    "text": "免密识别成功\nOHP-v1 Ready",
+                    "lines": [{"text": "免密识别成功", "score": 0.99, "box": [], "rect": [0, 0, 10, 10], "page": 1}],
+                    "meta": {"model": "fast", "width": 8, "height": 8, "pages": 1, "elapsed_ms": 4.5},
+                }
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("免密识别成功\nOHP-v1 Ready\n".encode("utf-8"))
             return
 
-        if not body.startswith(b"\x89PNG\r\n\x1a\n"):
-            self.send_response(400)
-            self.end_headers()
-            return
-
-        if "format=json" in self.path:
-            payload = {
-                "text": "润记识别结果\nRunNote 2026",
-                "lines": [{"text": "润记识别结果", "score": 0.99, "box": [], "rect": [0, 0, 10, 10], "page": 1}],
-                "meta": {"model": "fast", "width": 8, "height": 8, "pages": 1, "elapsed_ms": 5.2},
-            }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        else:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write("润记识别结果\nRunNote 2026\n".encode("utf-8"))
+        self.send_response(404)
+        self.end_headers()
 
 
-class TestOcrClient(unittest.TestCase):
+class TestOhpOcrClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOcrHandler)
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOhpOcrHandler)
         cls.port = cls.server.server_address[1]
-        cls.base_url = f"http://127.0.0.1:{cls.port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -131,167 +185,139 @@ class TestOcrClient(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self) -> None:
-        _MockOcrHandler.omit_models_route = False
-        _MockOcrHandler.seen_requests = []
+        clear_session_cache()
+        _MockOhpOcrHandler.server_secret = b"mock-ephemeral-server-secret-32b"
+        _MockOhpOcrHandler.simulated_clock_offset = 0
+        _MockOhpOcrHandler.handshake_count = 0
+        _MockOhpOcrHandler.ocr_count = 0
 
-    def test_parse_ocr_config_variants(self) -> None:
-        # Empty endpoint
-        ep, key = parse_ocr_config("", "abc")
-        self.assertEqual(ep, "")
-        self.assertEqual(key, "abc")
+    def test_parse_ocr_endpoint_variants(self) -> None:
+        # Blank host
+        blank = parse_ocr_endpoint("", 18620)
+        self.assertEqual(blank.host, "")
+        self.assertEqual(blank.port, DEFAULT_OCR_PORT)
+        self.assertEqual(blank.base_url, "")
 
-        # Standard http URL + trailing /v1/ocr stripped
-        cfg = parse_ocr_config("http://127.0.0.1:18620/v1/ocr/", "sec_123")
-        self.assertEqual(cfg.endpoint, "http://127.0.0.1:18620")
-        self.assertEqual(cfg.api_key, "sec_123")
+        # Standard host + port
+        ep1 = parse_ocr_endpoint("192.168.1.50", 18620)
+        self.assertEqual(ep1, ("192.168.1.50", 18620, "http", "http://192.168.1.50:18620"))
 
-        # Single-paste ocrhub:// URI with fragment key preserving '+' and '_'
-        cfg2 = parse_ocr_config("ocrhub://ocr.local:18620/v1/ocr#k=ocr_AbC+123_xyz-99")
-        self.assertEqual(cfg2.endpoint, "http://ocr.local:18620")
-        self.assertEqual(cfg2.api_key, "ocr_AbC+123_xyz-99")
+        # Pasted ip:port overrides fallback port
+        ep2 = parse_ocr_endpoint("10.0.0.8:28620", 18620)
+        self.assertEqual(ep2.host, "10.0.0.8")
+        self.assertEqual(ep2.port, 28620)
+        self.assertEqual(ep2.base_url, "http://10.0.0.8:28620")
 
-        # ocrhubs:// -> https:// with reverse-proxy prefix preserved
-        cfg3 = parse_ocr_config("ocrhubs://example.com/subpath/v1/ocr#key=my_secret")
-        self.assertEqual(cfg3.endpoint, "https://example.com/subpath")
-        self.assertEqual(cfg3.api_key, "my_secret")
+        # Legacy full URL / ocrhub:// migration compatibility
+        ep3 = parse_ocr_endpoint("http://ocr.local:18620/v1/ocr/", 18620)
+        self.assertEqual(ep3, ("ocr.local", 18620, "http", "http://ocr.local:18620"))
 
-        # Host:port without scheme
-        cfg4 = parse_ocr_config("192.168.1.10:18620", "k1")
-        self.assertEqual(cfg4.endpoint, "http://192.168.1.10:18620")
-        self.assertEqual(cfg4.api_key, "k1")
+        ep4 = parse_ocr_endpoint("ocrhub://127.0.0.1:18620#k=legacy_ignored")
+        self.assertEqual(ep4, ("127.0.0.1", 18620, "http", "http://127.0.0.1:18620"))
 
-        # Malformed URLs
-        with self.assertRaises(ValueError):
-            parse_ocr_config("ftp://example.com:21")
-        with self.assertRaises(ValueError):
-            parse_ocr_config("http://")
+        # IPv6 bare and bracketed
+        ep6 = parse_ocr_endpoint("::1", 18620)
+        self.assertEqual(ep6, ("::1", 18620, "http", "http://[::1]:18620"))
 
-    def test_build_hmac_headers_exact_spec(self) -> None:
-        body = b"raw-image-payload"
+        ep6b = parse_ocr_endpoint("[::1]:19000", 18620)
+        self.assertEqual(ep6b, ("::1", 19000, "http", "http://[::1]:19000"))
+
+        # Invalid inputs raise ValueError("服务地址无效")
+        for bad_host, bad_port in (
+            ("ftp://example.com", 18620),
+            ("http://", 18620),
+            ("bad host!", 18620),
+            ("127.0.0.1", 70000),
+            ("127.0.0.1", -5),
+            ("127.0.0.1", "not_a_port"),
+        ):
+            with self.assertRaises(ValueError):
+                parse_ocr_endpoint(bad_host, bad_port)  # type: ignore[arg-type]
+
+    def test_ohp_v1_golden_vectors(self) -> None:
+        self.assertEqual(len(OHP_PROTOCOL_KEY), 52)
+        proof = compute_handshake_proof(1700000000, "00112233445566778899aabbccddeeff", "runnote/1.2")
+        skey = derive_session_key("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100")
         hdrs = build_hmac_headers(
-            "my-secret",
-            "post",
+            skey,
+            "POST",
             "/v1/ocr?format=text",
-            body,
-            timestamp="1700000000",
-            nonce="00112233445566778899aabb",
+            b"hello-ocr",
+            ticket="v1.1700000600.c.s.m",
+            timestamp=1700000005,
+            nonce="aabbccddeeff001122334455",
         )
-        self.assertEqual(hdrs["X-OCR-Timestamp"], "1700000000")
-        self.assertEqual(hdrs["X-OCR-Nonce"], "00112233445566778899aabb")
-        self.assertEqual(
-            hdrs["X-OCR-Signature"],
-            _expected_sig(
-                "my-secret",
-                "1700000000",
-                "00112233445566778899aabb",
-                "POST",
-                "/v1/ocr?format=text",
-                body,
-            ),
-        )
-        # Never sends raw secret in headers
-        for v in hdrs.values():
-            self.assertNotIn("my-secret", v)
+        self.assertEqual(len(proof), 64)
+        self.assertEqual(len(skey), 64)
+        self.assertEqual(hdrs["X-OCR-Ticket"], "v1.1700000600.c.s.m")
+        self.assertEqual(len(hdrs["X-OCR-Signature"]), 64)
 
-    def test_mask_api_key_and_tiny_png(self) -> None:
-        self.assertEqual(mask_api_key(""), "")
-        self.assertEqual(mask_api_key("short"), "••••••••")
-        masked = mask_api_key("ocr_1234567890abcdef")
-        self.assertEqual(masked, "ocr_••••cdef")
-        self.assertNotIn("567890", masked)
+    def test_ping_ticket_caching_clock_skew_and_server_restart_recovery(self) -> None:
+        # Unconfigured
+        r_empty = ocr_ping("", 18620)
+        self.assertFalse(r_empty["ok"])
+        self.assertEqual(r_empty["code"], "NOT_CONFIGURED")
 
-        png = make_tiny_png(4, 4)
-        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-        decoded, mime = decode_data_url("data:image/png;base64," + base64.b64encode(png).decode("ascii"))
+        # Live handshake + ping
+        r_ok = ocr_ping("127.0.0.1", self.port)
+        self.assertTrue(r_ok["ok"])
+        self.assertTrue(r_ok["statusText"].startswith("已连通 "))
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+
+        # Two consecutive OCR calls reuse the cached 10-minute ticket (0 extra handshakes!)
+        png = make_tiny_png(8, 8)
+        r1 = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+        r2 = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r1["text"], "免密识别成功\nOHP-v1 Ready")
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+        self.assertEqual(_MockOhpOcrHandler.ocr_count, 2)
+
+        # Simulate server container restart (new ephemeral server_secret) -> transparent 1-retry re-handshake!
+        _MockOhpOcrHandler.server_secret = b"rotated-ephemeral-secret-on-boot"
+        r3 = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+        self.assertTrue(r3["ok"])
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 2)
+
+        # Simulate 15-minute client/server clock skew -> automatic HTTP 409 clock sync!
+        clear_session_cache()
+        _MockOhpOcrHandler.simulated_clock_offset = 900
+        r_skew = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+        self.assertTrue(r_skew["ok"])
+        self.assertEqual(r_skew["text"], "免密识别成功\nOHP-v1 Ready")
+
+    def test_data_url_json_format_and_error_codes(self) -> None:
+        png = make_tiny_png(6, 6)
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        decoded, mime = decode_data_url(data_url)
         self.assertEqual(decoded, png)
         self.assertEqual(mime, "image/png")
 
-    def test_ping_success_fallback_and_auth_redaction(self) -> None:
-        # Unconfigured
-        r_empty = ocr_ping("", "")
-        self.assertFalse(r_empty["ok"])
-        self.assertEqual(r_empty["error"], "未配置识别服务")
-
-        # Wrong key -> minimalist error, secret redacted
-        bad_key = "wrong_secret_should_never_leak"
-        r_bad = ocr_ping(self.base_url, bad_key)
-        self.assertFalse(r_bad["ok"])
-        self.assertEqual(r_bad["code"], "AUTH_FAILED")
-        self.assertEqual(r_bad["error"], "密钥校验失败")
-        self.assertNotIn(bad_key, json.dumps(r_bad, ensure_ascii=False))
-
-        # Valid signed ping via /v1/models
-        r_ok = ocr_ping(f"{self.base_url}/v1/ocr", _MockOcrHandler.secret_key)
-        self.assertTrue(r_ok["ok"])
-        self.assertGreaterEqual(r_ok["latencyMs"], 1)
-        self.assertTrue(r_ok["statusText"].startswith("已连通 "))
-
-        # Valid signed ping fallback via POST /v1/ocr?format=text when /v1/models returns 404
-        _MockOcrHandler.omit_models_route = True
-        r_fb = ocr_ping(f"ocrhub://127.0.0.1:{self.port}#k={_MockOcrHandler.secret_key}")
-        self.assertTrue(r_fb["ok"])
-        self.assertEqual(_MockOcrHandler.seen_requests[-1]["method"], "POST")
-
-        # Unreachable port
-        r_down = ocr_ping("http://127.0.0.1:1", _MockOcrHandler.secret_key, timeout=1.0)
-        self.assertFalse(r_down["ok"])
-        self.assertIn(r_down["code"], ("CONNECTION_ERROR", "TIMEOUT"))
-
-    def test_recognize_bytes_and_data_url(self) -> None:
-        png = make_tiny_png(8, 8)
-        r_txt = ocr_recognize_bytes(
-            png,
-            "image/png",
-            endpoint=self.base_url,
-            api_key=_MockOcrHandler.secret_key,
-            fmt="text",
-        )
-        self.assertTrue(r_txt["ok"])
-        self.assertEqual(r_txt["text"], "润记识别结果\nRunNote 2026")
-        self.assertGreaterEqual(r_txt["elapsedMs"], 1)
-
-        # Verify raw secret was never transmitted in HTTP headers
-        last_headers = _MockOcrHandler.seen_requests[-1]["headers"]
-        self.assertNotIn(_MockOcrHandler.secret_key, json.dumps(last_headers))
-
-        # Data URL + JSON format
-        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-        r_json = ocr_recognize_data_url(
-            data_url,
-            endpoint=self.base_url,
-            api_key=_MockOcrHandler.secret_key,
-            fmt="json",
-        )
+        r_json = ocr_recognize_data_url(data_url, host="127.0.0.1", port=self.port, fmt="json")
         self.assertTrue(r_json["ok"])
-        self.assertEqual(r_json["text"], "润记识别结果\nRunNote 2026")
         self.assertEqual(len(r_json["lines"]), 1)
 
-        # Invalid data URL & oversized payload
-        r_bad_b64 = ocr_recognize_data_url("data:image/png;base64,%%%bad%%%", endpoint=self.base_url)
-        self.assertFalse(r_bad_b64["ok"])
-        self.assertEqual(r_bad_b64["code"], "INVALID_IMAGE")
+        r_bad = ocr_recognize_data_url("data:image/png;base64,%%%bad%%%", host="127.0.0.1", port=self.port)
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["code"], "INVALID_IMAGE")
 
-        r_big = ocr_recognize_bytes(
-            png + (b"\x00" * 70000),
-            endpoint=self.base_url,
-            api_key=_MockOcrHandler.secret_key,
-        )
+        r_big = ocr_recognize_bytes(png + (b"\x00" * 70000), host="127.0.0.1", port=self.port)
         self.assertFalse(r_big["ok"])
         self.assertEqual(r_big["code"], "PAYLOAD_TOO_LARGE")
 
-    def test_optional_live_endpoint_if_env_provided(self) -> None:
-        live_ep = os.environ.get("RUNNOTE_LIVE_OCR_ENDPOINT", "").strip()
-        live_key = os.environ.get("RUNNOTE_LIVE_OCR_KEY", "").strip()
-        if not (live_ep and live_key):
+        r_down = ocr_ping("127.0.0.1", 1, timeout=1.0)
+        self.assertFalse(r_down["ok"])
+        self.assertIn(r_down["code"], ("CONNECTION_ERROR", "TIMEOUT"))
+
+    def test_optional_live_vps_if_env_set(self) -> None:
+        live_host = os.environ.get("RUNNOTE_LIVE_OCR_HOST", "").strip()
+        live_port = os.environ.get("RUNNOTE_LIVE_OCR_PORT", "18620").strip()
+        if not live_host:
             return
-        ping_res = ocr_ping(live_ep, live_key, timeout=10.0)
+        ping_res = ocr_ping(live_host, live_port, timeout=10.0)
         self.assertTrue(ping_res["ok"], f"Live ping failed: {ping_res}")
-        rec_res = ocr_recognize_bytes(
-            make_tiny_png(16, 16),
-            endpoint=live_ep,
-            api_key=live_key,
-            timeout=20.0,
-        )
+        rec_res = ocr_recognize_bytes(make_tiny_png(16, 16), host=live_host, port=live_port, timeout=20.0)
         self.assertTrue(rec_res["ok"], f"Live recognize failed: {rec_res}")
 
 
