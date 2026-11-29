@@ -120,10 +120,10 @@ class TestPortableVault(unittest.TestCase):
         with self.assertRaises(PermissionError):
             vm.lock()
 
-        # Upgrade local -> password
+        # Upgrade local -> password MUST NOT back up plaintext localKey into backups/
         st = vm.set_or_change_password("", "FirstPass!88")
         self.assertEqual(st["authMode"], "password")
-        self.assertTrue(list((self.data_dir / "backups").glob("vault_*.json.bak")))
+        self.assertEqual(list((self.data_dir / "backups").glob("vault_*.json.bak")), [])
 
         # Lock and unlock with new password
         vm.lock()
@@ -133,8 +133,9 @@ class TestPortableVault(unittest.TestCase):
         with self.assertRaises(VaultAuthError):
             vm.set_or_change_password("BadCurrent", "SecondPass!99")
 
-        # Valid password change re-wraps DEK without losing notes
+        # Valid password change re-wraps DEK without losing notes and creates password-mode backup
         vm.set_or_change_password("FirstPass!88", "SecondPass!99")
+        self.assertTrue(list((self.data_dir / "backups").glob("vault_*.json.bak")))
         vm.lock()
         with self.assertRaises(VaultAuthError):
             vm.unlock("FirstPass!88")
@@ -535,6 +536,180 @@ class TestPortableVault(unittest.TestCase):
         # Newer Android edit is on main note, Windows edit preserved in sibling copy
         self.assertIn("Android 离线并发修改", vm.get_note(note_id)["content"]["html"])
         self.assertIn("Windows 离线修改", vm.get_note(conf_res["conflictCopy"]["id"])["content"]["html"])
+
+    def test_v123_hardening_backup_corruption_manifest_asset_and_threads(self):
+        import json
+        import threading
+        import zipfile
+        from runnote.crypto import KIND_ASSET, encrypt_envelope
+
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("password", "hardening-pass-1234")
+        n, _ = vm.create_note({"type": "text", "title": "存活笔记", "content": {"html": "<p>安全内容</p>", "embeds": []}})
+
+        # 1. Corrupt non-ZIP backup fails with VaultCorruptionError WITHOUT wiping existing vault
+        bad_zip = Path(self._tmp.name) / "corrupt.rnbak"
+        bad_zip.write_bytes(b"not-a-valid-zip-file")
+        with self.assertRaises(VaultCorruptionError):
+            vm.restore_backup(bad_zip)
+        self.assertEqual(vm.get_note(n["id"])["title"], "存活笔记")
+
+        # 2. Zip-slip / backslash path backup fails WITHOUT wiping existing vault
+        slip_zip = Path(self._tmp.name) / "slip.rnbak"
+        with zipfile.ZipFile(slip_zip, "w") as zf:
+            zf.writestr("vault.json", json.dumps({"vaultId": "v1", "wrappedDek": {}}))
+            zf.writestr(r"notes\..\evil.rn", b"evil")
+        with self.assertRaises(VaultCorruptionError):
+            vm.restore_backup(slip_zip)
+        self.assertEqual(vm.get_note(n["id"])["title"], "存活笔记")
+
+        # 3. Empty asset rejected & corrupted asset meta header raises VaultCorruptionError
+        with self.assertRaises(ValueError):
+            vm.save_asset("data:image/png;base64,")
+        fake_aid = "a" * 64
+        bad_payload = (99999).to_bytes(4, "big") + b"{}"
+        (vm.assets_dir / f"{fake_aid}.rna").write_bytes(
+            encrypt_envelope(bad_payload, bytes(vm._dek), kind=KIND_ASSET, file_id=fake_aid, compress=False)
+        )
+        with self.assertRaises(VaultCorruptionError):
+            vm.get_asset_bytes(fake_aid)
+
+        # 4. Concurrent multi-thread note writes + reads serialize safely via VaultManager._lock
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                for step in range(4):
+                    cur = vm.get_note(n["id"])
+                    cur["title"] = f"并发标题-{idx}-{step}"
+                    vm.save_note(cur, skip_auto_history=True)
+                    _ = vm.list_notes()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        self.assertEqual(errors, [])
+
+        # 5. Corrupt vault.json does not crash status() on fresh launch and raises VaultCorruptionError on unlock()
+        vm.lock()
+        vm.manifest_path.write_text("{broken json", encoding="utf-8")
+        vm_reopen = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        st = vm_reopen.status()
+        self.assertTrue(st.get("exists"))
+        self.assertTrue(st.get("corrupt"))
+        with self.assertRaises(VaultCorruptionError):
+            vm_reopen.unlock("hardening-pass-1234")
+
+    def test_p0_local_to_password_no_localkey_backup_leak(self):
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("local")
+        # Plant a historical localKey backup to confirm upgrade scrubs it too
+        stale_bak = vm.backups_dir / "vault_20250101_000000.json.bak"
+        stale_bak.write_text('{"authMode":"local","localKey":"LEAKED_KEY"}', encoding="utf-8")
+
+        vm.set_or_change_password("", "strong-pass-99")
+        for bak in vm.backups_dir.glob("*.bak"):
+            self.assertNotIn("localKey", bak.read_text(encoding="utf-8", errors="ignore"))
+        self.assertFalse(stale_bak.exists())
+
+        # Subsequent password -> password change DOES create a backup (without localKey)
+        vm.set_or_change_password("strong-pass-99", "strong-pass-100")
+        baks = list(vm.backups_dir.glob("vault_*.json.bak"))
+        self.assertEqual(len(baks), 1)
+        self.assertNotIn("localKey", baks[0].read_text(encoding="utf-8"))
+
+    def test_p0_3way_merge_android_markdown_roundtrip_and_asset_markdown(self):
+        from runnote.vault import compute_note_content_hash, html_to_markdown, markdown_to_html
+
+        # P0-6: Markdown <-> HTML encrypted asset:// image roundtrip
+        aid = "0123456789abcdef" * 4
+        rendered = markdown_to_html(f'![架构图 "v1"](asset://{aid})\n\n正文')
+        self.assertIn(f'class="rn-image-block"', rendered)
+        self.assertIn(f'data-asset-id="{aid}"', rendered)
+        self.assertIn('alt="架构图 &quot;v1&quot;"', rendered)
+        back_md = html_to_markdown(rendered)
+        self.assertIn(f"![image](asset://{aid})", back_md)
+
+        # P0-2: Android Markdown-only note created -> updated on Android twice -> ZERO false conflict!
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("local")
+        android_v1 = {
+            "id": "note-android-md-1",
+            "type": "text",
+            "title": "手机草稿",
+            "tags": ["随记"],
+            "updatedAt": "2099-03-01T10:00:00Z",
+            "content": {"markdown": "# 第一版\n\n来自手机"},
+        }
+        h_a1 = compute_note_content_hash(android_v1)
+        r1 = vm.apply_incoming_sync_note(
+            android_v1,
+            sender_id="dev-android-9",
+            sender_label="Pixel",
+            sender_platform="android",
+            incoming_meta={"rev": 1, "contentHash": h_a1, "baseHash": ""},
+        )
+        self.assertEqual(r1["action"], "created")
+        self.assertEqual(r1["summary"]["syncBadge"], "synced")
+
+        # Re-delivering identical Android v1 is idempotent unchanged
+        r_dup = vm.apply_incoming_sync_note(
+            android_v1,
+            sender_id="dev-android-9",
+            sender_label="Pixel",
+            sender_platform="android",
+            incoming_meta={"rev": 1, "contentHash": h_a1, "baseHash": ""},
+        )
+        self.assertEqual(r_dup["action"], "unchanged")
+
+        # Android edits v1 -> v2 (Windows untouched) -> MUST fast-forward ("updated"), NEVER false conflict!
+        android_v2 = {
+            "id": "note-android-md-1",
+            "type": "text",
+            "title": "手机草稿",
+            "tags": ["随记"],
+            "updatedAt": "2099-03-01T10:05:00Z",
+            "content": {"markdown": "# 第二版\n\n手机继续补充"},
+        }
+        h_a2 = compute_note_content_hash(android_v2)
+        r2 = vm.apply_incoming_sync_note(
+            android_v2,
+            sender_id="dev-android-9",
+            sender_label="Pixel",
+            sender_platform="android",
+            incoming_meta={"rev": 2, "contentHash": h_a2, "baseHash": h_a1},
+        )
+        self.assertEqual(r2["action"], "updated")
+        self.assertNotIn("conflictCopy", r2)
+        self.assertEqual(r2["summary"]["syncBadge"], "synced")
+        self.assertIn("手机继续补充", vm.get_note("note-android-md-1")["content"]["html"])
+
+        # True concurrent edit (Windows edits offline AND Android edits from h_a2) -> MUST create conflict copy
+        win_edit = vm.get_note("note-android-md-1")
+        win_edit["content"] = {"html": "<p>Windows 离线改动</p>", "embeds": []}
+        vm.save_note(win_edit, skip_auto_history=True)
+        android_v3 = {
+            "id": "note-android-md-1",
+            "type": "text",
+            "title": "手机草稿",
+            "tags": ["随记"],
+            "updatedAt": "2099-03-01T10:10:00Z",
+            "content": {"markdown": "# 第三版\n\nAndroid 并发改动"},
+        }
+        h_a3 = compute_note_content_hash(android_v3)
+        r3 = vm.apply_incoming_sync_note(
+            android_v3,
+            sender_id="dev-android-9",
+            sender_label="Pixel",
+            sender_platform="android",
+            incoming_meta={"rev": 3, "contentHash": h_a3, "baseHash": h_a2},
+        )
+        self.assertEqual(r3["action"], "conflict")
+        self.assertIn("conflictCopy", r3)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,8 @@ from runnote.sync_engine import (
     SyncEngine,
     _unseal_builtin_relay_uri,
     encode_qr_matrix,
+    extract_pair_input,
+    extract_relay_uri,
     find_synctool_binary,
     generate_qr_svg,
     parse_ndjson_output,
@@ -152,6 +154,29 @@ class TestQRAndHelpers(unittest.TestCase):
         secret_key = uri.split("#k=", 1)[1]
         self.assertFalse(secret_key in src, "access key leaked in source")
         self.assertFalse("synctool://relay?v=" in src, "plaintext relay URI leaked in source")
+
+    def test_extract_relay_uri_and_pair_input_tolerance(self) -> None:
+        clean = "synctool://relay?v=1&u=https%3A%2F%2F1.2.3.4%3A54843&pin=abcdef#k=myKey_123"
+        variants = [
+            f"  {clean}\n",
+            f"'{clean}'",
+            f'"{clean}"',
+            f"`{clean}`",
+            f"<{clean}>",
+            f"echo '{clean}' | synctool init --stdin",
+            f'Relay URI:\n  "{clean}";\n',
+        ]
+        for raw in variants:
+            self.assertEqual(extract_relay_uri(raw), clean, f"failed for {raw!r}")
+
+        self.assertEqual(extract_relay_uri(""), "")
+        self.assertEqual(extract_relay_uri("https://example.com:54843"), "")
+        self.assertEqual(extract_relay_uri("docker run bbplin/synctool:latest"), "")
+
+        pair_clean = "synctool://pair?r=7K3M9P2Q&m=1#s=secretToken123"
+        self.assertEqual(extract_pair_input(f"  '{pair_clean}'  "), pair_clean)
+        self.assertEqual(extract_pair_input(f"pair accept \"{pair_clean}\""), pair_clean)
+        self.assertEqual(extract_pair_input("  `7K3M-9P2Q` \n"), "7K3M-9P2Q")
 
 
 class TestSyncEngineMocked(unittest.TestCase):
@@ -310,6 +335,23 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertTrue(api_def["ok"])
             self.assertEqual(api_def["relayMode"], "builtin")
             self.assertEqual(api_def["status"]["statusText"], "官方默认中继")
+
+            # 7. Pasted shell command with quoted URI extracts clean URI into stdin
+            pasted_cmd = f"echo '{custom_uri}' | synctool init --stdin\n"
+            sw2 = self.engine.configure_relay(pasted_cmd, device_label="粘贴本")
+            self.assertTrue(sw2["ok"])
+            self.assertEqual(sw2["relayMode"], "custom")
+            self.assertEqual(seen_calls[-1][1], custom_uri + "\n")
+
+            # 8. Unexpected exception in _run_sync scrubs secret fragments
+            with mock.patch.object(
+                self.engine,
+                "ping",
+                side_effect=RuntimeError("boom synctool://relay?u=https://x#k=LEAK_SECRET_777"),
+            ):
+                err_res = api.sync_ping()
+            self.assertFalse(err_res["ok"])
+            self.assertNotIn("LEAK_SECRET_777", err_res["error"])
 
     def test_configure_relay_stdin_only_and_state_cleanup(self) -> None:
         captured: dict[str, object] = {}
@@ -763,6 +805,73 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertTrue(cancelled["ok"])
             self.assertEqual(cancelled["state"], "cancelled")
             self.assertFalse(stage_dirs[0].exists())
+
+    def test_p0_recv_oneshot_api_and_inline_text_escaping(self) -> None:
+        self._seed_keystore()
+
+        # 1. Empty inline.text must not crash with IndexError; HTML in inline.text must be escaped
+        res_empty = self.engine._import_pulled_parcel({"inline_payload": {"text": ""}}, [])
+        self.assertEqual(len(res_empty), 1)
+        self.assertEqual(res_empty[0]["title"], "同步笔记")
+
+        res_xss = self.engine._import_pulled_parcel(
+            {"inline_payload": {"text": "<script>alert(1)</script>\n安全正文"}},
+            [],
+        )
+        self.assertEqual(len(res_xss), 1)
+        imported_note = self.vault.get_note(res_xss[0]["id"])
+        self.assertNotIn("<script>", imported_note["content"]["html"])
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", imported_note["content"]["html"])
+
+        # 2. RunNoteApi.sync_recv_oneshot end-to-end with quoted pair URI via stdin
+        helper = Path(self._tmp.name) / "fake_recv_oneshot.py"
+        helper.write_text(
+            "\n".join(
+                [
+                    "import json, sys",
+                    "line = sys.stdin.readline().strip()",
+                    "assert line == '7K3M-9P2Q', f'unexpected stdin: {line!r}'",
+                    "print(json.dumps({'type':'result','data':{'manifest':{'inline_payload':{'title':'单次收到的笔记','text':'你好世界'}},'files':[]}}), flush=True)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        orig_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
+
+        api = RunNoteApi(self.vault_raw)
+        api._sync_engine = self.engine
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen):
+            started = api.sync_recv_oneshot("  `7K3M-9P2Q` \n")
+            self.assertTrue(started["ok"])
+            deadline = time.time() + 3.0
+            cur = started
+            while time.time() < deadline and cur.get("state") != "completed":
+                time.sleep(0.05)
+                cur = api.sync_pair_poll(started["sessionId"])
+            self.assertEqual(cur["state"], "completed")
+            self.assertEqual(cur["count"], 1)
+            self.assertEqual(cur["imported"][0]["title"], "单次收到的笔记")
+
+        # 3. _stage_note_for_send computes contentHash from markdown-populated export_note
+        from runnote.vault import compute_note_content_hash
+
+        note, _ = self.vault.create_note(
+            {"type": "text", "title": "发送哈希对齐", "content": {"html": "<p>纯HTML原文</p>", "embeds": []}}
+        )
+        stage_dir, _meta_file, file_specs, inline_meta = self.engine._stage_note_for_send(note["id"])
+        try:
+            note_file = next(p for p, role in file_specs if role == "note")
+            exported = json.loads(note_file.read_text(encoding="utf-8"))
+            self.assertTrue(exported["content"].get("markdown"))
+            self.assertEqual(inline_meta["contentHash"], compute_note_content_hash(exported))
+            self.assertEqual(inline_meta["localContentHash"], compute_note_content_hash(note))
+        finally:
+            import shutil
+
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 class TestRealSynctoolBinary(unittest.TestCase):
