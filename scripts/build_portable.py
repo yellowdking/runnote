@@ -62,7 +62,6 @@ def _make_png_rgba(size: int) -> bytes:
             g = int(179 * (1 - t) + 114 * t)
             b = int(155 * (1 - t) + 98 * t)
 
-            inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 2**0.5
             inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
             if size * 0.16 <= inner_d <= size * 0.24:
                 mix = 0.88

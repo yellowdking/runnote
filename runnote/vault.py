@@ -15,7 +15,9 @@ Directory layout strictly beside the executable / project root:
 from __future__ import annotations
 
 import base64
+import binascii
 import copy
+import functools
 import hashlib
 import html
 import json
@@ -24,6 +26,7 @@ import re
 import secrets
 import shutil
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -203,6 +206,7 @@ def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
             "platform": str(pinfo.get("platform") or ""),
             "lastSyncedRev": int(pinfo.get("lastSyncedRev") or 0),
             "lastSyncedHash": str(pinfo.get("lastSyncedHash") or ""),
+            "peerLastHash": str(pinfo.get("peerLastHash") or ""),
             "lastSyncedAt": str(pinfo.get("lastSyncedAt") or ""),
             "autoPush": bool(pinfo.get("autoPush", False)),
         }
@@ -333,6 +337,17 @@ def markdown_to_html(md_text: str) -> str:
             out.append(f"<li>{_inline(m_ol.group(1).strip())}</li>")
             continue
 
+        m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
+        if m_img:
+            _close_list()
+            alt_esc = html.escape(m_img.group(1), quote=True)
+            aid = m_img.group(2).lower()
+            out.append(
+                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="100">'
+                f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
+            )
+            continue
+
         if stripped.startswith(">"):
             _close_list()
             out.append(f"<blockquote>{_inline(stripped.lstrip('>').strip())}</blockquote>")
@@ -400,6 +415,12 @@ def html_to_markdown(html_text: str) -> str:
         r"\n![image](asset://\1)\n",
         s,
         flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<img[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*/?>',
+        r"\n![image](asset://\1)\n",
+        s,
+        flags=re.IGNORECASE,
     )
     # Paragraphs & breaks
     s = re.sub(
@@ -587,6 +608,17 @@ class VaultLockedError(Exception):
     """Raised when an operation requires an unlocked vault."""
 
 
+def _synchronized(fn):
+    """Serialize access to VaultManager state across UI, sync, and tray threads."""
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 class VaultManager:
     """Manages the portable encrypted RunNoteConfig folder."""
 
@@ -598,6 +630,7 @@ class VaultManager:
         history_min_interval_sec: float = HISTORY_MIN_INTERVAL_SEC,
         history_max_per_note: int = HISTORY_MAX_PER_NOTE,
     ):
+        self._lock = threading.RLock()
         self.data_dir = resolve_data_dir(data_dir)
         self._migrate_legacy_data_dir()
         # Ensure sibling RunNoteConfig/ exists immediately upon app startup
@@ -655,8 +688,14 @@ class VaultManager:
     def _read_manifest(self) -> dict[str, Any] | None:
         if not self.manifest_path.is_file():
             return None
-        with open(self.manifest_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(self.manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise VaultCorruptionError("保险库清单文件已损坏") from exc
+        if not isinstance(data, dict):
+            raise VaultCorruptionError("保险库清单文件格式无效")
+        return data
 
     def _require_unlocked(self) -> bytes:
         if self._dek is None:
@@ -730,17 +769,27 @@ class VaultManager:
             return 0.0
         return min(orders) - SORT_STEP
 
+    @_synchronized
     def status(self) -> dict[str, Any]:
-        manifest = self._manifest or self._read_manifest()
-        return {
-            "exists": manifest is not None,
+        corrupt = False
+        try:
+            manifest = self._manifest or self._read_manifest()
+        except VaultCorruptionError:
+            manifest = None
+            corrupt = True
+        out: dict[str, Any] = {
+            "exists": manifest is not None or self.manifest_path.is_file(),
             "unlocked": self.is_unlocked,
             "authMode": manifest.get("authMode") if manifest else None,
             "dataDir": str(self.data_dir),
             "appVersion": __version__,
             "isPortable": True,
         }
+        if corrupt:
+            out["corrupt"] = True
+        return out
 
+    @_synchronized
     def init_vault(self, mode: str = "password", password: str = "") -> dict[str, Any]:
         if self.exists:
             raise ValueError("数据保险库已存在，请直接解锁")
@@ -818,32 +867,39 @@ class VaultManager:
             "notes": self.list_notes(),
         }
 
+    @_synchronized
     def unlock(self, password: str = "") -> dict[str, Any]:
         manifest = self._read_manifest()
         if manifest is None:
             raise FileNotFoundError("尚未初始化保险库")
 
-        vault_id = manifest["vaultId"]
-        auth_mode = manifest.get("authMode", "password")
-        version = int(manifest.get("formatVersion", FORMAT_VERSION))
+        try:
+            vault_id = str(manifest["vaultId"])
+            auth_mode = manifest.get("authMode", "password")
+            version = int(manifest.get("formatVersion", FORMAT_VERSION))
 
-        if auth_mode == "password":
-            kdf = manifest["kdf"]
-            salt = b64d(kdf["salt"])
-            kek = derive_kek(
-                password,
-                salt,
-                memory_cost=int(kdf["memory_cost"]),
-                iterations=int(kdf["iterations"]),
-                lanes=int(kdf["lanes"]),
-                key_len=int(kdf.get("key_len", 32)),
-            )
-        elif auth_mode == "local":
-            kek = b64d(manifest["localKey"])
-        else:
-            raise VaultCorruptionError(f"未知的认证模式: {auth_mode}")
+            if auth_mode == "password":
+                kdf = manifest["kdf"]
+                salt = b64d(kdf["salt"])
+                kek = derive_kek(
+                    password,
+                    salt,
+                    memory_cost=int(kdf["memory_cost"]),
+                    iterations=int(kdf["iterations"]),
+                    lanes=int(kdf["lanes"]),
+                    key_len=int(kdf.get("key_len", 32)),
+                )
+            elif auth_mode == "local":
+                kek = b64d(manifest["localKey"])
+            else:
+                raise VaultCorruptionError(f"未知的认证模式: {auth_mode}")
+            wrapped_dek = manifest["wrappedDek"]
+        except VaultCorruptionError:
+            raise
+        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+            raise VaultCorruptionError("保险库清单结构无效") from exc
 
-        dek = unwrap_dek(manifest["wrappedDek"], kek, vault_id=vault_id, auth_mode=auth_mode, version=version)
+        dek = unwrap_dek(wrapped_dek, kek, vault_id=vault_id, auth_mode=auth_mode, version=version)
 
         self._ensure_dirs()
         self._manifest = manifest
@@ -929,6 +985,7 @@ class VaultManager:
         self._index = rebuilt
         self._persist_index()
 
+    @_synchronized
     def lock(self) -> dict[str, Any]:
         manifest = self._manifest or self._read_manifest()
         if manifest and manifest.get("authMode") == "local":
@@ -940,6 +997,7 @@ class VaultManager:
         self._last_snapshot_meta = {}
         return self.status()
 
+    @_synchronized
     def force_clear_memory(self) -> None:
         """Clear decrypted key and RAM cache unconditionally (used on shutdown/restore)."""
         zero_bytearray(self._dek)
@@ -949,6 +1007,7 @@ class VaultManager:
         self._manifest = None
         self._last_snapshot_meta = {}
 
+    @_synchronized
     def set_or_change_password(self, current_password: str, new_password: str) -> dict[str, Any]:
         dek = self._require_unlocked()
         if len(new_password) < 4:
@@ -974,11 +1033,21 @@ class VaultManager:
             unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
 
         self._ensure_dirs()
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_manifest = self.backups_dir / f"vault_{ts}.json.bak"
-        if self.manifest_path.is_file():
-            shutil.copy2(self.manifest_path, backup_manifest)
-            self._prune_manifest_backups(keep=5)
+        if auth_mode == "password":
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_manifest = self.backups_dir / f"vault_{ts}.json.bak"
+            if self.manifest_path.is_file():
+                shutil.copy2(self.manifest_path, backup_manifest)
+                self._prune_manifest_backups(keep=5)
+        else:
+            # Upgrading from local (passwordless) -> password: never back up plaintext localKey,
+            # and scrub any historical manifest backups that still contain a plaintext localKey.
+            for bak in self.backups_dir.glob("vault_*.json.bak"):
+                try:
+                    if '"localKey"' in bak.read_text(encoding="utf-8", errors="ignore"):
+                        bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         new_salt = generate_salt(16)
         new_kek = derive_kek(
@@ -1021,16 +1090,19 @@ class VaultManager:
         blob = encrypt_json({"version": 2, "notes": self._index}, dek, kind=KIND_INDEX, file_id="index")
         atomic_write_bytes(self.index_path, blob)
 
+    @_synchronized
     def get_config(self) -> dict[str, Any]:
         self._require_unlocked()
         return copy.deepcopy(self._config)
 
+    @_synchronized
     def get_public_config(self) -> dict[str, Any]:
         self._require_unlocked()
         cfg = copy.deepcopy(self._config)
         cfg["ocr"] = self.get_ocr_public_config()
         return cfg
 
+    @_synchronized
     def get_ocr_public_config(self) -> dict[str, Any]:
         self._require_unlocked()
         ocr_cfg = self._config.get("ocr") or {}
@@ -1043,6 +1115,7 @@ class VaultManager:
             "configured": bool(host),
         }
 
+    @_synchronized
     def save_ocr_config(
         self,
         host: str = "",
@@ -1059,6 +1132,7 @@ class VaultManager:
         self._persist_config()
         return self.get_ocr_public_config()
 
+    @_synchronized
     def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
         self._require_unlocked()
         if not isinstance(cfg, dict):
@@ -1107,6 +1181,7 @@ class VaultManager:
     def _sort_key(self, item: dict[str, Any]) -> tuple[int, float]:
         return (0 if item.get("pinned") else 1, float(item.get("sortOrder", 0.0)))
 
+    @_synchronized
     def list_notes(self, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         self._require_unlocked()
         flt = filters or {}
@@ -1135,6 +1210,7 @@ class VaultManager:
         items.sort(key=self._sort_key)
         return items
 
+    @_synchronized
     def get_note(self, note_id: str) -> dict[str, Any]:
         dek = self._require_unlocked()
         path = self._note_path(note_id)
@@ -1195,6 +1271,7 @@ class VaultManager:
             self._persist_index()
         return note
 
+    @_synchronized
     def create_note(self, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         note = self._create_note_internal(payload, persist_index=True)
         return note, public_summary(self._index[note["id"]])
@@ -1268,6 +1345,7 @@ class VaultManager:
                 except VaultCorruptionError:
                     continue
 
+    @_synchronized
     def reorder_note(
         self,
         note_id: str,
@@ -1398,6 +1476,7 @@ class VaultManager:
         if fp != last_fp and (now_mono - last_ts) >= self._history_min_interval_sec:
             self._write_history_snapshot(note, label="", auto=True)
 
+    @_synchronized
     def list_note_history(self, note_id: str) -> list[dict[str, Any]]:
         dek = self._require_unlocked()
         hdir = self._note_history_dir(note_id)
@@ -1427,6 +1506,7 @@ class VaultManager:
                 continue
         return items
 
+    @_synchronized
     def get_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
         dek = self._require_unlocked()
         path = self._version_path(note_id, version_id)
@@ -1448,10 +1528,12 @@ class VaultManager:
             "note": rec.get("note"),
         }
 
+    @_synchronized
     def create_note_snapshot(self, note_id: str, label: str = "") -> dict[str, Any]:
         note = self.get_note(note_id)
         return self._write_history_snapshot(note, label=label or "手动版本", auto=False)
 
+    @_synchronized
     def restore_note_version(self, note_id: str, version_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         current = self.get_note(note_id)
         target_ver = self.get_note_version(note_id, version_id)
@@ -1469,6 +1551,7 @@ class VaultManager:
         _, summary = self.save_note(restored, skip_auto_history=True)
         return self.get_note(note_id), summary
 
+    @_synchronized
     def save_note(self, note: dict[str, Any], *, skip_auto_history: bool = False) -> tuple[str, dict[str, Any]]:
         dek = self._require_unlocked()
         if not isinstance(note, dict) or not note.get("id"):
@@ -1543,6 +1626,7 @@ class VaultManager:
 
     # ---- Causal Sync Helpers (v1.2 Cross-Platform) ----
 
+    @_synchronized
     def record_note_synced(
         self,
         note_id: str,
@@ -1551,6 +1635,7 @@ class VaultManager:
         peer_platform: str = "",
         *,
         synced_hash: str | None = None,
+        peer_last_hash: str | None = None,
         synced_rev: int | None = None,
         local_device_id: str = "",
         auto_push: bool | None = None,
@@ -1558,19 +1643,22 @@ class VaultManager:
         dek = self._require_unlocked()
         note = self.get_note(note_id)
         sync_meta = _normalize_sync_meta(note.get("syncMeta"), note)
-        cur_hash = synced_hash or compute_note_content_hash(note)
+        local_hash = compute_note_content_hash(note)
+        cur_hash = synced_hash or local_hash
         cur_rev = int(synced_rev or sync_meta["rev"])
-        sync_meta["contentHash"] = compute_note_content_hash(note)
+        sync_meta["contentHash"] = local_hash
         sync_meta["baseHash"] = cur_hash
         if local_device_id:
             sync_meta["lastModifiedBy"] = local_device_id
 
         prev_peer = sync_meta["peers"].get(peer_id) or {}
+        eff_peer_hash = (peer_last_hash or "").strip() or str(prev_peer.get("peerLastHash") or "") or cur_hash
         sync_meta["peers"][peer_id] = {
             "label": (peer_label or prev_peer.get("label") or "已配对设备").strip(),
             "platform": (peer_platform or prev_peer.get("platform") or "").strip(),
             "lastSyncedRev": cur_rev,
             "lastSyncedHash": cur_hash,
+            "peerLastHash": eff_peer_hash,
             "lastSyncedAt": utc_now_iso(),
             "autoPush": bool(prev_peer.get("autoPush", False)) if auto_push is None else bool(auto_push),
         }
@@ -1581,6 +1669,7 @@ class VaultManager:
         self._persist_index()
         return public_summary(self._index[note_id])
 
+    @_synchronized
     def set_note_autopush(self, note_id: str, enabled: bool) -> dict[str, Any]:
         dek = self._require_unlocked()
         note = self.get_note(note_id)
@@ -1595,6 +1684,7 @@ class VaultManager:
         self._persist_index()
         return {"autoPush": flag, "summary": public_summary(self._index[note_id])}
 
+    @_synchronized
     def record_note_ocr_asset(self, note_id: str, asset_id: str) -> None:
         dek = self._require_unlocked()
         aid = str(asset_id or "").strip().lower()
@@ -1609,6 +1699,7 @@ class VaultManager:
             note["syncMeta"] = sync_meta
             atomic_write_bytes(self._note_path(note_id), encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id))
 
+    @_synchronized
     def apply_incoming_sync_note(
         self,
         incoming_note: dict[str, Any],
@@ -1637,7 +1728,8 @@ class VaultManager:
                 content["embeds"] = []
             inc["content"] = content
 
-        inc_hash = str(meta.get("contentHash") or "") or compute_note_content_hash(inc)
+        inc_norm_hash = compute_note_content_hash(inc)
+        inc_hash = str(meta.get("contentHash") or "") or inc_norm_hash
         inc_base = str(meta.get("baseHash") or "")
         inc_rev = max(1, int(meta.get("rev") or (inc.get("syncMeta") or {}).get("rev") or 1))
         inc_ocr_text = str(meta.get("ocrText") or inc.get("ocrText") or "").strip()
@@ -1657,24 +1749,29 @@ class VaultManager:
 
         # Case 1: New note from peer
         if not exists_locally:
+            inc["ocrText"] = inc_ocr_text
+            created = self._create_note_internal(inc, persist_index=False)
+            saved_hash = compute_note_content_hash(created)
             peer_record = {
                 "label": sender_label or "已配对设备",
                 "platform": sender_platform or "",
                 "lastSyncedRev": inc_rev,
-                "lastSyncedHash": inc_hash,
+                "lastSyncedHash": saved_hash,
+                "peerLastHash": inc_hash,
                 "lastSyncedAt": utc_now_iso(),
                 "autoPush": False,
             }
-            inc["syncMeta"] = {
+            created["syncMeta"] = {
                 "rev": inc_rev,
-                "contentHash": inc_hash,
-                "baseHash": inc_hash,
+                "contentHash": saved_hash,
+                "baseHash": saved_hash,
                 "lastModifiedBy": peer_key,
                 "ocrAssetIds": list(dict.fromkeys(inc_ocr_aids)),
                 "peers": {peer_key: peer_record},
             }
-            inc["ocrText"] = inc_ocr_text
-            created = self._create_note_internal(inc, persist_index=True)
+            atomic_write_bytes(self._note_path(note_id), encrypt_json(created, dek, kind=KIND_NOTE, file_id=note_id))
+            self._index[note_id] = make_index_entry(created, prev_ocr_text=inc_ocr_text)
+            self._persist_index()
             return {
                 "action": "created",
                 "note": created,
@@ -1687,9 +1784,14 @@ class VaultManager:
         local_hash = compute_note_content_hash(local_note)
         prev_peer = local_sync["peers"].get(peer_key) or {}
         last_synced_hash = str(prev_peer.get("lastSyncedHash") or local_sync.get("baseHash") or "")
+        peer_last_hash = str(prev_peer.get("peerLastHash") or "")
 
         # Case 2: Identical content -> idempotent refresh
-        if inc_hash == local_hash:
+        if (
+            inc_hash == local_hash
+            or inc_norm_hash == local_hash
+            or (peer_last_hash and inc_hash == peer_last_hash and local_hash == last_synced_hash)
+        ):
             merged_aids = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
             local_sync["ocrAssetIds"] = merged_aids
             local_note["syncMeta"] = local_sync
@@ -1702,13 +1804,17 @@ class VaultManager:
                 sender_label,
                 sender_platform,
                 synced_hash=local_hash,
+                peer_last_hash=inc_hash,
                 synced_rev=max(local_sync["rev"], inc_rev),
             )
             return {"action": "unchanged", "note": self.get_note(note_id), "summary": summary}
 
         # Determine if clean fast-forward vs true concurrent conflict
         local_clean_since_sync = bool(last_synced_hash and local_hash == last_synced_hash)
-        incoming_extends_local = bool(inc_base and inc_base == local_hash)
+        known_clean_bases = {h for h in (local_hash, last_synced_hash, peer_last_hash) if h}
+        incoming_extends_local = bool(
+            inc_base and (inc_base == local_hash or (local_clean_since_sync and inc_base in known_clean_bases))
+        )
         is_fast_forward = incoming_extends_local or local_clean_since_sync or (not inc_base and not last_synced_hash)
 
         if is_fast_forward:
@@ -1722,10 +1828,11 @@ class VaultManager:
             merged_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
             merged_note["content"] = copy.deepcopy(inc.get("content"))
             merged_note["updatedAt"] = inc.get("updatedAt") or utc_now_iso()
+            saved_hash = compute_note_content_hash(merged_note)
             merged_sync = copy.deepcopy(local_sync)
             merged_sync["rev"] = max(local_sync["rev"], inc_rev)
-            merged_sync["contentHash"] = inc_hash
-            merged_sync["baseHash"] = inc_hash
+            merged_sync["contentHash"] = saved_hash
+            merged_sync["baseHash"] = saved_hash
             merged_sync["lastModifiedBy"] = peer_key
             merged_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
             merged_note["syncMeta"] = merged_sync
@@ -1739,7 +1846,8 @@ class VaultManager:
                 peer_key,
                 sender_label,
                 sender_platform,
-                synced_hash=inc_hash,
+                synced_hash=saved_hash,
+                peer_last_hash=inc_hash,
                 synced_rev=merged_sync["rev"],
             )
             return {"action": "updated", "note": self.get_note(note_id), "summary": summary}
@@ -1775,10 +1883,11 @@ class VaultManager:
             main_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
             main_note["content"] = copy.deepcopy(inc.get("content"))
             main_note["updatedAt"] = inc_ts or utc_now_iso()
+            saved_hash = compute_note_content_hash(main_note)
             main_sync = copy.deepcopy(local_sync)
             main_sync["rev"] = max(local_sync["rev"], inc_rev) + 1
-            main_sync["contentHash"] = inc_hash
-            main_sync["baseHash"] = inc_hash
+            main_sync["contentHash"] = saved_hash
+            main_sync["baseHash"] = saved_hash
             main_sync["lastModifiedBy"] = peer_key
             main_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
             main_note["syncMeta"] = main_sync
@@ -1791,7 +1900,8 @@ class VaultManager:
                 peer_key,
                 sender_label,
                 sender_platform,
-                synced_hash=inc_hash,
+                synced_hash=saved_hash,
+                peer_last_hash=inc_hash,
                 synced_rev=main_sync["rev"],
             )
             return {
@@ -1820,6 +1930,7 @@ class VaultManager:
             sender_label,
             sender_platform,
             synced_hash=inc_hash,  # leaves main note "dirty" since local_hash != inc_hash so user can push local back
+            peer_last_hash=inc_hash,
             synced_rev=inc_rev,
         )
         return {
@@ -1834,6 +1945,7 @@ class VaultManager:
         entry = self._index.get(note_id)
         return str(entry.get("ocrText", "")) if entry else ""
 
+    @_synchronized
     def update_note_ocr_text(self, note_id: str, ocr_text: str, append: bool = True) -> dict[str, Any]:
         """Persist OCR-extracted text inside encrypted index.enc for instant Ctrl+K search."""
         self._require_unlocked()
@@ -1866,6 +1978,7 @@ class VaultManager:
             return False
         return bool(self.update_note_ocr_text(note_id, text, append=append)["updated"])
 
+    @_synchronized
     def delete_note(self, note_id: str, permanent: bool = False) -> None:
         self._require_unlocked()
         path = self._note_path(note_id)
@@ -1884,6 +1997,7 @@ class VaultManager:
             note["pinned"] = False
             self.save_note(note, skip_auto_history=True)
 
+    @_synchronized
     def restore_note(self, note_id: str) -> dict[str, Any]:
         self._require_unlocked()
         note = self.get_note(note_id)
@@ -1903,6 +2017,7 @@ class VaultManager:
             }
         )
 
+    @_synchronized
     def search_notes(self, query: str) -> list[dict[str, Any]]:
         self._require_unlocked()
         q = (query or "").strip().lower()
@@ -1987,11 +2102,13 @@ class VaultManager:
 
     # ---- Encrypted Sync State (synctool) ----
 
+    @_synchronized
     def save_sync_state(self, blob: bytes) -> None:
         dek = self._require_unlocked()
         encrypted = encrypt_envelope(blob, dek, kind=KIND_SYNC_STATE, file_id="sync_state", compress=True)
         atomic_write_bytes(self.sync_state_path, encrypted)
 
+    @_synchronized
     def load_sync_state(self) -> bytes | None:
         dek = self._require_unlocked()
         if not self.sync_state_path.is_file():
@@ -2005,15 +2122,25 @@ class VaultManager:
 
     # ---- Encrypted Assets & Orphan GC ----
 
+    @_synchronized
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
         dek = self._require_unlocked()
         detected_mime = mime or "image/png"
-        b64_part = data_url
-        if data_url.startswith("data:"):
-            header, _, b64_part = data_url.partition(",")
+        b64_part = (data_url or "").strip()
+        if not b64_part:
+            raise ValueError("图片数据为空")
+        if b64_part.startswith("data:"):
+            header, sep, b64_part = b64_part.partition(",")
+            if not sep:
+                raise ValueError("图片数据格式无效")
             if ";base64" in header:
                 detected_mime = header[5:].split(";")[0] or detected_mime
-        raw_bytes = base64.b64decode(b64_part)
+        try:
+            raw_bytes = base64.b64decode(b64_part, validate=False)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("图片数据格式无效") from exc
+        if not raw_bytes:
+            raise ValueError("图片数据为空")
         asset_id = hashlib.sha256(raw_bytes).hexdigest()
         asset_path = self.assets_dir / f"{asset_id}.rna"
         if not asset_path.is_file():
@@ -2023,6 +2150,7 @@ class VaultManager:
             atomic_write_bytes(asset_path, blob)
         return asset_id, detected_mime
 
+    @_synchronized
     def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
         dek = self._require_unlocked()
         if not re.match(r"^[a-f0-9]{64}$", asset_id):
@@ -2034,9 +2162,16 @@ class VaultManager:
         if len(payload) < 4:
             raise VaultCorruptionError("加密资源头损坏")
         meta_len = int.from_bytes(payload[:4], "big")
-        meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+        if meta_len <= 0 or 4 + meta_len > len(payload):
+            raise VaultCorruptionError("加密资源头损坏")
+        try:
+            meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise VaultCorruptionError("加密资源头损坏") from exc
+        if not isinstance(meta, dict):
+            raise VaultCorruptionError("加密资源头损坏")
         raw_bytes = payload[4 + meta_len :]
-        mime = meta.get("mime", "image/png")
+        mime = str(meta.get("mime") or "image/png")
         return raw_bytes, mime
 
     def get_asset(self, asset_id: str) -> tuple[str, str]:
@@ -2044,6 +2179,7 @@ class VaultManager:
         data_url = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
         return data_url, mime
 
+    @_synchronized
     def prune_orphan_assets(self) -> int:
         """Safely delete `.rna` assets unreferenced by ANY note (incl. trashed) or history snapshot."""
         dek = self._require_unlocked()
@@ -2095,6 +2231,7 @@ class VaultManager:
                     pass
         return removed
 
+    @_synchronized
     def export_backup(self, dest_path: str | Path) -> int:
         """Package already-encrypted vault files into a .rnbak ZIP (zero plaintext)."""
         if not self.exists:
@@ -2102,7 +2239,7 @@ class VaultManager:
         dest = Path(dest_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         count = 0
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(6)}.tmp")
         try:
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
                 for rel in ("vault.json", "config.enc", "index.enc", "sync_state.enc"):
@@ -2130,56 +2267,79 @@ class VaultManager:
             raise
         return count
 
+    @_synchronized
     def restore_backup(self, src_path: str | Path) -> dict[str, Any]:
-        """Validate and restore an encrypted .rnbak archive safely."""
+        """Validate and restore an encrypted .rnbak archive safely (pre-validated before wiping)."""
         src = Path(src_path)
         if not src.is_file():
             raise FileNotFoundError("找不到备份文件")
 
-        with zipfile.ZipFile(src, "r") as zf:
-            names = zf.namelist()
-            if "vault.json" not in names:
-                raise VaultCorruptionError("无效的润记备份包（缺少 vault.json）")
-            for name in names:
-                norm = Path(name)
-                if norm.is_absolute() or ".." in norm.parts:
-                    raise VaultCorruptionError("备份包包含非法路径")
-            manifest = json.loads(zf.read("vault.json").decode("utf-8"))
-            if "vaultId" not in manifest or "wrappedDek" not in manifest:
-                raise VaultCorruptionError("备份包 vault.json 结构无效")
+        staged_files: list[tuple[Path, bytes]] = []
+        data_root = self.data_dir.resolve()
+        try:
+            with zipfile.ZipFile(src, "r") as zf:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    raise VaultCorruptionError("备份文件已损坏（校验和异常）")
+                names = zf.namelist()
+                if "vault.json" not in names:
+                    raise VaultCorruptionError("无效的润记备份包（缺少 vault.json）")
+                for name in names:
+                    if "\\" in name or ":" in name:
+                        raise VaultCorruptionError("备份包包含非法路径")
+                    norm = Path(name)
+                    if norm.is_absolute() or ".." in norm.parts:
+                        raise VaultCorruptionError("备份包包含非法路径")
+                try:
+                    manifest = json.loads(zf.read("vault.json").decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise VaultCorruptionError("备份包 vault.json 结构无效") from exc
+                if not isinstance(manifest, dict) or "vaultId" not in manifest or "wrappedDek" not in manifest:
+                    raise VaultCorruptionError("备份包 vault.json 结构无效")
 
-            self._ensure_dirs()
-            if self.exists:
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                self.export_backup(self.backups_dir / f"pre_restore_{ts}.rnbak")
-
-            for d in (self.notes_dir, self.assets_dir, self.history_dir):
-                if d.is_dir():
-                    for item in d.iterdir():
-                        if item.is_dir():
-                            shutil.rmtree(item, ignore_errors=True)
-                        elif item.is_file():
-                            item.unlink()
-            for p in (self.config_path, self.index_path, self.manifest_path, self.sync_state_path):
-                if p.is_file():
-                    p.unlink()
-
-            for name in names:
-                parts = Path(name).parts
-                allowed = (
-                    name in ("vault.json", "config.enc", "index.enc", "sync_state.enc")
-                    or (len(parts) == 2 and parts[0] == "notes" and parts[1].endswith(".rn"))
-                    or (len(parts) == 2 and parts[0] == "assets" and parts[1].endswith(".rna"))
-                    or (
-                        len(parts) == 3
-                        and parts[0] == "history"
-                        and SAFE_ID_RE.match(parts[1])
-                        and parts[2].endswith(".rnh")
+                # Pre-read and validate every allowed entry BEFORE touching live vault files
+                for name in names:
+                    parts = Path(name).parts
+                    allowed = (
+                        name in ("vault.json", "config.enc", "index.enc", "sync_state.enc")
+                        or (len(parts) == 2 and parts[0] == "notes" and parts[1].endswith(".rn"))
+                        or (len(parts) == 2 and parts[0] == "assets" and parts[1].endswith(".rna"))
+                        or (
+                            len(parts) == 3
+                            and parts[0] == "history"
+                            and SAFE_ID_RE.match(parts[1])
+                            and parts[2].endswith(".rnh")
+                        )
                     )
-                )
-                if allowed:
-                    target = self.data_dir / name
-                    atomic_write_bytes(target, zf.read(name))
+                    if not allowed:
+                        continue
+                    target = (self.data_dir / name).resolve()
+                    if data_root not in target.parents:
+                        raise VaultCorruptionError("备份包包含越界路径")
+                    staged_files.append((target, zf.read(name)))
+        except VaultCorruptionError:
+            raise
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
+            raise VaultCorruptionError("备份文件已损坏或格式无效") from exc
+
+        self._ensure_dirs()
+        if self.exists:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.export_backup(self.backups_dir / f"pre_restore_{ts}.rnbak")
+
+        for d in (self.notes_dir, self.assets_dir, self.history_dir):
+            if d.is_dir():
+                for item in d.iterdir():
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    elif item.is_file():
+                        item.unlink()
+        for p in (self.config_path, self.index_path, self.manifest_path, self.sync_state_path):
+            if p.is_file():
+                p.unlink()
+
+        for target, blob in staged_files:
+            atomic_write_bytes(target, blob)
 
         self.force_clear_memory()
         status = self.status()
