@@ -41,7 +41,10 @@
           <span class="save-dot"></span>
           <span id="save-status-text">已保存</span>
         </div>
-        <button id="btn-open-sync" class="icon-btn" title="多端同步"></button>
+        <button id="btn-open-sync" class="icon-btn topbar-sync-btn" title="多端同步">
+          <span id="icon-sync-slot"></span>
+          <span id="sync-inbox-badge" class="topbar-badge hidden"></span>
+        </button>
         <button id="btn-toggle-history" class="icon-btn" title="历史版本"></button>
         <button id="btn-theme-toggle" class="icon-btn" title="切换主题"></button>
         <button id="btn-export-menu" class="icon-btn" title="导出"></button>
@@ -95,6 +98,8 @@
             <input id="note-tag-input" class="tag-add-input" type="text" placeholder="+ 标签" title="输入标签名按回车添加" />
           </div>
           <div style="display:inline-flex;align-items:center;gap:4px;">
+            <button id="btn-note-push-sync" class="meta-sync-pill hidden" type="button" title="同步到关联设备"></button>
+            <button id="btn-note-autopush" class="meta-sync-pill hidden" type="button" title="编辑后自动同步"></button>
             <button id="btn-note-pin" class="icon-btn" title="置顶笔记"></button>
             <button id="btn-note-fav" class="icon-btn" title="星标收藏"></button>
             <button id="btn-note-dup" class="icon-btn" title="创建副本"></button>
@@ -104,6 +109,8 @@
         <div id="editor-mount" class="editor-mount"></div>
         <!-- 右侧滑出历史版本时间线抽屉 -->
         <aside id="history-drawer" class="history-drawer hidden" aria-label="历史版本"></aside>
+        <!-- 拖拽笔记时唤出的右侧「分享给其他设备」感应舱 -->
+        <aside id="share-dock" class="share-dock hidden" aria-label="分享给其他设备"></aside>
       </main>
     </div>
   </div>

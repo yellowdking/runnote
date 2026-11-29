@@ -87,6 +87,7 @@ export const UI_ICONS = {
   send: `<svg viewBox="0 0 24 24" ${S}><path d="M20 4.5L10.5 14"/><path d="M20 4.5l-5.8 15.5-3.4-6-6-3.4z"/></svg>`,
   inbox: `<svg viewBox="0 0 24 24" ${S}><rect x="4" y="5" width="16" height="14" rx="3.5"/><path d="M4 13.5h4.5l1.6 2h3.8l1.6-2H20"/></svg>`,
   device: `<svg viewBox="0 0 24 24" ${S}><rect x="4" y="5" width="16" height="11" rx="2.8"/><path d="M9.5 19.5h5M12 16v3.5"/></svg>`,
+  phone: `<svg viewBox="0 0 24 24" ${S}><rect x="7" y="3.5" width="10" height="17" rx="2.8"/><path d="M10.5 17.2h3"/></svg>`,
   copy: `<svg viewBox="0 0 24 24" ${S}><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>`,
 };
 

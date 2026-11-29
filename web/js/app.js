@@ -35,7 +35,11 @@ const state = {
   pendingSave: false,
   historyOpen: false,
   pendingQuickCapture: false,
-  ocrConfig: { endpoint: '', hasKey: false, maskedKey: '', autoIndex: true, configured: false },
+  ocrConfig: { host: '', port: 18620, autoIndex: true, configured: false },
+  inboxCount: 0,
+  inboxInterval: null,
+  pairedDevices: [],
+  justDraggedTs: 0,
   activeModalCleanup: null,
   lastActivityTs: Date.now(),
   idleInterval: null,
@@ -55,6 +59,8 @@ const els = {
   saveStatusPill: $('save-status-pill'),
   saveStatusText: $('save-status-text'),
   btnOpenSync: $('btn-open-sync'),
+  iconSyncSlot: $('icon-sync-slot'),
+  syncInboxBadge: $('sync-inbox-badge'),
   btnToggleHistory: $('btn-toggle-history'),
   btnThemeToggle: $('btn-theme-toggle'),
   btnExportMenu: $('btn-export-menu'),
@@ -73,12 +79,15 @@ const els = {
   notebookSelect: $('note-notebook-select'),
   tagsList: $('note-tags-list'),
   tagInput: $('note-tag-input'),
+  btnNotePushSync: $('btn-note-push-sync'),
+  btnNoteAutoPush: $('btn-note-autopush'),
   btnNotePin: $('btn-note-pin'),
   btnNoteFav: $('btn-note-fav'),
   btnNoteDup: $('btn-note-dup'),
   btnNoteTrash: $('btn-note-trash'),
   editorMount: $('editor-mount'),
   historyDrawer: $('history-drawer'),
+  shareDock: $('share-dock'),
   popoverRoot: $('popover-root'),
   modalRoot: $('modal-root'),
   toastContainer: $('toast-container'),
@@ -349,17 +358,18 @@ async function enterWorkspace(bundle) {
   const ocrRes = await api.ocr_get_config();
   if (ocrRes.ok) {
     state.ocrConfig = {
-      endpoint: ocrRes.endpoint || '',
-      hasKey: Boolean(ocrRes.hasKey),
-      maskedKey: ocrRes.maskedKey || '',
+      host: ocrRes.host || '',
+      port: Number(ocrRes.port || 18620),
       autoIndex: ocrRes.autoIndex !== false,
-      configured: Boolean(ocrRes.configured || ocrRes.endpoint),
+      configured: Boolean(ocrRes.configured || ocrRes.host),
     };
   }
 
   await refreshNoteList();
   renderNavSection();
   startIdleMonitor();
+  startInboxMonitor();
+  refreshPairedDevicesCache();
 
   // 打开上次阅读笔记或第一篇笔记
   const targetId =
@@ -400,6 +410,9 @@ async function refreshNoteList() {
   if (res.ok && Array.isArray(res.notes)) {
     state.notes = res.notes.sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      const sa = typeof a.sortOrder === 'number' ? a.sortOrder : null;
+      const sb = typeof b.sortOrder === 'number' ? b.sortOrder : null;
+      if (sa !== null && sb !== null && sa !== sb) return sa - sb;
       return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
     });
   }
@@ -449,6 +462,12 @@ function renderNoteList() {
         .map((t) => `<span class="mini-tag">#${escapeHtml(t)}</span>`)
         .join('');
       const badges = `${n.pinned ? icons.ui('pin', 12) : ''}${n.favorite ? icons.ui('starFilled', 12) : ''}`;
+      const syncDot =
+        n.syncBadge === 'dirty'
+          ? `<span class="note-sync-dot dirty" title="待同步">${icons.ui('sync', 11)}</span>`
+          : n.syncBadge === 'synced'
+          ? `<span class="note-sync-dot synced" title="已同步">${icons.ui('sync', 11)}</span>`
+          : '';
       const quickActions = n.trashed
         ? `<button class="icon-btn" data-card-act="restore" title="还原">${icons.ui('restore', 13)}</button>
            <button class="icon-btn" data-card-act="purge" title="彻底删除">${icons.ui('trash', 13)}</button>`
@@ -457,7 +476,7 @@ function renderNoteList() {
            <button class="icon-btn" data-card-act="trash" title="移入回收站">${icons.ui('trash', 13)}</button>`;
 
       return `
-        <div class="note-card${isActive ? ' active' : ''}" data-note-id="${escapeHtml(n.id)}">
+        <div class="note-card${isActive ? ' active' : ''}" data-note-id="${escapeHtml(n.id)}" data-pinned="${n.pinned ? '1' : '0'}">
           <div class="note-card-header">
             <span class="note-type-dot type-${escapeHtml(n.type)}">${icons.modeIcon(n.type, 13)}</span>
             <span class="note-card-title">${escapeHtml(n.title || '无标题笔记')}</span>
@@ -465,7 +484,7 @@ function renderNoteList() {
           </div>
           <div class="note-card-meta">
             <span class="note-card-tags">${tagsHtml || MODE_META[n.type]?.label || ''}</span>
-            <span>${formatTime(n.updatedAt)}</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">${syncDot}<span>${formatTime(n.updatedAt)}</span></span>
           </div>
           <div class="note-card-actions">${quickActions}</div>
         </div>
@@ -713,6 +732,24 @@ function renderNoteMetaBar() {
   els.btnNotePin.classList.toggle('active', Boolean(n.pinned));
   els.btnNoteFav.classList.toggle('active', Boolean(n.favorite));
   els.btnNoteFav.innerHTML = icons.ui(n.favorite ? 'starFilled' : 'star', 15);
+
+  const summary = state.notes.find((x) => x.id === n.id);
+  const peersMap = n.syncMeta?.peers || {};
+  const peerList = Object.values(peersMap);
+  const hasSyncPeers = peerList.length > 0 || (summary && summary.syncBadge && summary.syncBadge !== 'none');
+  if (hasSyncPeers && !n.trashed) {
+    const isDirty = summary?.syncBadge === 'dirty';
+    const autoPushOn = peerList.some((p) => Boolean(p?.autoPush));
+    els.btnNotePushSync.classList.remove('hidden');
+    els.btnNotePushSync.classList.toggle('dirty', isDirty);
+    els.btnNotePushSync.innerHTML = `${icons.ui('sync', 12)}<span>${isDirty ? '待同步' : '同步'}</span>`;
+    els.btnNoteAutoPush.classList.remove('hidden');
+    els.btnNoteAutoPush.classList.toggle('active', autoPushOn);
+    els.btnNoteAutoPush.textContent = autoPushOn ? '自动同步中' : '自动同步';
+  } else {
+    els.btnNotePushSync.classList.add('hidden');
+    els.btnNoteAutoPush.classList.add('hidden');
+  }
 }
 
 function renderEmptyStage() {
@@ -1127,10 +1164,9 @@ function openSettingsModal(focusPassword = false) {
         <div class="setting-group">
           <div class="setting-group-title">${icons.ui('scan', 15)}<span>文字识别</span></div>
           <div style="display:flex;flex-direction:column;gap:9px;">
-            <input id="set-ocr-endpoint" class="run-input" type="text" placeholder="服务地址 (http://...)" value="${escapeHtml(state.ocrConfig?.endpoint || '')}" autocomplete="off" />
-            <div class="input-eye-wrap">
-              <input id="set-ocr-key" class="run-input" type="password" placeholder="${state.ocrConfig?.hasKey ? '密钥已保存（留空不变）' : '密钥'}" autocomplete="off" />
-              <button type="button" class="input-eye-btn" data-toggle-eye="set-ocr-key" title="显示/隐藏">${icons.ui('eye', 16)}</button>
+            <div class="ocr-host-port-row">
+              <input id="set-ocr-host" class="run-input" type="text" placeholder="IP 地址 (127.0.0.1)" value="${escapeHtml(state.ocrConfig?.host || '')}" autocomplete="off" />
+              <input id="set-ocr-port" class="run-input" style="font-family:var(--font-mono);" type="text" inputmode="numeric" placeholder="18620" value="${escapeHtml(String(state.ocrConfig?.port || 18620))}" autocomplete="off" />
             </div>
             <div class="setting-row">
               <span>自动索引图片</span>
@@ -1189,31 +1225,57 @@ function openSettingsModal(focusPassword = false) {
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
   bindEyeToggles(backdrop);
 
+  // 解析粘贴的 host:port 或 http://host:port/v1/ocr 并自动拆分到 IP + 端口双框
+  const trySplitHostPort = () => {
+    const hostEl = $('set-ocr-host');
+    const portEl = $('set-ocr-port');
+    if (!hostEl || !portEl) return;
+    let raw = hostEl.value.trim();
+    if (!raw) return;
+    if (/^https?:\/\//i.test(raw) || raw.includes('/') || (raw.includes(':') && !raw.startsWith('['))) {
+      try {
+        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
+        if (u.hostname) {
+          hostEl.value = u.hostname.replace(/^\[|\]$/g, '');
+          if (u.port) portEl.value = u.port;
+        }
+      } catch {
+        const m = raw.match(/^([^:/\s]+):(\d{1,5})/);
+        if (m) {
+          hostEl.value = m[1];
+          portEl.value = m[2];
+        }
+      }
+    }
+  };
+  $('set-ocr-host')?.addEventListener('blur', trySplitHostPort);
+  $('set-ocr-host')?.addEventListener('paste', () => setTimeout(trySplitHostPort, 0));
+
   // 拉取最新 OCR 配置状态并绑定测试/保存
   api.ocr_get_config().then((res) => {
     if (!res?.ok) return;
     state.ocrConfig = {
-      endpoint: res.endpoint || '',
-      hasKey: Boolean(res.hasKey),
-      maskedKey: res.maskedKey || '',
+      host: res.host || '',
+      port: Number(res.port || 18620),
       autoIndex: res.autoIndex !== false,
-      configured: Boolean(res.configured || res.endpoint),
+      configured: Boolean(res.configured || res.host),
     };
-    const epEl = $('set-ocr-endpoint');
-    const keyEl = $('set-ocr-key');
+    const hostEl = $('set-ocr-host');
+    const portEl = $('set-ocr-port');
     const autoEl = $('set-ocr-auto');
-    if (epEl && !epEl.value) epEl.value = state.ocrConfig.endpoint;
-    if (keyEl) keyEl.placeholder = state.ocrConfig.hasKey ? '密钥已保存（留空不变）' : '密钥';
+    if (hostEl && !hostEl.value) hostEl.value = state.ocrConfig.host;
+    if (portEl) portEl.value = String(state.ocrConfig.port || 18620);
     if (autoEl) autoEl.checked = state.ocrConfig.autoIndex;
   });
 
   $('btn-ocr-ping')?.addEventListener('click', async () => {
-    const ep = $('set-ocr-endpoint')?.value.trim() || '';
-    const key = $('set-ocr-key')?.value.trim() || '';
+    trySplitHostPort();
+    const host = $('set-ocr-host')?.value.trim() || '';
+    const port = Number($('set-ocr-port')?.value.trim()) || 18620;
     const stEl = $('set-ocr-status');
     stEl.className = 'ocr-status-inline';
     stEl.textContent = '测试中…';
-    const res = await api.ocr_ping(ep, key);
+    const res = await api.ocr_ping(host, port);
     if (res.ok) {
       stEl.className = 'ocr-status-inline ok';
       stEl.textContent = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
@@ -1224,23 +1286,22 @@ function openSettingsModal(focusPassword = false) {
   });
 
   $('btn-ocr-save')?.addEventListener('click', async () => {
-    const ep = $('set-ocr-endpoint')?.value.trim() || '';
-    const key = $('set-ocr-key')?.value.trim() || '';
+    trySplitHostPort();
+    const host = $('set-ocr-host')?.value.trim() || '';
+    const port = Number($('set-ocr-port')?.value.trim()) || 18620;
     const autoIdx = Boolean($('set-ocr-auto')?.checked);
-    const res = await api.ocr_save_config(ep, key, autoIdx);
+    const res = await api.ocr_save_config(host, port, autoIdx);
     if (!res.ok) return notify(res.error || '保存失败', 'error');
     state.ocrConfig = {
-      endpoint: res.endpoint || '',
-      hasKey: Boolean(res.hasKey),
-      maskedKey: res.maskedKey || '',
+      host: res.host || '',
+      port: Number(res.port || 18620),
       autoIndex: res.autoIndex !== false,
-      configured: Boolean(res.configured || res.endpoint),
+      configured: Boolean(res.configured || res.host),
     };
-    const keyEl = $('set-ocr-key');
-    if (keyEl) {
-      keyEl.value = '';
-      keyEl.placeholder = state.ocrConfig.hasKey ? '密钥已保存（留空不变）' : '密钥';
-    }
+    const hostEl = $('set-ocr-host');
+    const portEl = $('set-ocr-port');
+    if (hostEl) hostEl.value = state.ocrConfig.host;
+    if (portEl) portEl.value = String(state.ocrConfig.port || 18620);
     notify('已保存', 'info');
   });
 
@@ -1398,8 +1459,14 @@ async function openSyncModal(initialTab = 'send') {
     }
     if (syncStatus.configured) {
       const [devRes, inbRes] = await Promise.all([api.sync_list_devices(), api.sync_list_inbox()]);
-      if (devRes.ok && Array.isArray(devRes.devices)) devices = devRes.devices;
-      if (inbRes.ok && Array.isArray(inbRes.items)) inboxItems = inbRes.items;
+      if (devRes.ok && Array.isArray(devRes.devices)) {
+        devices = devRes.devices;
+        state.pairedDevices = devices;
+      }
+      if (inbRes.ok && Array.isArray(inbRes.items)) {
+        inboxItems = inbRes.items;
+        updateInboxBadge(inboxItems.length);
+      }
     }
   };
 
@@ -1531,11 +1598,12 @@ async function openSyncModal(initialTab = 'send') {
     // 设备管理与配对
     const devHtml = devices.length
       ? devices
-          .map(
-            (d) => `
+          .map((d) => {
+            const isPhone = String(d.platform || '').toLowerCase() === 'android' || /android|phone|pixel|xiaomi|huawei|oppo|vivo|samsung/i.test(d.label || '');
+            return `
               <div class="sync-item-card">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-                  <span class="note-type-dot type-topology">${icons.ui('device', 14)}</span>
+                  <span class="note-type-dot type-topology">${icons.ui(isPhone ? 'phone' : 'device', 14)}</span>
                   <div class="sync-item-info">
                     <div class="sync-item-title">${escapeHtml(d.label || d.id)}</div>
                     <div class="sync-item-meta">${escapeHtml((d.id || '').slice(0, 12))}</div>
@@ -1543,8 +1611,8 @@ async function openSyncModal(initialTab = 'send') {
                 </div>
                 <button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button>
               </div>
-            `
-          )
+            `;
+          })
           .join('')
       : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">暂无已配对设备</div>`;
 
@@ -1711,9 +1779,8 @@ async function openSyncModal(initialTab = 'send') {
     $('btn-sync-pull-all')?.addEventListener('click', async () => {
       const res = await api.sync_pull_inbox(null);
       if (!res.ok) return notify(res.error || '接收失败', 'error');
-      await refreshNoteList();
+      await handlePulledNotes(res);
       await loadSyncData();
-      notify(`已接收 ${res.count ?? res.imported?.length ?? 0} 篇`, 'info');
       renderSyncBody();
     });
 
@@ -1721,9 +1788,8 @@ async function openSyncModal(initialTab = 'send') {
       btn.addEventListener('click', async () => {
         const res = await api.sync_pull_inbox(btn.dataset.pullItem);
         if (!res.ok) return notify(res.error || '接收失败', 'error');
-        await refreshNoteList();
+        await handlePulledNotes(res);
         await loadSyncData();
-        notify('已接收', 'info');
         renderSyncBody();
       });
     });
@@ -2073,6 +2139,590 @@ window.__runnoteFlushSave = () => {
 };
 
 /* ==========================================================================
+   v1.2 右侧「分享给其他设备」感应舱、先匹配后发送、来信角标与拖拽排位
+   ========================================================================== */
+function updateInboxBadge(count) {
+  const n = Math.max(0, Number(count || 0));
+  state.inboxCount = n;
+  if (!els.syncInboxBadge) return;
+  if (n > 0) {
+    els.syncInboxBadge.textContent = n > 99 ? '99+' : String(n);
+    els.syncInboxBadge.classList.remove('hidden');
+  } else {
+    els.syncInboxBadge.classList.add('hidden');
+    els.syncInboxBadge.textContent = '';
+  }
+}
+
+window.__runnoteOnSyncInbox = (count) => {
+  updateInboxBadge(count);
+};
+
+async function checkSyncInboxQuietly() {
+  if (!state.status?.unlocked) return;
+  try {
+    const res = await api.sync_check_inbox();
+    if (res?.ok) {
+      updateInboxBadge(res.count ?? res.items?.length ?? 0);
+    }
+  } catch {}
+}
+
+function startInboxMonitor() {
+  if (state.inboxInterval) clearInterval(state.inboxInterval);
+  checkSyncInboxQuietly();
+  state.inboxInterval = setInterval(checkSyncInboxQuietly, 45000);
+}
+
+async function refreshPairedDevicesCache() {
+  if (!state.status?.unlocked) return;
+  try {
+    const res = await api.sync_list_devices();
+    if (res?.ok && Array.isArray(res.devices)) {
+      state.pairedDevices = res.devices;
+    }
+  } catch {}
+}
+
+async function handlePulledNotes(res) {
+  const imported = Array.isArray(res.imported) ? res.imported : [];
+  const hasConflict = imported.some(
+    (item) => item.status === 'conflict' || item.conflict || String(item.title || '').includes('冲突副本')
+  );
+  await refreshNoteList();
+  if (state.activeNote && imported.some((item) => item.id === state.activeNote.id)) {
+    await openNoteById(state.activeNote.id);
+  }
+  await checkSyncInboxQuietly();
+  if (hasConflict) {
+    notify('已保留冲突副本', 'warn');
+  } else {
+    notify(imported.length > 1 ? `已接收 ${imported.length} 篇` : '已接收', 'info');
+  }
+}
+
+function renderShareDock() {
+  const devs = state.pairedDevices || [];
+  const devCards = devs
+    .map((d) => {
+      const isPhone = String(d.platform || '').toLowerCase() === 'android' || /android|phone|pixel|xiaomi|huawei|oppo|vivo|samsung/i.test(d.label || '');
+      return `
+        <div class="share-target-card" data-share-device="${escapeHtml(d.id)}" data-share-label="${escapeHtml(d.label || d.id)}">
+          <span class="share-target-icon">${icons.ui(isPhone ? 'phone' : 'device', 16)}</span>
+          <div class="share-target-text">
+            <div class="share-target-name">${escapeHtml(d.label || d.id)}</div>
+            <div class="share-target-sub" data-sub-default="${isPhone ? 'Android' : '已配对设备'}">${isPhone ? 'Android' : '已配对设备'}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  els.shareDock.innerHTML = `
+    <div class="share-dock-head">
+      ${icons.ui('send', 15)}
+      <span>分享给其他设备</span>
+    </div>
+    <div class="share-dock-list">
+      ${devCards}
+      <div class="share-target-card is-match-new" data-share-device="" data-share-label="匹配新设备">
+        <span class="share-target-icon">${icons.ui('qr', 16)}</span>
+        <div class="share-target-text">
+          <div class="share-target-name">匹配新设备</div>
+          <div class="share-target-sub" data-sub-default="先匹配再发送">先匹配再发送</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function showShareDock() {
+  renderShareDock();
+  els.shareDock.classList.remove('hidden');
+  refreshPairedDevicesCache().then(() => {
+    if (!els.shareDock.classList.contains('hidden')) renderShareDock();
+  });
+}
+
+function hideShareDock() {
+  els.shareDock.classList.add('hidden');
+}
+
+function openRelayInlineModal(noteTitle, onSaved) {
+  closeModals();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal-card" style="max-width:420px;">
+      <div class="modal-header">
+        <h2 class="modal-title">配置同步中继</h2>
+        <button class="icon-btn" id="rly-close">${icons.ui('close', 16)}</button>
+      </div>
+      <div class="modal-body" style="gap:12px;">
+        <span class="pending-note-pill">${icons.ui('send', 13)}<span>待发送：${escapeHtml(noteTitle || '无标题')}</span></span>
+        <input id="rly-uri" class="run-input" type="text" placeholder="粘贴中继链接" autocomplete="off" />
+        <input id="rly-label" class="run-input" type="text" placeholder="本机名称" value="润记 Windows" autocomplete="off" />
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button id="rly-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
+          <button id="rly-save" class="btn btn-primary btn-sm" type="button">保存并继续</button>
+        </div>
+      </div>
+    </div>
+  `;
+  els.modalRoot.appendChild(backdrop);
+
+  $('rly-close').addEventListener('click', closeModals);
+  $('rly-cancel').addEventListener('click', closeModals);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeModals();
+  });
+  $('rly-save').addEventListener('click', async () => {
+    const uri = $('rly-uri')?.value.trim() || '';
+    const label = $('rly-label')?.value.trim() || '润记 Windows';
+    if (!uri) return notify('请粘贴中继链接', 'warn');
+    const res = await api.sync_configure_relay(uri, label);
+    if (!res.ok) return notify(res.error || '配置失败', 'error');
+    closeModals();
+    await refreshPairedDevicesCache();
+    if (onSaved) onSaved();
+  });
+  setTimeout(() => $('rly-uri')?.focus(), 40);
+}
+
+async function openMatchAndShareModal(noteId, noteTitle) {
+  closePopovers();
+  closeModals();
+
+  let mode = 'qr';
+  let session = null;
+  let pollTimer = null;
+
+  const isDone = (st) => st === 'completed' || st === 'sent';
+  const isSending = (st) => st === 'sending' || st === 'paired_sending';
+  const isSas = (st) => st === 'sas_required' || st === 'awaiting_sas';
+
+  const stopPoll = (cancelRemote = false) => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (cancelRemote && session?.sessionId && !isDone(session.state)) {
+      api.sync_pair_cancel(session.sessionId).catch(() => {});
+    }
+  };
+  state.activeModalCleanup = () => stopPoll(true);
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${icons.ui('qr', 17)}
+          <h2 class="modal-title">匹配设备</h2>
+        </div>
+        <button class="icon-btn" id="ms-close">${icons.ui('close', 16)}</button>
+      </div>
+      <div class="modal-body" id="ms-body" style="gap:12px;"></div>
+    </div>
+  `;
+  els.modalRoot.appendChild(backdrop);
+
+  $('ms-close').addEventListener('click', closeModals);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeModals();
+  });
+
+  const bodyEl = $('ms-body');
+
+  const renderBody = () => {
+    const codeText = session?.code || session?.uri || '';
+    const needSas = session && (isSas(session.state) || Boolean(session.sas));
+    const statusText = !session
+      ? '正在准备…'
+      : isSending(session.state)
+      ? '正在发送…'
+      : needSas
+      ? '请核验 6 位码'
+      : '等待匹配…';
+
+    bodyEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span class="pending-note-pill">${icons.ui('send', 13)}<span>待发送：${escapeHtml(noteTitle || '无标题')}</span></span>
+        <div class="pill-tabs">
+          <button class="pill-tab${mode === 'qr' ? ' active' : ''}" data-ms-mode="qr" type="button">二维码</button>
+          <button class="pill-tab${mode === 'sas' ? ' active' : ''}" data-ms-mode="sas" type="button">配对码</button>
+        </div>
+      </div>
+      <div class="qr-panel">
+        ${session?.qrSvg && mode === 'qr' ? `<div class="qr-frame">${session.qrSvg}</div>` : ''}
+        ${
+          codeText
+            ? `<div class="code-copy-box">
+                 <span class="code-copy-text" title="${escapeHtml(codeText)}">${escapeHtml(codeText)}</span>
+                 <button id="ms-copy" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button>
+               </div>`
+            : ''
+        }
+        ${
+          needSas
+            ? `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;">
+                 ${session.sas ? `<div class="sas-box">${escapeHtml(session.sas)}</div>` : ''}
+                 <div style="display:flex;gap:8px;width:100%;">
+                   <input id="ms-sas-input" class="run-input" style="height:34px;font-family:var(--font-mono);text-align:center;" type="text" placeholder="输入 6 位核验码" value="${escapeHtml(session.sas || '')}" />
+                   <button id="ms-sas-ok" class="btn btn-primary btn-sm" type="button">确认</button>
+                 </div>
+               </div>`
+            : ''
+        }
+        <div style="display:flex;align-items:center;justify-content:space-between;width:100%;font-size:12px;color:var(--text-muted);">
+          <span>${statusText}</span>
+          <button id="ms-cancel" class="btn btn-ghost btn-sm" type="button">取消</button>
+        </div>
+      </div>
+    `;
+
+    bodyEl.querySelectorAll('[data-ms-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.msMode;
+        if (nextMode === mode) return;
+        mode = nextMode;
+        startMatch();
+      });
+    });
+
+    $('ms-copy')?.addEventListener('click', async () => {
+      if (!codeText) return;
+      try {
+        await navigator.clipboard.writeText(codeText);
+        notify('已复制', 'info');
+      } catch {
+        notify('复制失败', 'warn');
+      }
+    });
+
+    $('ms-cancel')?.addEventListener('click', closeModals);
+
+    $('ms-sas-ok')?.addEventListener('click', async () => {
+      const sas = $('ms-sas-input')?.value.trim() || '';
+      if (!sas || !session?.sessionId) return notify('请输入 6 位核验码', 'warn');
+      const res = await api.sync_confirm_sas(session.sessionId, sas);
+      if (!res.ok) return notify(res.error || '核验失败', 'error');
+      session.state = res.state || 'sending';
+      renderBody();
+    });
+  };
+
+  const startPoll = (sid) => {
+    stopPoll(false);
+    pollTimer = setInterval(async () => {
+      if (!session || session.sessionId !== sid) {
+        stopPoll(false);
+        return;
+      }
+      const res = await api.sync_pair_poll(sid);
+      if (!res?.ok) return;
+      const changed =
+        res.state !== session.state ||
+        (res.qrSvg && res.qrSvg !== session.qrSvg) ||
+        (res.code && res.code !== session.code) ||
+        (res.sas && res.sas !== session.sas);
+      session.state = res.state || session.state;
+      if (res.uri) session.uri = res.uri;
+      if (res.code) session.code = res.code;
+      if (res.qrSvg) session.qrSvg = res.qrSvg;
+      if (res.sas) session.sas = res.sas;
+
+      if (isDone(res.state)) {
+        stopPoll(false);
+        closeModals();
+        await refreshPairedDevicesCache();
+        await refreshNoteList();
+        if (state.activeNote?.id === noteId) {
+          const fresh = await api.get_note(noteId);
+          if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
+          renderNoteMetaBar();
+        }
+        notify('已匹配并发送', 'info');
+      } else if (res.state === 'failed' || res.state === 'cancelled') {
+        stopPoll(false);
+        if (res.error) notify(res.error, 'error');
+        closeModals();
+      } else if (changed) {
+        renderBody();
+      }
+    }, 1000);
+  };
+
+  const startMatch = async () => {
+    stopPoll(true);
+    session = null;
+    renderBody();
+    const res = await api.sync_share_note(noteId, '', mode);
+    if (!res.ok) {
+      if (res.code === 'RELAY_NOT_CONFIGURED') {
+        openRelayInlineModal(noteTitle, () => openMatchAndShareModal(noteId, noteTitle));
+        return;
+      }
+      notify(res.error || '匹配失败', 'error');
+      closeModals();
+      return;
+    }
+    session = {
+      sessionId: res.sessionId,
+      uri: res.uri,
+      code: res.code,
+      qrSvg: res.qrSvg,
+      state: res.state || 'pending',
+      sas: res.sas || '',
+    };
+    renderBody();
+    if (res.sessionId) startPoll(res.sessionId);
+  };
+
+  await startMatch();
+}
+
+async function handleDropShareNote(noteId, noteTitle, deviceId, deviceLabel) {
+  if (state.activeNote?.id === noteId) {
+    await flushPendingSave();
+  }
+  if (!deviceId) {
+    await openMatchAndShareModal(noteId, noteTitle);
+    return;
+  }
+  notify('匹配中…', 'info');
+  const res = await api.sync_share_note(noteId, deviceId, 'qr');
+  if (!res.ok) {
+    if (res.code === 'RELAY_NOT_CONFIGURED') {
+      openRelayInlineModal(noteTitle, () => handleDropShareNote(noteId, noteTitle, deviceId, deviceLabel));
+      return;
+    }
+    notify(res.error || '发送失败', 'error');
+    return;
+  }
+  await refreshNoteList();
+  if (state.activeNote?.id === noteId) {
+    const fresh = await api.get_note(noteId);
+    if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
+    renderNoteMetaBar();
+  }
+  notify(`已发送至 ${res.peerLabel || deviceLabel || '设备'}`, 'info');
+}
+
+function initSidebarDragAndShare() {
+  let drag = null; // { noteId, noteTitle, noteType, pinned, startX, startY, active, cardEl, ghostEl, dropLineEl, hoverTarget, insertInfo }
+
+  const cleanupDrag = () => {
+    if (!drag) return;
+    drag.cardEl?.classList.remove('is-drag-source');
+    drag.ghostEl?.remove();
+    drag.dropLineEl?.remove();
+    els.shareDock.querySelectorAll('.share-target-card.is-hover').forEach((el) => {
+      el.classList.remove('is-hover');
+      const sub = el.querySelector('.share-target-sub');
+      if (sub) sub.textContent = sub.dataset.subDefault || '';
+    });
+    hideShareDock();
+    drag = null;
+  };
+
+  els.noteList.addEventListener('pointerdown', (e) => {
+    if (drag) cleanupDrag();
+    if (e.button !== 0) return;
+    if (state.filterView === 'trash') return;
+    if (e.target.closest('.note-card-actions')) return;
+    const card = e.target.closest('.note-card');
+    if (!card) return;
+    const noteId = card.dataset.noteId;
+    const item = state.notes.find((n) => n.id === noteId);
+    if (!item) return;
+
+    drag = {
+      noteId,
+      noteTitle: item.title || '无标题',
+      noteType: item.type || 'text',
+      pinned: Boolean(item.pinned),
+      startX: e.clientX,
+      startY: e.clientY,
+      active: false,
+      cardEl: card,
+      ghostEl: null,
+      dropLineEl: null,
+      hoverTarget: null,
+      insertInfo: null,
+    };
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+    if (!drag.active) {
+      if (dist <= 6) return;
+      drag.active = true;
+      drag.cardEl.classList.add('is-drag-source');
+
+      const ghost = document.createElement('div');
+      ghost.className = 'note-card-ghost';
+      ghost.innerHTML = `<span class="note-type-dot type-${escapeHtml(drag.noteType)}">${icons.modeIcon(drag.noteType, 13)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(drag.noteTitle)}</span>`;
+      document.body.appendChild(ghost);
+      drag.ghostEl = ghost;
+
+      const line = document.createElement('div');
+      line.className = 'note-drop-line hidden';
+      document.body.appendChild(line);
+      drag.dropLineEl = line;
+
+      showShareDock();
+    }
+
+    const gw = drag.ghostEl.offsetWidth || 236;
+    const gh = drag.ghostEl.offsetHeight || 42;
+    const rawLeft = e.clientX + 12 + gw > window.innerWidth - 12 ? e.clientX - gw - 14 : e.clientX + 12;
+    const clampedLeft = Math.max(12, Math.min(window.innerWidth - gw - 12, rawLeft));
+    const clampedTop = Math.max(12, Math.min(window.innerHeight - gh - 12, e.clientY - 18));
+    drag.ghostEl.style.left = `${clampedLeft}px`;
+    drag.ghostEl.style.top = `${clampedTop}px`;
+
+    // 1. 检测右侧分享感应舱落点
+    let matchedTarget = null;
+    const targetCards = els.shareDock.querySelectorAll('.share-target-card');
+    targetCards.forEach((tc) => {
+      const r = tc.getBoundingClientRect();
+      const inside = e.clientX >= r.left - 8 && e.clientX <= r.right + 8 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4;
+      tc.classList.toggle('is-hover', inside);
+      const sub = tc.querySelector('.share-target-sub');
+      if (sub) sub.textContent = inside ? '松开发送' : sub.dataset.subDefault || '';
+      if (inside) matchedTarget = tc;
+    });
+    drag.hoverTarget = matchedTarget;
+
+    if (matchedTarget) {
+      drag.dropLineEl.classList.add('hidden');
+      drag.insertInfo = null;
+      return;
+    }
+
+    // 2. 检测左侧栏同分区排位落点
+    const listRect = els.noteList.getBoundingClientRect();
+    const inSidebar =
+      e.clientX >= listRect.left - 12 &&
+      e.clientX <= listRect.right + 12 &&
+      e.clientY >= listRect.top &&
+      e.clientY <= listRect.bottom;
+    if (!inSidebar) {
+      drag.dropLineEl.classList.add('hidden');
+      drag.insertInfo = null;
+      return;
+    }
+
+    const groupCards = [...els.noteList.querySelectorAll(`.note-card[data-pinned="${drag.pinned ? '1' : '0'}"]`)].filter(
+      (c) => c.dataset.noteId !== drag.noteId
+    );
+    if (!groupCards.length) {
+      drag.dropLineEl.classList.add('hidden');
+      drag.insertInfo = null;
+      return;
+    }
+
+    let insertIdx = groupCards.length;
+    let lineY = groupCards[groupCards.length - 1].getBoundingClientRect().bottom + 3;
+    for (let i = 0; i < groupCards.length; i++) {
+      const r = groupCards[i].getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) {
+        insertIdx = i;
+        lineY = r.top - 3;
+        break;
+      }
+    }
+
+    const beforeId = insertIdx > 0 ? groupCards[insertIdx - 1].dataset.noteId : null;
+    const afterId = insertIdx < groupCards.length ? groupCards[insertIdx].dataset.noteId : null;
+    drag.insertInfo = { beforeId, afterId };
+    drag.dropLineEl.style.left = `${listRect.left + 10}px`;
+    drag.dropLineEl.style.width = `${Math.max(80, listRect.width - 20)}px`;
+    drag.dropLineEl.style.top = `${lineY}px`;
+    drag.dropLineEl.classList.remove('hidden');
+  });
+
+  window.addEventListener('pointerup', async () => {
+    if (!drag) return;
+    const cur = drag;
+    cleanupDrag();
+    if (!cur.active) return;
+    state.justDraggedTs = Date.now();
+
+    if (cur.hoverTarget) {
+      const devId = cur.hoverTarget.dataset.shareDevice || '';
+      const devLabel = cur.hoverTarget.dataset.shareLabel || '';
+      await handleDropShareNote(cur.noteId, cur.noteTitle, devId, devLabel);
+      return;
+    }
+
+    if (cur.insertInfo) {
+      const { beforeId, afterId } = cur.insertInfo;
+      const res = await api.reorder_note(cur.noteId, beforeId, afterId);
+      if (res.ok) {
+        await refreshNoteList();
+      } else {
+        notify(res.error || '排序失败', 'error');
+      }
+    }
+  });
+
+  window.addEventListener('pointercancel', cleanupDrag);
+  window.addEventListener('blur', cleanupDrag);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && drag) cleanupDrag();
+  });
+
+  // 支持拖入本地 .md 文件至左侧栏直接导入加密笔记
+  const sidebarEl = document.querySelector('.sidebar');
+  if (sidebarEl) {
+    let mdDragDepth = 0;
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    sidebarEl.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      mdDragDepth++;
+      sidebarEl.classList.add('is-md-dragover');
+    });
+    sidebarEl.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+    });
+    sidebarEl.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      mdDragDepth = Math.max(0, mdDragDepth - 1);
+      if (mdDragDepth === 0) sidebarEl.classList.remove('is-md-dragover');
+    });
+    sidebarEl.addEventListener('drop', async (e) => {
+      mdDragDepth = 0;
+      sidebarEl.classList.remove('is-md-dragover');
+      const mdFiles = [...(e.dataTransfer?.files || [])].filter((f) => /\.(md|markdown|txt)$/i.test(f.name));
+      if (!mdFiles.length) return;
+      e.preventDefault();
+      const nbId =
+        state.filterView === 'notebook' && state.filterNotebookId
+          ? state.filterNotebookId
+          : state.config.notebooks[0]?.id || 'nb-default';
+      let lastImportedId = null;
+      for (const file of mdFiles) {
+        const text = await file.text();
+        const title = file.name.replace(/\.(md|markdown|txt)$/i, '').trim() || '导入笔记';
+        const res = await api.import_markdown_note(title, text, nbId);
+        if (res.ok && res.note) lastImportedId = res.note.id;
+      }
+      if (lastImportedId) {
+        await refreshNoteList();
+        await openNoteById(lastImportedId);
+        notify('已导入', 'info');
+      }
+    });
+  }
+}
+
+/* ==========================================================================
    锁屏与闲置自动锁屏
    ========================================================================== */
 async function triggerLock() {
@@ -2088,6 +2738,13 @@ async function triggerLock() {
     return;
   }
   toggleHistoryDrawer(false);
+  hideShareDock();
+  if (state.inboxInterval) {
+    clearInterval(state.inboxInterval);
+    state.inboxInterval = null;
+  }
+  updateInboxBadge(0);
+  state.pairedDevices = [];
   state.status = res.status || { ...state.status, unlocked: false };
   if (state.activeEditor?.destroy) state.activeEditor.destroy();
   state.activeEditor = null;
@@ -2124,7 +2781,7 @@ function startIdleMonitor() {
 function initStaticUI() {
   els.brandMark.innerHTML = icons.ui('logo', 16);
   els.btnToggleSidebar.innerHTML = icons.ui('sidebar', 16);
-  els.btnOpenSync.innerHTML = icons.ui('sync', 16);
+  els.iconSyncSlot.innerHTML = icons.ui('sync', 16);
   els.btnToggleHistory.innerHTML = icons.ui('history', 16);
   els.btnThemeToggle.innerHTML = icons.ui('moon', 16);
   els.btnExportMenu.innerHTML = icons.ui('export', 16);
@@ -2137,8 +2794,35 @@ function initStaticUI() {
   els.btnNoteDup.innerHTML = icons.ui('duplicate', 15);
   els.btnNoteTrash.innerHTML = icons.ui('trash', 15);
 
-  els.btnOpenSync.addEventListener('click', () => openSyncModal('send'));
+  els.btnOpenSync.addEventListener('click', () => openSyncModal(state.inboxCount > 0 ? 'recv' : 'send'));
   els.btnToggleHistory.addEventListener('click', () => toggleHistoryDrawer());
+
+  els.btnNotePushSync.addEventListener('click', async () => {
+    if (!state.activeNote) return;
+    await flushPendingSave();
+    const res = await api.sync_push_note(state.activeNote.id);
+    if (!res.ok) return notify(res.error || '同步失败', 'error');
+    await refreshNoteList();
+    const fresh = await api.get_note(state.activeNote.id);
+    if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
+    renderNoteMetaBar();
+    notify('已同步', 'info');
+  });
+
+  els.btnNoteAutoPush.addEventListener('click', async () => {
+    if (!state.activeNote) return;
+    const peers = Object.values(state.activeNote.syncMeta?.peers || {});
+    const next = !peers.some((p) => Boolean(p?.autoPush));
+    const res = await api.sync_set_note_autopush(state.activeNote.id, next);
+    if (!res.ok) return notify(res.error || '设置失败', 'error');
+    const fresh = await api.get_note(state.activeNote.id);
+    if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
+    renderNoteMetaBar();
+    notify(next ? '已开启自动同步' : '已关闭自动同步', 'info');
+  });
+
+  initSidebarDragAndShare();
+  window.addEventListener('focus', () => checkSyncInboxQuietly());
 
   els.btnToggleSidebar.addEventListener('click', () => {
     const collapsed = els.appShell.classList.toggle('focus-mode');
@@ -2209,6 +2893,7 @@ function initStaticUI() {
 
   // 笔记列表点击与快捷操作
   els.noteList.addEventListener('click', async (e) => {
+    if (Date.now() - state.justDraggedTs < 240) return;
     const card = e.target.closest('.note-card');
     if (!card) return;
     const noteId = card.dataset.noteId;

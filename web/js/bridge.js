@@ -61,7 +61,7 @@ const _fb = {
     sidebarCollapsed: false,
     minimizeToTray: false,
     quickCaptureHotkey: 'Ctrl+Alt+N',
-    ocr: { endpoint: '', apiKey: '', autoIndex: true },
+    ocr: { host: '', port: 18620, autoIndex: true },
     notebooks: [
       { id: 'nb-default', name: '默认笔记本', color: 'jade' },
       { id: 'nb-network', name: '网络架构', color: 'blue' },
@@ -86,6 +86,10 @@ function _fbSummary(n) {
     pinned: Boolean(n.pinned),
     favorite: Boolean(n.favorite),
     trashed: Boolean(n.trashed),
+    sortOrder: typeof n.sortOrder === 'number' ? n.sortOrder : 0,
+    rev: n.syncMeta?.rev || 1,
+    syncBadge: n.syncBadge || 'none',
+    syncedPeers: n.syncedPeers || [],
     createdAt: n.createdAt,
     updatedAt: n.updatedAt,
     excerpt: '',
@@ -287,14 +291,12 @@ function browserFallback(method, ...args) {
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
     case 'ocr_get_config': {
-      const o = _fb.config.ocr || { endpoint: '', apiKey: '', autoIndex: true };
-      return { ok: true, endpoint: o.endpoint || '', hasKey: Boolean(o.apiKey), maskedKey: o.apiKey ? '••••' : '', autoIndex: Boolean(o.autoIndex), configured: Boolean(o.endpoint) };
+      const o = _fb.config.ocr || { host: '', port: 18620, autoIndex: true };
+      return { ok: true, host: o.host || '', port: Number(o.port || 18620), autoIndex: Boolean(o.autoIndex), configured: Boolean(o.host) };
     }
     case 'ocr_save_config': {
-      const [ep = '', key = '', autoIdx = true] = args;
-      const cur = _fb.config.ocr || { endpoint: '', apiKey: '', autoIndex: true };
-      const nextKey = key === '__CLEAR__' ? '' : (key ? key : cur.apiKey);
-      _fb.config.ocr = { endpoint: ep.trim(), apiKey: nextKey, autoIndex: Boolean(autoIdx) };
+      const [host = '', port = 18620, autoIdx = true] = args;
+      _fb.config.ocr = { host: String(host || '').trim(), port: Number(port) || 18620, autoIndex: Boolean(autoIdx) };
       return browserFallback('ocr_get_config');
     }
     case 'ocr_ping':
@@ -302,6 +304,36 @@ function browserFallback(method, ...args) {
     case 'ocr_recognize_asset':
     case 'ocr_recognize_data_url':
       return { ok: false, error: '未配置识别服务' };
+    case 'reorder_note': {
+      const [noteId, beforeId, afterId] = args;
+      const target = _fb.notes.find((n) => n.id === noteId);
+      if (!target) return { ok: false, error: '未找到笔记' };
+      const before = beforeId ? _fb.notes.find((n) => n.id === beforeId) : null;
+      const after = afterId ? _fb.notes.find((n) => n.id === afterId) : null;
+      const bVal = before ? (before.sortOrder ?? 0) : null;
+      const aVal = after ? (after.sortOrder ?? 0) : null;
+      if (bVal !== null && aVal !== null) target.sortOrder = (bVal + aVal) / 2;
+      else if (bVal !== null) target.sortOrder = bVal + 1000;
+      else if (aVal !== null) target.sortOrder = aVal - 1000;
+      return { ok: true, noteId, sortOrder: target.sortOrder, notes: _fb.notes.map(_fbSummary) };
+    }
+    case 'import_markdown_note': {
+      const [title = '导入笔记', md = '', notebookId = 'nb-default'] = args;
+      return browserFallback('create_note', {
+        type: 'text',
+        title: title || '导入笔记',
+        notebookId,
+        content: { markdown: md, body: md, embeds: [] },
+      });
+    }
+    case 'sync_share_note':
+      return { ok: false, code: 'RELAY_NOT_CONFIGURED', error: '请先配置同步中继' };
+    case 'sync_push_note':
+      return { ok: false, error: '请先配置同步中继' };
+    case 'sync_set_note_autopush':
+      return { ok: true, autoPush: Boolean(args[1]) };
+    case 'sync_check_inbox':
+      return { ok: true, count: 0, items: [] };
     default:
       return { ok: false, error: `预览模式暂不支持 ${method}` };
   }
@@ -397,11 +429,23 @@ export const api = {
   update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
     callPy('update_tray_settings', minimizeToTray, hotkey),
 
-  /* ---------- v1.1 文字识别 (OCR) ---------- */
+  /* ---------- v1.2 排序、导入与指定笔记双向同步 ---------- */
+  reorder_note: (noteId, beforeId = null, afterId = null) =>
+    callPy('reorder_note', noteId, beforeId, afterId),
+  import_markdown_note: (title = '', markdownText = '', notebookId = null) =>
+    callPy('import_markdown_note', title, markdownText, notebookId),
+  sync_share_note: (noteId, deviceId = '', mode = 'qr') =>
+    callPy('sync_share_note', noteId, deviceId, mode),
+  sync_push_note: (noteId, deviceId = '') => callPy('sync_push_note', noteId, deviceId),
+  sync_set_note_autopush: (noteId, enabled = true) =>
+    callPy('sync_set_note_autopush', noteId, enabled),
+  sync_check_inbox: () => callPy('sync_check_inbox'),
+
+  /* ---------- v1.2 极简文字识别 (仅 IP + 端口) ---------- */
   ocr_get_config: () => callPy('ocr_get_config'),
-  ocr_save_config: (endpoint, apiKey = '', autoIndex = true) =>
-    callPy('ocr_save_config', endpoint, apiKey, autoIndex),
-  ocr_ping: (endpoint = '', apiKey = '') => callPy('ocr_ping', endpoint, apiKey),
+  ocr_save_config: (host = '', port = 18620, autoIndex = true) =>
+    callPy('ocr_save_config', host, port, autoIndex),
+  ocr_ping: (host = '', port = 0) => callPy('ocr_ping', host, port),
   ocr_recognize_asset: (assetId, noteId = null, updateIndex = true) =>
     callPy('ocr_recognize_asset', assetId, noteId, updateIndex),
   ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false) =>

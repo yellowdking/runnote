@@ -1857,3 +1857,282 @@ body {
 
 .ocr-status-inline.ok { color: var(--success); }
 .ocr-status-inline.err { color: var(--danger); }
+
+
+/* ==========================================================================
+   v1.2 扩展样式：拖拽排位浮卡、右侧分享感应舱、同步微标、IP+端口同行输入
+   ========================================================================== */
+
+.topbar-sync-btn {
+  position: relative;
+}
+
+.topbar-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--amber);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--bg-window);
+  pointer-events: none;
+}
+
+/* 左侧栏拖拽排位 & .md 拖入 */
+.sidebar.is-md-dragover {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+}
+
+.note-list {
+  position: relative;
+}
+
+.note-card.is-drag-source {
+  opacity: 0.36;
+  transform: scale(0.985);
+}
+
+.note-card-ghost {
+  position: fixed;
+  z-index: 300;
+  width: 236px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow-lg), var(--glaze-top);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transform: rotate(1.5deg) scale(1.02);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.note-drop-line {
+  position: fixed;
+  z-index: 280;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  pointer-events: none;
+  transition: top 90ms var(--ease-run);
+}
+
+.note-sync-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.note-sync-dot svg {
+  width: 11px;
+  height: 11px;
+}
+
+.note-sync-dot.synced {
+  color: var(--accent);
+  opacity: 0.85;
+}
+
+.note-sync-dot.dirty {
+  color: var(--amber);
+}
+
+/* 元信息条单篇快速同步微胶囊 */
+.meta-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.meta-sync-pill svg {
+  width: 12px;
+  height: 12px;
+}
+
+.meta-sync-pill:hover {
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.meta-sync-pill.dirty {
+  background: var(--amber-soft);
+  border-color: rgba(200, 138, 82, 0.35);
+  color: var(--amber);
+}
+
+.meta-sync-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+/* 右侧「分享给其他设备」圆角磨砂感应舱 */
+.share-dock {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  bottom: 14px;
+  width: 224px;
+  z-index: 52;
+  padding: 16px 14px;
+  border-radius: 20px;
+  background: var(--bg-pill);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1.5px dashed var(--accent-ring);
+  box-shadow: var(--shadow-lg), var(--glaze-top);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: run-slide-in-right 180ms var(--ease-run);
+}
+
+.share-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.share-dock-head svg {
+  width: 15px;
+  height: 15px;
+}
+
+.share-dock-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.share-target-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-soft);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  transition: transform 140ms var(--ease-run), background 140ms var(--ease-run), border-color 140ms var(--ease-run), box-shadow 140ms var(--ease-run);
+}
+
+.share-target-card.is-match-new {
+  border-style: dashed;
+  background: var(--bg-inset);
+}
+
+.share-target-card.is-hover {
+  transform: scale(1.03);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  border-style: solid;
+  box-shadow: var(--shadow-sm);
+}
+
+.share-target-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.share-target-card.is-hover .share-target-icon {
+  background: var(--accent);
+  color: #fff;
+}
+
+.share-target-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.share-target-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.share-target-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.share-target-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.share-target-card.is-hover .share-target-sub {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* 设置中 IP + 端口同行输入 */
+.ocr-host-port-row {
+  display: grid;
+  grid-template-columns: 3fr 1.15fr;
+  gap: 8px;
+}
+
+/* 匹配并发送弹窗顶部待发笔记胶囊 */
+.pending-note-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
