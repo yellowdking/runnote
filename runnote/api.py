@@ -590,7 +590,7 @@ class RunNoteApi:
         return self._run_sync(lambda e: e.share_note(note_id or "", device_id=device_id or "", mode=mode or "qr"))
 
     def sync_push_note(self, note_id: str = "", device_id: str = "") -> dict[str, Any]:
-        return self._run_sync(lambda e: e.push_note(note_id or "", device_id or ""))
+        return self._run_sync(lambda e: e.push_note(note_id or "", device_id=device_id or ""))
 
     def sync_set_note_autopush(self, note_id: str = "", enabled: bool = True) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.set_note_autopush(note_id or "", bool(enabled))})
