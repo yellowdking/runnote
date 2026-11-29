@@ -89,10 +89,21 @@ function markdownToHtml(md = '') {
       out.push(`<blockquote>${inlineFormat(line.replace(/^>\s?/, ''))}</blockquote>`);
     } else if (/^---+$/.test(line.trim())) {
       out.push('<hr />');
-    } else if (line.trim() === '') {
-      out.push('<p><br></p>');
     } else {
-      out.push(`<p>${inlineFormat(line)}</p>`);
+      const assetImgMatch = line.trim().match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
+      if (assetImgMatch) {
+        const altText = escapeHtml(assetImgMatch[1] || '图片');
+        const assetId = assetImgMatch[2].toLowerCase();
+        out.push(
+          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="100">` +
+            `<img data-asset-id="${assetId}" alt="${altText}" />` +
+            `</figure>`
+        );
+      } else if (line.trim() === '') {
+        out.push('<p><br></p>');
+      } else {
+        out.push(`<p>${inlineFormat(line)}</p>`);
+      }
     }
   }
   flushUl();
@@ -102,27 +113,24 @@ function markdownToHtml(md = '') {
   return out.join('');
 }
 
-/** 安全清洗 HTML（移除脚本、外源内联样式与危险事件，保留图片包装属性并升级 checklist） */
+const SANITIZE_ALLOWED_TAGS = new Set([
+  'p', 'br', 'h1', 'h2', 'h3', 'ul', 'ol', 'li',
+  'blockquote', 'pre', 'code', 'strong', 'b', 'em', 'i', 'u', 's', 'mark', 'hr',
+  'figure', 'figcaption', 'img', 'div', 'span', 'label', 'input',
+]);
+const SANITIZE_DROP_TAGS = new Set([
+  'script', 'iframe', 'object', 'embed', 'style', 'base', 'link', 'meta',
+  'noscript', 'template', 'svg', 'math', 'form', 'audio', 'video', 'source',
+]);
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|gif|webp|bmp|avif);base64,[a-z0-9+/=\s]+$/i;
+const SAFE_ASSET_ID_RE = /^([a-f0-9]{64}|a-[a-z0-9]{4,24})$/i;
+
+/** 严格白名单清洗 HTML（彻底阻断 <base>/<link>/<meta>/外链/事件处理器，保留加密图片与 checklist） */
 function sanitizeHtml(html = '') {
   const tpl = document.createElement('template');
-  tpl.innerHTML = html;
-  tpl.content.querySelectorAll('script, iframe, object, embed, style').forEach((el) => el.remove());
-  tpl.content.querySelectorAll('*').forEach((el) => {
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase();
-      if (
-        name.startsWith('on') ||
-        name === 'style' ||
-        (name === 'href' && attr.value.trim().toLowerCase().startsWith('javascript:'))
-      ) {
-        el.removeAttribute(attr.name);
-      }
-    }
-    if (el.classList?.contains('text-image-wrap')) {
-      el.setAttribute('contenteditable', 'false');
-    }
-  });
-  // 将后端模板的 <ul class="checklist"><li data-checked="..."> 转为交互式圆角待办项
+  tpl.innerHTML = String(html || '');
+
+  // 先将后端模板的 <ul class="checklist"><li data-checked="..."> 转为交互式圆角待办项
   tpl.content.querySelectorAll('ul.checklist').forEach((ul) => {
     const frag = document.createDocumentFragment();
     ul.querySelectorAll(':scope > li').forEach((li) => {
@@ -135,6 +143,96 @@ function sanitizeHtml(html = '') {
     });
     ul.replaceWith(frag);
   });
+
+  const walk = (parent) => {
+    for (const node of [...parent.childNodes]) {
+      if (node.nodeType === Node.TEXT_NODE) continue;
+      if (node.nodeType !== Node.ELEMENT_NODE) {
+        node.remove();
+        continue;
+      }
+      const tag = node.tagName.toLowerCase();
+      if (SANITIZE_DROP_TAGS.has(tag)) {
+        node.remove();
+        continue;
+      }
+      if (!SANITIZE_ALLOWED_TAGS.has(tag)) {
+        walk(node);
+        const frag = document.createDocumentFragment();
+        while (node.firstChild) frag.appendChild(node.firstChild);
+        node.replaceWith(frag);
+        continue;
+      }
+      if (tag === 'input') {
+        const inputType = (node.getAttribute('type') || '').toLowerCase();
+        if (inputType !== 'checkbox') {
+          node.remove();
+          continue;
+        }
+      }
+
+      // 严格属性白名单
+      const allowedAttrs = new Set(['class', 'title']);
+      if (tag === 'img') {
+        allowedAttrs.add('alt');
+        allowedAttrs.add('data-asset-id');
+        allowedAttrs.add('src');
+      } else if (tag === 'figure') {
+        allowedAttrs.add('data-asset-id');
+        allowedAttrs.add('data-width');
+        allowedAttrs.add('contenteditable');
+      } else if (tag === 'div') {
+        allowedAttrs.add('data-todo');
+      } else if (tag === 'li') {
+        allowedAttrs.add('data-checked');
+      } else if (tag === 'input') {
+        allowedAttrs.add('type');
+        allowedAttrs.add('checked');
+      }
+
+      for (const attr of [...node.attributes]) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value;
+        if (name.startsWith('on') || !allowedAttrs.has(name)) {
+          node.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === 'src') {
+          const trimmed = val.trim();
+          if (!SAFE_DATA_IMAGE_RE.test(trimmed)) {
+            node.removeAttribute('src');
+          }
+        } else if (name === 'data-asset-id') {
+          if (!SAFE_ASSET_ID_RE.test(val.trim())) {
+            node.removeAttribute('data-asset-id');
+          }
+        } else if (name === 'data-width') {
+          const w = Number(val);
+          if (!Number.isFinite(w) || w < 10 || w > 100) {
+            node.removeAttribute('data-width');
+          }
+        } else if (name === 'contenteditable') {
+          if (val !== 'false') node.removeAttribute('contenteditable');
+        }
+      }
+
+      if (tag === 'input') {
+        node.setAttribute('type', 'checkbox');
+      }
+      if (tag === 'figure' && (node.classList.contains('text-image-wrap') || node.classList.contains('rn-image-block'))) {
+        node.classList.add('text-image-wrap');
+        node.setAttribute('contenteditable', 'false');
+      }
+      if (tag === 'img' && !node.getAttribute('src') && !node.getAttribute('data-asset-id')) {
+        node.remove();
+        continue;
+      }
+
+      walk(node);
+    }
+  };
+
+  walk(tpl.content);
   return tpl.innerHTML;
 }
 
@@ -187,9 +285,10 @@ function domToMarkdown(rootEl, embeds = []) {
         const prefix = tag === 'ol' ? `${idx++}. ` : '- ';
         lines.push(prefix + serializeInline(li).trim());
       }
-    } else if (child.classList.contains('text-image-wrap')) {
+    } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
-      lines.push(`![图片](asset://${assetId})`);
+      const alt = child.querySelector('img')?.getAttribute('alt') || '图片';
+      lines.push(`![${alt}](asset://${assetId})`);
     } else {
       const text = serializeInline(child).trim();
       if (text) lines.push(text);
@@ -211,10 +310,11 @@ export function createEditor(container, note, ctx) {
   const rawContent = note.content || {};
   let embeds = Array.isArray(rawContent.embeds) ? structuredClone(rawContent.embeds) : [];
 
-  // 撤销栈
+  // 撤销栈（仅存剥离 Base64 后的轻量 cleanHtml，避免内存暴涨与撤销裂图）
   const history = [];
   let historyIdx = -1;
   let suppressHistory = false;
+  let historyDebounceTimer = null;
 
   const initialHtml = sanitizeHtml(
     rawContent.html ||
@@ -533,9 +633,13 @@ export function createEditor(container, note, ctx) {
     };
   }
 
-  function pushHistory() {
+  function commitHistoryNow() {
+    if (historyDebounceTimer) {
+      clearTimeout(historyDebounceTimer);
+      historyDebounceTimer = null;
+    }
     if (suppressHistory) return;
-    const snap = JSON.stringify({ html: editable.innerHTML, embeds });
+    const snap = JSON.stringify({ html: serializeCleanHtml(), embeds });
     if (history[historyIdx] === snap) return;
     history.splice(historyIdx + 1);
     history.push(snap);
@@ -543,9 +647,22 @@ export function createEditor(container, note, ctx) {
     historyIdx = history.length - 1;
   }
 
-  function emitChange() {
+  function pushHistory(immediate = true) {
+    if (suppressHistory) return;
+    if (immediate) {
+      commitHistoryNow();
+      return;
+    }
+    if (historyDebounceTimer) clearTimeout(historyDebounceTimer);
+    historyDebounceTimer = setTimeout(() => {
+      historyDebounceTimer = null;
+      commitHistoryNow();
+    }, 250);
+  }
+
+  function emitChange({ immediateHistory = true } = {}) {
     updateWordCount();
-    pushHistory();
+    pushHistory(immediateHistory);
     ctx.onChange(getContent());
   }
 
@@ -743,8 +860,23 @@ export function createEditor(container, note, ctx) {
     applyCommand(btn.dataset.cmd);
   });
 
-  /** Markdown 实时快捷转换 */
+  /** Markdown 实时快捷转换 + 接管 Ctrl+Z / Ctrl+Y 撤销重做 */
   function handleMarkdownShortcuts(e) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (k === 'y') {
+        e.preventDefault();
+        redo();
+        return;
+      }
+    }
     if (e.key !== ' ' && e.key !== 'Enter') return;
     const sel = window.getSelection();
     if (!sel || !sel.isCollapsed || !sel.anchorNode) return;
@@ -1010,7 +1142,7 @@ export function createEditor(container, note, ctx) {
     }
   };
 
-  const onInput = () => emitChange();
+  const onInput = () => emitChange({ immediateHistory: false });
   const onSelectionChange = () => updateSelectionPill();
 
   editable.addEventListener('keydown', handleMarkdownShortcuts);
@@ -1032,10 +1164,15 @@ export function createEditor(container, note, ctx) {
 
   function restoreSnapshot(snapStr) {
     if (!snapStr) return;
+    if (historyDebounceTimer) {
+      clearTimeout(historyDebounceTimer);
+      historyDebounceTimer = null;
+    }
     suppressHistory = true;
     const parsed = JSON.parse(snapStr);
-    editable.innerHTML = parsed.html;
+    editable.innerHTML = sanitizeHtml(parsed.html || '<p><br></p>');
     embeds = parsed.embeds || [];
+    hydrateImages();
     renderEmbeds();
     updateWordCount();
     ctx.onChange(getContent());
@@ -1043,6 +1180,7 @@ export function createEditor(container, note, ctx) {
   }
 
   function undo() {
+    if (historyDebounceTimer) commitHistoryNow();
     if (historyIdx > 0) {
       historyIdx--;
       restoreSnapshot(history[historyIdx]);
@@ -1050,6 +1188,7 @@ export function createEditor(container, note, ctx) {
   }
 
   function redo() {
+    if (historyDebounceTimer) commitHistoryNow();
     if (historyIdx < history.length - 1) {
       historyIdx++;
       restoreSnapshot(history[historyIdx]);
@@ -1131,6 +1270,14 @@ export function createEditor(container, note, ctx) {
     undo,
     redo,
     destroy() {
+      if (hideImgPillTimer) {
+        clearTimeout(hideImgPillTimer);
+        hideImgPillTimer = null;
+      }
+      if (historyDebounceTimer) {
+        clearTimeout(historyDebounceTimer);
+        historyDebounceTimer = null;
+      }
       closeOcrCard();
       closeLightbox();
       document.removeEventListener('selectionchange', onSelectionChange);

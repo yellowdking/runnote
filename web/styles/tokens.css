@@ -28,6 +28,7 @@
   --accent: #4B8B78;
   --accent-jade: #4B8B78;
   --accent-hover: #3F7A68;
+  --on-accent: #FFFFFF;
   --accent-soft: #E5F1EC;
   --accent-ring: rgba(75, 139, 120, 0.24);
 
@@ -103,6 +104,7 @@
   --accent: #6BB39B;
   --accent-jade: #6BB39B;
   --accent-hover: #7CC2AA;
+  --on-accent: #0F1715;
   --accent-soft: rgba(107, 179, 155, 0.16);
   --accent-ring: rgba(107, 179, 155, 0.28);
 

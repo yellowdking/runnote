@@ -4,7 +4,19 @@
  * 当脱离桌面壳在浏览器中预览时提供优雅内存回退，在桌面端始终走真实加密后端。
  */
 
+const ASSET_CACHE_MAX = 80;
 const assetCache = new Map();
+
+function putAssetCache(assetId, dataUrl, mime = 'image/png') {
+  if (!assetId || !dataUrl) return;
+  if (assetCache.has(assetId)) assetCache.delete(assetId);
+  assetCache.set(assetId, { dataUrl, mime: mime || 'image/png' });
+  while (assetCache.size > ASSET_CACHE_MAX) {
+    const oldestKey = assetCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    assetCache.delete(oldestKey);
+  }
+}
 
 function hasDesktopBridge() {
   return Boolean(window.pywebview && window.pywebview.api);
@@ -420,7 +432,7 @@ export const api = {
   async save_asset(dataUrl, mime = 'image/png') {
     const res = await callPy('save_asset', dataUrl, mime);
     if (res.ok && res.assetId) {
-      assetCache.set(res.assetId, dataUrl);
+      putAssetCache(res.assetId, dataUrl, res.mime || mime || 'image/png');
     }
     return res;
   },
@@ -428,11 +440,12 @@ export const api = {
   async get_asset(assetId) {
     if (!assetId) return { ok: false, error: '无效资源 ID' };
     if (assetCache.has(assetId)) {
-      return { ok: true, assetId, dataUrl: assetCache.get(assetId), mime: 'image/png' };
+      const cached = assetCache.get(assetId);
+      return { ok: true, assetId, dataUrl: cached.dataUrl, mime: cached.mime || 'image/png' };
     }
     const res = await callPy('get_asset', assetId);
     if (res.ok && res.dataUrl) {
-      assetCache.set(assetId, res.dataUrl);
+      putAssetCache(assetId, res.dataUrl, res.mime || 'image/png');
     }
     return res;
   },
@@ -472,6 +485,7 @@ export const api = {
   sync_revoke_device: (deviceId) => callPy('sync_revoke_device', deviceId),
   sync_send_note: (deviceId, noteId) => callPy('sync_send_note', deviceId, noteId),
   sync_send_oneshot: (noteId) => callPy('sync_send_oneshot', noteId),
+  sync_recv_oneshot: (uriOrCode = '') => callPy('sync_recv_oneshot', uriOrCode),
   sync_list_inbox: () => callPy('sync_list_inbox'),
   sync_pull_inbox: (itemId = null) => callPy('sync_pull_inbox', itemId),
 

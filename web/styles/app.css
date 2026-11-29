@@ -78,7 +78,7 @@ body {
 
 .btn-primary {
   background: var(--accent);
-  color: #FFFFFF;
+  color: var(--on-accent);
   box-shadow: 0 4px 14px rgba(75, 139, 120, 0.28), var(--glaze-top);
 }
 
@@ -720,7 +720,7 @@ body {
   border: none;
   border-radius: var(--radius-pill);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 500;
@@ -1475,14 +1475,25 @@ body {
 
 /* 多端同步弹窗 */
 .sync-modal-card {
-  max-width: 560px;
+  max-width: 600px;
+}
+
+.pill-tabs-sm {
+  padding: 2px;
+  gap: 2px;
+}
+
+.pill-tabs-sm .pill-tab {
+  height: 26px;
+  padding: 0 11px;
+  font-size: 12px;
 }
 
 .relay-bar {
   border-radius: var(--radius-card);
   background: var(--bg-inset);
   border: 1px solid var(--border-soft);
-  padding: 10px 14px;
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1493,8 +1504,102 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  cursor: pointer;
+  flex-wrap: wrap;
   user-select: none;
+  -webkit-user-select: none;
+}
+
+.relay-bar-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.relay-bar-controls .btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.relay-builtin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.relay-builtin-row .run-input {
+  flex: 1;
+  height: 34px;
+  font-size: 13px;
+}
+
+.relay-custom-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.relay-deploy-guide {
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.relay-deploy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.relay-deploy-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.relay-copy-btn {
+  height: 26px !important;
+  padding: 0 10px !important;
+  font-size: 11.5px !important;
+}
+
+.relay-deploy-code {
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: pre;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.relay-deploy-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.set-relay-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
 }
 
 .relay-status-chip {
@@ -1634,7 +1739,7 @@ body {
   right: 12px;
   bottom: 12px;
   width: 290px;
-  z-index: 45;
+  z-index: 60;
   border-radius: var(--radius-sheet);
   background: var(--bg-pill);
   backdrop-filter: blur(16px);
@@ -1942,6 +2047,7 @@ body.is-dragging-note * {
   position: fixed;
   z-index: 300;
   width: 236px;
+  max-width: 236px;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);
@@ -1957,6 +2063,31 @@ body.is-dragging-note * {
   color: var(--text-primary);
   font-size: 13.5px;
   font-weight: 600;
+  transition: max-width 120ms var(--ease-run), transform 120ms var(--ease-run);
+}
+
+.note-card-ghost.is-near-dock {
+  width: auto;
+  max-width: 196px;
+  padding: 8px 11px;
+  font-size: 12.5px;
+  transform: rotate(0deg) scale(0.98);
+}
+
+/* 拖拽分享期间临时避让画布右侧及底部冲突浮层，松手立即恢复 */
+body.is-dragging-note .editor-stage .history-drawer,
+body.is-dragging-note .editor-stage .rn-topo-inspector,
+body.is-dragging-note .editor-stage .rn-topo-scan-popover,
+body.is-dragging-note .editor-stage .rn-topo-viewport-pill,
+body.is-dragging-note .editor-stage .rn-sketch-viewport-pill,
+body.is-dragging-note .editor-stage .rn-sketch-popover,
+body.is-dragging-note .editor-stage .rn-mm-viewport-pill,
+body.is-dragging-note .editor-stage .rn-mm-popover,
+body.is-dragging-note .editor-stage .text-selection-pill,
+body.is-dragging-note .editor-stage .text-image-actions,
+body.is-dragging-note .ocr-result-card {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 .note-drop-line {
@@ -2038,24 +2169,29 @@ body.is-dragging-note * {
 /* 右侧「分享给其他设备」圆角磨砂感应舱 */
 .share-dock {
   position: absolute;
-  top: 14px;
-  right: 14px;
-  bottom: 14px;
+  top: 46px;
+  right: 12px;
+  bottom: 12px;
   width: 224px;
-  z-index: 52;
+  z-index: 145;
   padding: 16px 14px;
   border-radius: 20px;
-  background: var(--bg-pill);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background: rgba(252, 251, 248, 0.96);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
   border: 1.5px dashed var(--accent-ring);
-  box-shadow: var(--shadow-lg), var(--glaze-top);
+  box-shadow: -8px 16px 40px rgba(28, 40, 34, 0.14), 0 4px 12px rgba(28, 40, 34, 0.06), var(--glaze-top);
   display: flex;
   flex-direction: column;
   gap: 10px;
   user-select: none;
   -webkit-user-select: none;
   animation: run-slide-in-right 180ms var(--ease-run);
+}
+
+[data-theme="dark"] .share-dock {
+  background: rgba(30, 38, 35, 0.96);
+  box-shadow: -10px 20px 48px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.34), var(--glaze-top);
 }
 
 .share-dock-head {
@@ -2077,12 +2213,16 @@ body.is-dragging-note * {
 .share-dock-list {
   flex: 1;
   overflow-y: auto;
+  overflow-x: visible;
+  padding: 6px;
+  margin: -6px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
 .share-target-card {
+  box-sizing: border-box;
   padding: 12px;
   border-radius: var(--radius-md);
   background: var(--bg-surface);
@@ -2100,11 +2240,11 @@ body.is-dragging-note * {
 }
 
 .share-target-card.is-hover {
-  transform: scale(1.03);
+  transform: translateY(-1px);
   background: var(--accent-soft);
   border-color: var(--accent);
   border-style: solid;
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-sm);
 }
 
 .share-target-icon {
@@ -2121,7 +2261,7 @@ body.is-dragging-note * {
 
 .share-target-card.is-hover .share-target-icon {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .share-target-icon svg {
