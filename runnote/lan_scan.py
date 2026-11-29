@@ -576,26 +576,33 @@ def _read_arp_cache() -> dict[str, str]:
         return {}
 
 
+_WIN32_IPHLPAPI = None
+if sys.platform == "win32":
+    try:
+        _WIN32_IPHLPAPI = ctypes.windll.iphlpapi
+        _WIN32_IPHLPAPI.IcmpCreateFile.restype = ctypes.c_void_p
+        _WIN32_IPHLPAPI.IcmpCloseHandle.argtypes = [ctypes.c_void_p]
+        _WIN32_IPHLPAPI.IcmpCloseHandle.restype = ctypes.c_bool
+        _WIN32_IPHLPAPI.IcmpSendEcho.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        _WIN32_IPHLPAPI.IcmpSendEcho.restype = ctypes.c_uint32
+    except Exception:
+        _WIN32_IPHLPAPI = None
+
+
 def _icmp_ping_win32(ip_str: str, timeout_ms: int = 260) -> bool:
     """Fast unprivileged ICMP echo via Windows iphlpapi.IcmpSendEcho."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _WIN32_IPHLPAPI is None:
         return False
-    iphlpapi = ctypes.windll.iphlpapi
-    iphlpapi.IcmpCreateFile.restype = ctypes.c_void_p
-    iphlpapi.IcmpCloseHandle.argtypes = [ctypes.c_void_p]
-    iphlpapi.IcmpCloseHandle.restype = ctypes.c_bool
-    iphlpapi.IcmpSendEcho.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint16,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-    ]
-    iphlpapi.IcmpSendEcho.restype = ctypes.c_uint32
-
+    iphlpapi = _WIN32_IPHLPAPI
     handle = iphlpapi.IcmpCreateFile()
     if not handle or handle == ctypes.c_void_p(-1).value:
         return False

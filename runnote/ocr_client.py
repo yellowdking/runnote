@@ -376,7 +376,12 @@ def _perform_handshake(base_url: str, timeout: float, *, clock_offset: float = 0
 
     try:
         with _open_url(req, timeout=timeout) as resp:
-            resp_data = json.loads(resp.read(16384).decode("utf-8"))
+            raw_body = resp.read(16384)
+        resp_data = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(resp_data, dict):
+            raise ValueError("Invalid handshake payload")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        raise urllib.error.HTTPError(handshake_url, 502, "Invalid Handshake JSON", {}, None) from None
     except urllib.error.HTTPError as exc:
         code = exc.code
         err_bytes = b""
@@ -462,7 +467,7 @@ def _execute_ohp_request(
         req = urllib.request.Request(full_url, data=data_arg, headers=req_headers, method=method.upper())
         try:
             with _open_url(req, timeout=timeout) as resp:
-                resp_bytes = resp.read()
+                resp_bytes = resp.read(4 * 1024 * 1024)
                 resp_ct = (resp.headers.get("Content-Type") or "").lower()
                 return resp_bytes, resp_ct
         except urllib.error.HTTPError as exc:

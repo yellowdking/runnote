@@ -62,6 +62,7 @@ def _make_png_rgba(size: int) -> bytes:
             g = int(179 * (1 - t) + 114 * t)
             b = int(155 * (1 - t) + 98 * t)
 
+            inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 2**0.5
             inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
             if size * 0.16 <= inner_d <= size * 0.24:
                 mix = 0.88
@@ -180,6 +181,9 @@ def build() -> int:
 
     ico = generate_ico(ICON_PATH)
     synctool_bin = ensure_synctool_binary()
+    if not synctool_bin or not synctool_bin.is_file():
+        print("[ERROR] Missing synctool.exe; refusing to build incomplete portable package.", file=sys.stderr)
+        return 1
 
     entry_script = BUILD_DIR / "_pyinstaller_entry.py"
     entry_script.write_text("from runnote.app import main\nraise SystemExit(main())\n", encoding="utf-8")

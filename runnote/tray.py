@@ -538,6 +538,13 @@ class RunNoteTray:
 
         atom = _user32.RegisterClassExW(ctypes.byref(wc))
         if not atom:
+            if self._owns_hicon and self._hicon:
+                try:
+                    _user32.DestroyIcon(self._hicon)
+                except Exception:
+                    pass
+                self._hicon = None
+                self._owns_hicon = False
             self._running = False
             self._ready_event.set()
             return
@@ -557,6 +564,13 @@ class RunNoteTray:
             None,
         )
         if not hwnd:
+            if self._owns_hicon and self._hicon:
+                try:
+                    _user32.DestroyIcon(self._hicon)
+                except Exception:
+                    pass
+                self._hicon = None
+                self._owns_hicon = False
             _user32.UnregisterClassW(self._class_name, hinstance)
             self._running = False
             self._ready_event.set()
@@ -586,6 +600,9 @@ class RunNoteTray:
                 self._remove_tray_icon(self._hwnd)
             self._hwnd = None
             self._running = False
+            ev = self._pending_hotkey_event
+            if ev is not None:
+                ev.set()
             if self._owns_hicon and self._hicon:
                 try:
                     _user32.DestroyIcon(self._hicon)

@@ -233,11 +233,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     def _on_tray_lock():
-        _bring_window_to_front(window)
         try:
-            window.evaluate_js(
-                "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true }))"
-            )
+            window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
         except Exception:
             pass
 

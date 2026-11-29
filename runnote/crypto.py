@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import struct
+import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -188,7 +189,7 @@ def decrypt_json(blob: bytes, dek: bytes, *, expected_kind: int | None, file_id:
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Atomically write bytes via sibling temp file + fsync + os.replace."""
+    """Atomically write bytes via sibling temp file + fsync + os.replace (with Windows AV retry)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     try:
@@ -196,7 +197,23 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        last_exc: OSError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.02 * (attempt + 1))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (5, 32):
+                    last_exc = exc
+                    time.sleep(0.02 * (attempt + 1))
+                else:
+                    raise
+        if last_exc is not None:
+            raise last_exc
     except Exception:
         try:
             if tmp_path.exists():
