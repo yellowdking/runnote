@@ -695,6 +695,10 @@ function injectStyles() {
   gap: 2px;
   z-index: 40;
 }
+.rn-topo-root.is-compact .rn-topo-viewport-pill {
+  bottom: 72px;
+  right: 16px;
+}
 .rn-topo-vp-btn {
   height: 28px;
   min-width: 28px;
@@ -3562,6 +3566,7 @@ export function createEditor(container, note, ctx = {}) {
 
   function onKeyDown(e) {
     if (!document.body.contains(root)) return;
+    if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isEditingField(e.target)) return;
 
     const mod = e.ctrlKey || e.metaKey;
@@ -3652,12 +3657,20 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   renderAll();
+  const updateCompactLayout = () => {
+    const w = stageEl.clientWidth || root.clientWidth || 0;
+    if (w > 0) root.classList.toggle('is-compact', w < 900);
+  };
+
   const resizeObserver = new ResizeObserver(() => {
+    updateCompactLayout();
     maybeInitialFit();
   });
   resizeObserver.observe(stageEl);
 
+  updateCompactLayout();
   requestAnimationFrame(() => {
+    updateCompactLayout();
     maybeInitialFit();
   });
 
