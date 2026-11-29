@@ -49,7 +49,7 @@ const SHAPE_KINDS = [
 const ICONS = {
   select: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5L15.2 10.6L10.3 11.4L8.2 16.2L5 3.5Z"/></svg>`,
   pen: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M13.8 3.6a2 2 0 0 1 2.8 2.8L7.4 15.6l-3.9 1.1 1.1-3.9L13.8 3.6Z"/><path d="M11.8 5.6l2.8 2.8"/></svg>`,
-  highlighter: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.7 3.7l4.6 4.6-6.9 6.9a1.6 1.6 1.6 0 0 1-1.1.5H5.2l-1.5-1.5 7.5-7.5"/><path d="M3.5 16.8h13"/></svg>`,
+  highlighter: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.7 3.7l4.6 4.6-6.9 6.9a1.6 1.6 0 0 1-1.1.5H5.2l-1.5-1.5 7.5-7.5"/><path d="M3.5 16.8h13"/></svg>`,
   eraser: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11.6 4.2l4.7 4.7a1.5 1.5 0 0 1 0 2.1l-4.5 4.5a1.5 1.5 0 0 1-1.1.4H6.5L3.7 13a1.5 1.5 0 0 1 0-2.1l5.8-6.7a1.5 1.5 0 0 1 2.1 0Z"/><path d="M7.6 8.3l4.6 4.6"/><path d="M11.5 15.9h5"/></svg>`,
   shape: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="8.5" height="8.5" rx="2.4"/><circle cx="13.4" cy="13.4" r="3.4"/></svg>`,
   rect: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="13" height="11" rx="3"/></svg>`,
@@ -477,19 +477,6 @@ function injectStyles() {
 }
 .rn-sketch-confirm-ok:hover {
   filter: brightness(1.06);
-}
-
-.rn-sketch-hint {
-  position: absolute;
-  left: 18px;
-  bottom: 24px;
-  font-size: 11.5px;
-  color: var(--text-muted, #8B9791);
-  pointer-events: none;
-  opacity: 0.78;
-}
-@media (max-width: 820px) {
-  .rn-sketch-hint { display: none; }
 }
 `;
   document.head.appendChild(style);
@@ -1263,11 +1250,6 @@ export function createEditor(container, note, ctx = {}) {
   const eraserCursor = document.createElement('div');
   eraserCursor.className = 'rn-sketch-eraser-cursor';
   root.appendChild(eraserCursor);
-
-  const hintEl = document.createElement('div');
-  hintEl.className = 'rn-sketch-hint';
-  hintEl.textContent = '空格+拖拽平移 · Ctrl+滚轮缩放 · 双击文字编辑';
-  root.appendChild(hintEl);
 
   // Bottom-center floating toolbar
   const toolbar = document.createElement('div');
@@ -2355,6 +2337,7 @@ export function createEditor(container, note, ctx = {}) {
 
   const onKeyDown = (e) => {
     if (!container.isConnected) return;
+    if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isTypingOutside()) return;
 
     if (e.code === 'Space' && !e.repeat) {
