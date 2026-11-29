@@ -20,6 +20,7 @@ import atexit
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import io
 import json
 import os
@@ -99,8 +100,36 @@ def _extract_uri_endpoint(relay_uri: str) -> str:
 _ASSET_ID_RE = re.compile(r"^[a-f0-9]{64}$")
 _HTML_ASSET_RE = re.compile(r'data-asset-id=["\']([a-f0-9]{64})["\']', re.IGNORECASE)
 _SECRET_URI_RE = re.compile(r"synctool://[^\s\"'<>]+", re.IGNORECASE)
+_RELAY_URI_EXTRACT_RE = re.compile(r"synctool://relay[^\s\"'`<>|;]+", re.IGNORECASE)
+_PAIR_URI_EXTRACT_RE = re.compile(r"synctool://pair[^\s\"'`<>|;]+", re.IGNORECASE)
 _SECRET_FRAG_RE = re.compile(r"([#?&](?:k|s)=)[^&\s\"'<>#]+", re.IGNORECASE)
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+_URI_TRIM_CHARS = " \t\r\n'\"`<>.,;)]}"
+
+
+def extract_relay_uri(raw: str) -> str:
+    """Extract a clean `synctool://relay...` URI from pasted quotes, whitespace, or shell commands."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = _RELAY_URI_EXTRACT_RE.search(text)
+    if not m:
+        return ""
+    candidate = m.group(0).strip(_URI_TRIM_CHARS)
+    if not candidate.lower().startswith("synctool://relay"):
+        return ""
+    return candidate
+
+
+def extract_pair_input(raw: str) -> str:
+    """Extract a clean `synctool://pair...` URI or pairing code from pasted quotes/shell text."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = _PAIR_URI_EXTRACT_RE.search(text)
+    if m:
+        return m.group(0).strip(_URI_TRIM_CHARS)
+    return text.strip(" \t\r\n'\"`<>")
 
 _MIME_TO_EXT = {
     "image/png": ".png",
@@ -720,6 +749,9 @@ class _SyncSession:
     pending_note_id: str = ""
     phase: str = ""
     sent_summary: dict[str, Any] | None = None
+    epoch: int = 0
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float = 0.0
     ready_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -739,6 +771,7 @@ class SyncEngine:
         self._init_lock = threading.Lock()
         self._ephemeral_dir: Path | None = None
         self._hydrated: bool = False
+        self._closed_epoch: int = 0
         self._sessions: dict[str, _SyncSession] = {}
         atexit.register(self._atexit_cleanup)
 
@@ -817,11 +850,23 @@ class SyncEngine:
     def lock(self) -> None:
         """Terminate active sync sessions and wipe ephemeral decrypted state."""
         with self._lock:
+            self._closed_epoch += 1
             for sid in list(self._sessions.keys()):
                 self._terminate_session(self._sessions.pop(sid))
             _secure_delete_dir(self._ephemeral_dir)
             self._ephemeral_dir = None
             self._hydrated = False
+
+    def _prune_stale_sessions(self, max_age_sec: float = 120.0) -> None:
+        now = time.monotonic()
+        with self._lock:
+            stale_ids = [
+                sid
+                for sid, s in self._sessions.items()
+                if s.finished_at > 0.0 and (now - s.finished_at) > max_age_sec
+            ]
+            for sid in stale_ids:
+                self._sessions.pop(sid, None)
 
     def close(self) -> None:
         self.lock()
@@ -915,8 +960,8 @@ class SyncEngine:
         return True
 
     def _init_with_relay_uri(self, uri: str, label: str, *, relay_mode: str) -> dict[str, Any]:
-        clean_uri = (uri or "").strip()
-        if not clean_uri or not clean_uri.lower().startswith("synctool://relay"):
+        clean_uri = extract_relay_uri(uri)
+        if not clean_uri:
             return {"ok": False, "error": "请粘贴有效的中继链接"}
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
@@ -1128,15 +1173,18 @@ class SyncEngine:
     def configure_relay(self, relay_uri: str = "", device_label: str = "") -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
-        uri = (relay_uri or "").strip()
+        raw_uri = (relay_uri or "").strip()
         try:
             cfg_dir = self._ensure_hydrated()
         except PermissionError as exc:
             return {"ok": False, "error": str(exc)}
 
         label = self._resolve_device_label(cfg_dir, device_label)
-        if uri:
-            return self._init_with_relay_uri(uri, label, relay_mode="custom")
+        if raw_uri:
+            clean_uri = extract_relay_uri(raw_uri)
+            if not clean_uri:
+                return {"ok": False, "error": "请粘贴有效的中继链接"}
+            return self._init_with_relay_uri(clean_uri, label, relay_mode="custom")
 
         # Empty URI: keep current relay mode and update only the local device label
         ks = self._read_keystore_dict(cfg_dir)
@@ -1265,7 +1313,10 @@ class SyncEngine:
             env=env,
             creationflags=_CREATE_NO_WINDOW,
         )
+        self._prune_stale_sessions()
         sid = uuid.uuid4().hex[:16]
+        with self._lock:
+            cur_epoch = self._closed_epoch
         sess = _SyncSession(
             session_id=sid,
             kind=kind,
@@ -1275,6 +1326,7 @@ class SyncEngine:
             cleanup_dir=cleanup_dir,
             pending_note_id=pending_note_id,
             phase=phase,
+            epoch=cur_epoch,
         )
         with self._lock:
             self._sessions[sid] = sess
@@ -1342,13 +1394,16 @@ class SyncEngine:
             _secure_delete_dir(sess.cleanup_dir)
             sess.cleanup_dir = None
 
-        if rc == 0:
+        with self._lock:
+            still_current = sess.epoch == self._closed_epoch
+
+        if rc == 0 and still_current:
             try:
                 self._persist_state()
             except Exception:
                 pass
 
-        if should_auto_send and auto_dev_id and auto_note_id:
+        if should_auto_send and auto_dev_id and auto_note_id and still_current:
             send_res = self.send_note(
                 auto_dev_id,
                 auto_note_id,
@@ -1365,6 +1420,8 @@ class SyncEngine:
                     else:
                         sess.state = "failed"
                         sess.error = str(send_res.get("error") or "配对成功，发送失败")
+        with sess.lock:
+            sess.finished_at = time.monotonic()
 
     def _handle_session_message(self, sess: _SyncSession, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
@@ -1459,6 +1516,7 @@ class SyncEngine:
                 "peerLabel": str((sess.device or {}).get("label") or ""),
                 "device": sess.device,
                 "imported": list(sess.imported),
+                "count": len(sess.imported),
             }
             if sess.sent_summary is not None:
                 payload["summary"] = sess.sent_summary
@@ -1489,7 +1547,7 @@ class SyncEngine:
             return {"ok": False, "error": "发起配对失败"}
 
     def pair_accept(self, uri_or_code: str, label: str | None = None) -> dict[str, Any]:
-        raw = (uri_or_code or "").strip()
+        raw = extract_pair_input(uri_or_code)
         if not raw:
             return {"ok": False, "error": "请输入配对码或链接"}
         if self.bin_path is None:
@@ -1517,6 +1575,7 @@ class SyncEngine:
             return {"ok": False, "error": "接受配对失败"}
 
     def pair_poll(self, session_id: str) -> dict[str, Any]:
+        self._prune_stale_sessions()
         with self._lock:
             sess = self._sessions.get(session_id)
         if sess is None:
@@ -1694,7 +1753,8 @@ class SyncEngine:
             ocr_text = str((self._vault._index.get(note_id) or {}).get("ocrText") or "")
 
         sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-        content_hash = compute_note_content_hash(note)
+        local_hash = compute_note_content_hash(note)
+        content_hash = compute_note_content_hash(export_note)
         rev = max(1, int(sync_meta.get("rev") or 1))
         base_hash = str(sync_meta.get("baseHash") or "")
         ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
@@ -1713,6 +1773,7 @@ class SyncEngine:
             "noteType": str(note.get("type") or "text"),
             "rev": rev,
             "contentHash": content_hash,
+            "localContentHash": local_hash,
             "baseHash": base_hash,
             "sortOrder": float(note.get("sortOrder", 0.0)),
             "originDeviceId": origin_device_id,
@@ -1771,11 +1832,13 @@ class SyncEngine:
                 note_payload = inline["note"]
             elif isinstance(inline.get("text"), str):
                 text_body = inline["text"]
-                title = str(inline.get("title") or text_body.splitlines()[0][:36] or "同步笔记")
+                first_line = next((ln.strip() for ln in text_body.splitlines() if ln.strip()), "")
+                title = str(inline.get("title") or first_line[:36] or "同步笔记")
+                escaped_body = html_lib.escape(text_body).replace("\r\n", "\n").replace("\n", "<br>")
                 note_payload = {
                     "type": "text",
                     "title": title,
-                    "content": {"html": f"<p>{text_body}</p>", "markdown": text_body, "embeds": []},
+                    "content": {"html": f"<p>{escaped_body}</p>", "markdown": text_body, "embeds": []},
                 }
             else:
                 return []
@@ -1887,7 +1950,8 @@ class SyncEngine:
                         dev_id,
                         eff_label,
                         eff_platform,
-                        synced_hash=inline_meta.get("contentHash"),
+                        synced_hash=inline_meta.get("localContentHash") or inline_meta.get("contentHash"),
+                        peer_last_hash=inline_meta.get("contentHash"),
                         synced_rev=inline_meta.get("rev"),
                         local_device_id=inline_meta.get("originDeviceId") or "",
                     )
@@ -2085,7 +2149,7 @@ class SyncEngine:
                 _secure_delete_dir(stage_dir)
 
     def recv_oneshot(self, uri_or_code: str) -> dict[str, Any]:
-        raw = (uri_or_code or "").strip()
+        raw = extract_pair_input(uri_or_code)
         if not raw:
             return {"ok": False, "error": "请输入接收码或链接"}
         if self.bin_path is None:

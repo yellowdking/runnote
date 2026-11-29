@@ -534,7 +534,9 @@ class RunNoteApi:
                 return _normalize_sync_state(res)
             return {"ok": True, "result": res}
         except Exception as exc:
-            return _err(f"同步失败：{exc}", code="SYNC_ERROR")
+            from .sync_engine import redact_secrets
+
+            return _err(f"同步失败：{redact_secrets(str(exc))}", code="SYNC_ERROR")
 
     def sync_get_status(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.get_status())
@@ -588,13 +590,16 @@ class RunNoteApi:
         return self._run_sync(lambda e: e.share_note(note_id or "", device_id=device_id or "", mode=mode or "qr"))
 
     def sync_push_note(self, note_id: str = "", device_id: str = "") -> dict[str, Any]:
-        return self._run_sync(lambda e: e.push_note(note_id or "", device_id=device_id or ""))
+        return self._run_sync(lambda e: e.push_note(note_id or "", device_id or ""))
 
     def sync_set_note_autopush(self, note_id: str = "", enabled: bool = True) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.set_note_autopush(note_id or "", bool(enabled))})
 
     def sync_send_oneshot(self, note_id: str = "") -> dict[str, Any]:
         return self._run_sync(lambda e: e.send_oneshot(note_id or ""))
+
+    def sync_recv_oneshot(self, uri_or_code: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.recv_oneshot(uri_or_code or ""))
 
     def sync_list_inbox(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.list_inbox())
@@ -779,13 +784,21 @@ class RunNoteApi:
             chosen = self._pick_open_path(("润记加密备份 (*.rnbak)", "所有文件 (*.*)"))
             if not chosen:
                 return _err("已取消恢复", code="CANCELLED", cancelled=True)
+            # Validate & restore first; only tear down sync/timers once restore succeeds
+            res = self._vault.restore_backup(chosen)
             self._cancel_all_autopush_timers()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
                 except Exception:
                     pass
-            res = self._vault.restore_backup(chosen)
+            if not res.get("needsUnlock") and self._vault.is_unlocked:
+                try:
+                    cfg = self._vault.get_config()
+                    self._apply_theme_internal(cfg.get("theme", "light"))
+                    self._apply_tray_from_config(cfg)
+                except Exception:
+                    pass
             return {"ok": True, **res}
 
         return self._safe_call(_run)
