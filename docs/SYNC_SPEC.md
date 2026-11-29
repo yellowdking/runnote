@@ -10,6 +10,7 @@
 - **同步包裹 Schema (`schema`)**：`runnote.note.v2`（同时向后兼容 `runnote.note.v1` 读取）
 - **端侧接入方式**：
   - **Windows 端**：内嵌单文件 `bin/synctool.exe`（`--json --quiet`），密钥库以 `RunNoteConfig/sync_state.enc` 加密落盘，解锁后释放至 `0700` 临时目录，锁屏/退出即覆写清理。
+  - **内置官方默认中继与自定义中继切换**：Windows 端已内置加密封装的官方默认中继，首次触发同步操作（测速、配对、发送、刷新收件箱）时自动静默初始化，开箱即用；同时保留「自定义中继」选项（输入自建中继链接覆盖）与「恢复默认」一键回切，中继模式随加密状态一并持久化，界面仅呈现「官方默认中继」「自定义中继」与连通延迟，不暴露底层地址或密钥。
   - **Android 端（Kotlin）**：直接集成 `yellowdking/synctool` 仓库中的纯 JVM/Android `sdk/kotlin`，密钥库存放于 `EncryptedFile` / Android Keystore 保护的应用私有目录。
 - **1-Scan 零门槛配对**：
   - Windows 发起「匹配新设备」时调用 `synctool pair offer --mode qr --include-relay`，二维码中已内嵌中继配置；Android 端一次扫码即可同时完成中继接入、设备配对与首篇待发笔记接收。
@@ -130,7 +131,7 @@
    - 应用远端标题/标签/正文/OCR 索引，更新 `rev = max(local.rev, incoming.rev)`、`baseHash = contentHash = R`、`peers[sender].lastSyncedHash = R`。
 4. **双端并发冲突（`R != L` 且 `B != L` 且 `S != L`）** → `action = "conflict"`：
    - **绝不静默丢稿、绝不弹窗打断**：先留存本地加密历史快照（标签 `冲突前`）；
-   - 比较 `incoming.updatedAt` 与 `local.updatedAt`: 较新版本保留在主笔记 `noteId` 上，较旧版本以 `（冲突副本）` 后缀保存为相邻副本笔记（携带 `conflictOf = noteId`，`sortOrder = main.sortOrder + 1.0`），并轻提示 `已保留冲突副本`。
+   - 比较 `incoming.updatedAt` 与 `local.updatedAt`：较新版本保留在主笔记 `noteId` 上，较旧版本以 `（冲突副本）` 后缀保存为相邻副本笔记（携带 `conflictOf = noteId`，`sortOrder = main.sortOrder + 1.0`），并轻提示 `已保留冲突副本`。
 
 ---
 

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import atexit
 import base64
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -45,6 +47,54 @@ SYNCTOOL_RELEASE_URL = (
 )
 SYNCTOOL_APP_ID = "com.yellowdking.runnote"
 SYNCTOOL_SCHEMA = "runnote.note.v2"
+DEFAULT_DEVICE_LABEL = "润记 Windows"
+_SYNC_META_FILENAME = "runnote_sync_meta.json"
+_BUILTIN_RELAY_DOMAIN = b"runnote:builtin-relay:v1"
+_BUILTIN_RELAY_SEALED_HEX = (
+    "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c"
+    "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140"
+    "5f7755e0f2e62fbd7a5d9fc620173a8076c9a9c15d08d58bfee3a1cf98ca7852"
+    "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f"
+    "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89"
+    "a880d834432e5e13efdc7996eb"
+)
+
+
+def _unseal_builtin_relay_uri() -> str:
+    """Unseal the built-in official relay URI strictly in memory."""
+    sealed_hex = (_BUILTIN_RELAY_SEALED_HEX or "").strip()
+    if not sealed_hex:
+        return ""
+    try:
+        raw = bytes.fromhex(sealed_hex)
+        key = SYNCTOOL_APP_ID.encode("utf-8")
+        stream = bytearray()
+        ctr = 0
+        while len(stream) < len(raw):
+            stream.extend(hmac.new(key, _BUILTIN_RELAY_DOMAIN + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
+            ctr += 1
+        uri = bytes(a ^ b for a, b in zip(raw, stream[: len(raw)])).decode("utf-8").strip()
+        if not uri.lower().startswith("synctool://relay"):
+            return ""
+        return uri
+    except Exception:
+        return ""
+
+
+def _has_builtin_relay() -> bool:
+    return bool(_unseal_builtin_relay_uri())
+
+
+def _extract_uri_endpoint(relay_uri: str) -> str:
+    if not relay_uri:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(relay_uri)
+        qs = urllib.parse.parse_qs(parsed.query)
+        raw_ep = (qs.get("u") or qs.get("url") or [""])[0]
+        return raw_ep.strip().rstrip("/").lower()
+    except Exception:
+        return ""
 
 _ASSET_ID_RE = re.compile(r"^[a-f0-9]{64}$")
 _HTML_ASSET_RE = re.compile(r'data-asset-id=["\']([a-f0-9]{64})["\']', re.IGNORECASE)
@@ -686,6 +736,7 @@ class SyncEngine:
         self._vault = vault
         self._custom_bin_path = Path(bin_path) if bin_path else None
         self._lock = threading.RLock()
+        self._init_lock = threading.Lock()
         self._ephemeral_dir: Path | None = None
         self._hydrated: bool = False
         self._sessions: dict[str, _SyncSession] = {}
@@ -800,8 +851,138 @@ class SyncEngine:
             "configured": bool(relays),
             "deviceLabel": str(ks.get("local_label") or ""),
             "deviceCount": len(active_devices),
+            "endpoint": endpoint,
             "relayHost": _extract_relay_host(endpoint),
         }
+
+    def _read_sync_meta(self, cfg_dir: Path) -> dict[str, Any]:
+        meta_path = cfg_dir / _SYNC_META_FILENAME
+        if not meta_path.is_file():
+            return {}
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_sync_meta(self, cfg_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
+        meta = self._read_sync_meta(cfg_dir)
+        meta.update(updates)
+        meta_path = cfg_dir / _SYNC_META_FILENAME
+        tmp = cfg_dir / f"{_SYNC_META_FILENAME}.{secrets.token_hex(4)}.tmp"
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, meta_path)
+        return meta
+
+    def _resolve_relay_mode(self, ks: dict[str, Any], meta: dict[str, Any]) -> str:
+        saved_mode = str(meta.get("relayMode") or "").strip().lower()
+        if saved_mode in ("builtin", "custom"):
+            return saved_mode
+        info = self._extract_status_from_keystore(ks)
+        if info["configured"]:
+            builtin_ep = _extract_uri_endpoint(_unseal_builtin_relay_uri())
+            cur_ep = str(info.get("endpoint") or "").strip().rstrip("/").lower()
+            if builtin_ep and cur_ep and cur_ep == builtin_ep:
+                return "builtin"
+            return "custom"
+        return "builtin" if _has_builtin_relay() else "custom"
+
+    def _resolve_device_label(self, cfg_dir: Path, requested: str = "") -> str:
+        req = (requested or "").strip()
+        if req:
+            return req
+        ks = self._read_keystore_dict(cfg_dir)
+        ks_label = str(ks.get("local_label") or "").strip()
+        if ks_label:
+            return ks_label
+        meta = self._read_sync_meta(cfg_dir)
+        meta_label = str(meta.get("deviceLabel") or "").strip()
+        if meta_label:
+            return meta_label
+        return DEFAULT_DEVICE_LABEL
+
+    def _update_keystore_local_label(self, cfg_dir: Path, label: str) -> bool:
+        ks_path = cfg_dir / "keystore.json"
+        if not ks_path.is_file():
+            return False
+        ks = self._read_keystore_dict(cfg_dir)
+        if not ks:
+            return False
+        ks["local_label"] = label
+        tmp = cfg_dir / f"keystore.{secrets.token_hex(4)}.tmp"
+        tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, ks_path)
+        return True
+
+    def _init_with_relay_uri(self, uri: str, label: str, *, relay_mode: str) -> dict[str, Any]:
+        clean_uri = (uri or "").strip()
+        if not clean_uri or not clean_uri.lower().startswith("synctool://relay"):
+            return {"ok": False, "error": "请粘贴有效的中继链接"}
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        eff_label = (label or "").strip() or DEFAULT_DEVICE_LABEL
+        try:
+            # Secret URI passed strictly via stdin (--stdin), NEVER argv!
+            rc, _, data, err_obj = self._run_cli(
+                ["init", "--stdin", "--label", eff_label],
+                stdin_text=clean_uri + "\n",
+                timeout=25.0,
+            )
+            if rc != 0 or err_obj is not None or not isinstance(data, dict):
+                return {"ok": False, "error": _map_sync_error(err_obj, "中继配置失败")}
+            cfg_dir = self._ensure_hydrated()
+            ms = int(data.get("rtt_ms") or 0)
+            dev_id = str(data.get("device_id") or "")
+            dev_label = str(data.get("label") or eff_label)
+            self._write_sync_meta(
+                cfg_dir,
+                {
+                    "relayMode": relay_mode,
+                    "deviceLabel": dev_label,
+                    "deviceId": dev_id,
+                },
+            )
+            self._persist_state()
+            status_obj = self.get_status()
+            return {
+                "ok": True,
+                "relayMode": relay_mode,
+                "hasBuiltinRelay": _has_builtin_relay(),
+                "deviceId": dev_id,
+                "deviceLabel": dev_label,
+                "relayHost": "",
+                "latencyMs": ms,
+                "statusText": f"已连通 {ms}ms",
+                "status": status_obj,
+            }
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "连接中继超时"}
+        except Exception:
+            return {"ok": False, "error": "中继配置失败"}
+
+    def _ensure_relay_initialized(self, label: str = "") -> dict[str, Any]:
+        """Silently initialize the keystore with the built-in official relay on first use."""
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        with self._init_lock:
+            try:
+                cfg_dir = self._ensure_hydrated()
+            except PermissionError as exc:
+                return {"ok": False, "error": str(exc)}
+            ks = self._read_keystore_dict(cfg_dir)
+            info = self._extract_status_from_keystore(ks)
+            if info["configured"]:
+                return {"ok": True, "alreadyConfigured": True}
+            builtin_uri = _unseal_builtin_relay_uri()
+            if not builtin_uri:
+                return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
+            eff_label = self._resolve_device_label(cfg_dir, label)
+            res = self._init_with_relay_uri(builtin_uri, eff_label, relay_mode="builtin")
+            if res.get("ok"):
+                res["alreadyConfigured"] = False
+            return res
 
     # ---- Subprocess invocation helpers ----
 
@@ -883,12 +1064,15 @@ class SyncEngine:
     def get_status(self) -> dict[str, Any]:
         binary = self.bin_path
         available = binary is not None
+        has_builtin = _has_builtin_relay()
         if not available:
             return {
                 "ok": True,
                 "available": False,
                 "configured": False,
-                "deviceLabel": "",
+                "relayMode": "builtin" if has_builtin else "custom",
+                "hasBuiltinRelay": has_builtin,
+                "deviceLabel": DEFAULT_DEVICE_LABEL,
                 "deviceId": "",
                 "deviceCount": 0,
                 "relayHost": "",
@@ -899,7 +1083,9 @@ class SyncEngine:
                 "ok": True,
                 "available": True,
                 "configured": False,
-                "deviceLabel": "",
+                "relayMode": "builtin" if has_builtin else "custom",
+                "hasBuiltinRelay": has_builtin,
+                "deviceLabel": DEFAULT_DEVICE_LABEL,
                 "deviceId": "",
                 "deviceCount": 0,
                 "relayHost": "",
@@ -908,80 +1094,127 @@ class SyncEngine:
         try:
             cfg_dir = self._ensure_hydrated()
             ks = self._read_keystore_dict(cfg_dir)
+            meta = self._read_sync_meta(cfg_dir)
             info = self._extract_status_from_keystore(ks)
-            device_id = ""
-            if info["configured"]:
-                rc, _, data, _ = self._run_cli(["device", "whoami"], timeout=10.0)
-                if rc == 0 and isinstance(data, dict):
-                    device_id = str(data.get("device_id") or "")
-                    if data.get("label"):
-                        info["deviceLabel"] = str(data["label"])
+            relay_mode = self._resolve_relay_mode(ks, meta)
+            configured = bool(info["configured"] or has_builtin)
+            device_label = (
+                info["deviceLabel"]
+                or str(meta.get("deviceLabel") or "").strip()
+                or DEFAULT_DEVICE_LABEL
+            )
+            device_id = str(meta.get("deviceId") or ks.get("device_id") or "")
+            if not configured:
+                status_text = "未配置中继"
+            elif relay_mode == "builtin":
+                status_text = "官方默认中继"
+            else:
+                status_text = "自定义中继"
             return {
                 "ok": True,
                 "available": True,
-                "configured": info["configured"],
-                "deviceLabel": info["deviceLabel"],
+                "configured": configured,
+                "relayMode": relay_mode,
+                "hasBuiltinRelay": has_builtin,
+                "deviceLabel": device_label,
                 "deviceId": device_id,
                 "deviceCount": info["deviceCount"],
-                "relayHost": info["relayHost"],
-                "statusText": info["relayHost"] if info["configured"] else "未配置中继",
+                "relayHost": "",
+                "statusText": status_text,
             }
         except Exception as exc:
             return {"ok": False, "error": redact_secrets(str(exc)) or "获取同步状态失败"}
 
-    def configure_relay(self, relay_uri: str, device_label: str = "润记 Windows") -> dict[str, Any]:
-        uri = (relay_uri or "").strip()
-        if not uri or not uri.lower().startswith("synctool://relay"):
-            return {"ok": False, "error": "请粘贴有效的中继链接"}
-        label = (device_label or "").strip() or "润记 Windows"
-
+    def configure_relay(self, relay_uri: str = "", device_label: str = "") -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        uri = (relay_uri or "").strip()
         try:
-            # Secret URI passed strictly via stdin (--stdin), NEVER argv!
-            rc, _, data, err_obj = self._run_cli(
-                ["init", "--stdin", "--label", label],
-                stdin_text=uri + "\n",
-                timeout=25.0,
-            )
-            if rc != 0 or err_obj is not None or not isinstance(data, dict):
-                return {"ok": False, "error": _map_sync_error(err_obj, "中继配置失败")}
-            self._persist_state()
-            ms = int(data.get("rtt_ms") or 0)
-            host = _extract_relay_host(str(data.get("endpoint") or ""))
-            dev_id = str(data.get("device_id") or "")
-            dev_label = str(data.get("label") or label)
-            ks = self._read_keystore_dict(self._ensure_ephemeral_dir())
-            info = self._extract_status_from_keystore(ks)
-            status_obj = {
-                "ok": True,
-                "available": True,
-                "configured": True,
-                "deviceLabel": dev_label,
-                "deviceId": dev_id,
-                "deviceCount": info["deviceCount"],
-                "relayHost": host or info["relayHost"],
-                "statusText": host or info["relayHost"] or f"已连通 {ms}ms",
-            }
-            return {
-                "ok": True,
-                "deviceId": dev_id,
-                "deviceLabel": dev_label,
-                "relayHost": host,
-                "latencyMs": ms,
-                "statusText": f"已连通 {ms}ms",
-                "status": status_obj,
-            }
+            cfg_dir = self._ensure_hydrated()
         except PermissionError as exc:
             return {"ok": False, "error": str(exc)}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "连接中继超时"}
-        except Exception:
-            return {"ok": False, "error": "中继配置失败"}
+
+        label = self._resolve_device_label(cfg_dir, device_label)
+        if uri:
+            return self._init_with_relay_uri(uri, label, relay_mode="custom")
+
+        # Empty URI: keep current relay mode and update only the local device label
+        ks = self._read_keystore_dict(cfg_dir)
+        meta = self._read_sync_meta(cfg_dir)
+        info = self._extract_status_from_keystore(ks)
+        if not info["configured"]:
+            builtin_uri = _unseal_builtin_relay_uri()
+            if builtin_uri:
+                init_res = self._init_with_relay_uri(builtin_uri, label, relay_mode="builtin")
+                if init_res.get("ok"):
+                    return init_res
+            # Offline fallback: still persist label locally for next lazy init
+            self._write_sync_meta(
+                cfg_dir,
+                {
+                    "relayMode": "builtin" if _has_builtin_relay() else "custom",
+                    "deviceLabel": label,
+                },
+            )
+            self._persist_state()
+            st = self.get_status()
+            return {
+                "ok": True,
+                "relayMode": st["relayMode"],
+                "hasBuiltinRelay": st["hasBuiltinRelay"],
+                "deviceId": st["deviceId"],
+                "deviceLabel": label,
+                "relayHost": "",
+                "status": st,
+            }
+
+        relay_mode = self._resolve_relay_mode(ks, meta)
+        self._update_keystore_local_label(cfg_dir, label)
+        self._write_sync_meta(
+            cfg_dir,
+            {
+                "relayMode": relay_mode,
+                "deviceLabel": label,
+            },
+        )
+        self._persist_state()
+        st = self.get_status()
+        return {
+            "ok": True,
+            "relayMode": relay_mode,
+            "hasBuiltinRelay": st["hasBuiltinRelay"],
+            "deviceId": st["deviceId"],
+            "deviceLabel": label,
+            "relayHost": "",
+            "status": st,
+        }
+
+    def use_default_relay(self, device_label: str = "") -> dict[str, Any]:
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        builtin_uri = _unseal_builtin_relay_uri()
+        if not builtin_uri:
+            return {"ok": False, "error": "未内置默认中继"}
+        try:
+            cfg_dir = self._ensure_hydrated()
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        label = self._resolve_device_label(cfg_dir, device_label)
+        return self._init_with_relay_uri(builtin_uri, label, relay_mode="builtin")
 
     def ping(self) -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
+        if not init_res.get("alreadyConfigured") and init_res.get("latencyMs") is not None:
+            ms = int(init_res.get("latencyMs") or 0)
+            return {
+                "ok": True,
+                "latencyMs": ms,
+                "statusText": f"已连通 {ms}ms",
+            }
         try:
             rc, _, data, err_obj = self._run_cli(["ping"], timeout=15.0)
             if rc != 0 or err_obj is not None or not isinstance(data, dict):
@@ -1241,6 +1474,9 @@ class SyncEngine:
             return {"ok": False, "error": "不支持的配对方式"}
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized(label or "")
+        if not init_res.get("ok"):
+            return init_res
         args = ["pair", "offer", "--mode", m, "--include-relay"]
         if label and label.strip():
             args.extend(["--label", label.strip()])
@@ -1258,6 +1494,9 @@ class SyncEngine:
             return {"ok": False, "error": "请输入配对码或链接"}
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized(label or "")
+        if not init_res.get("ok"):
+            return init_res
         inferred_mode = "qr" if raw.lower().startswith("synctool://") else "sas"
         args = ["pair", "accept", "--stdin"]
         if label and label.strip():
@@ -1326,6 +1565,9 @@ class SyncEngine:
     def list_devices(self) -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
         try:
             rc, _, data, err_obj = self._run_cli(["device", "list"], timeout=15.0)
             if rc != 0 or err_obj is not None:
@@ -1460,7 +1702,8 @@ class SyncEngine:
         origin_device_id = ""
         if self._ephemeral_dir and self._ephemeral_dir.exists():
             ks = self._read_keystore_dict(self._ephemeral_dir)
-            origin_device_id = str(ks.get("device_id") or "")
+            meta = self._read_sync_meta(self._ephemeral_dir)
+            origin_device_id = str(meta.get("deviceId") or ks.get("device_id") or "")
 
         inline_meta = {
             "schemaVersion": 2,
@@ -1612,7 +1855,9 @@ class SyncEngine:
 
         stage_dir: Path | None = None
         try:
-            self._ensure_hydrated()
+            init_res = self._ensure_relay_initialized()
+            if not init_res.get("ok"):
+                return init_res
             stage_dir, meta_file, file_specs, inline_meta = self._stage_note_for_send(note_id)
             args = [
                 "send",
@@ -1677,15 +1922,9 @@ class SyncEngine:
             return {"ok": False, "error": "请选择要分享的笔记"}
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
-        try:
-            cfg_dir = self._ensure_hydrated()
-        except PermissionError as exc:
-            return {"ok": False, "error": str(exc)}
-
-        ks = self._read_keystore_dict(cfg_dir)
-        info = self._extract_status_from_keystore(ks)
-        if not info["configured"]:
-            return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
 
         # Ensure note exists before matching/sending
         try:
@@ -1779,13 +2018,14 @@ class SyncEngine:
         return {"ok": True, "pushedCount": pushed, "summary": latest_summary}
 
     def check_inbox(self) -> dict[str, Any]:
-        """Quiet inbox check for topbar badge polling (never noisy when unconfigured)."""
+        """Quiet inbox check for topbar badge polling (never noisy when unconfigured or unpaired)."""
         if self.bin_path is None or not getattr(self._vault, "is_unlocked", False):
             return {"ok": True, "count": 0, "items": []}
         try:
             cfg_dir = self._ensure_hydrated()
             ks = self._read_keystore_dict(cfg_dir)
-            if not self._extract_status_from_keystore(ks)["configured"]:
+            info = self._extract_status_from_keystore(ks)
+            if not info["configured"] or info["deviceCount"] == 0:
                 return {"ok": True, "count": 0, "items": []}
         except Exception:
             return {"ok": True, "count": 0, "items": []}
@@ -1807,7 +2047,9 @@ class SyncEngine:
 
         stage_dir: Path | None = None
         try:
-            self._ensure_hydrated()
+            init_res = self._ensure_relay_initialized()
+            if not init_res.get("ok"):
+                return init_res
             stage_dir, meta_file, file_specs, _ = self._stage_note_for_send(note_id)
             args = [
                 "send",
@@ -1848,6 +2090,9 @@ class SyncEngine:
             return {"ok": False, "error": "请输入接收码或链接"}
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
         out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_recv_{os.getpid()}_"))
         try:
             os.chmod(out_dir, 0o700)
@@ -1876,6 +2121,9 @@ class SyncEngine:
     def list_inbox(self) -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
         try:
             rc, _, data, err_obj = self._run_cli(["inbox", "list", "--app", SYNCTOOL_APP_ID], timeout=25.0)
             if rc != 0 or err_obj is not None:
@@ -1909,6 +2157,9 @@ class SyncEngine:
     def pull_inbox(self, item_id: str | None = None) -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
+        init_res = self._ensure_relay_initialized()
+        if not init_res.get("ok"):
+            return init_res
         out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
         try:
             os.chmod(out_dir, 0o700)

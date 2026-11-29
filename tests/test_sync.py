@@ -17,10 +17,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from runnote.api import RunNoteApi
 from runnote.sync_engine import (
     SYNCTOOL_APP_ID,
     SYNCTOOL_SCHEMA,
     SyncEngine,
+    _unseal_builtin_relay_uri,
     encode_qr_matrix,
     find_synctool_binary,
     generate_qr_svg,
@@ -140,6 +142,17 @@ class TestQRAndHelpers(unittest.TestCase):
                 val = _gf_mul(val, alpha) ^ b
             self.assertEqual(val, 0, f"RS syndrome non-zero at root {root_idx}")
 
+    def test_builtin_relay_sealed_zero_plaintext(self) -> None:
+        uri = _unseal_builtin_relay_uri()
+        self.assertTrue(uri.startswith("synctool://relay?"), "missing relay scheme")
+        self.assertTrue("&pin=" in uri and "#k=" in uri, "missing pin or access key")
+
+        src = (ROOT / "runnote" / "sync_engine.py").read_text(encoding="utf-8")
+        # Source must NEVER store plaintext relay URI or raw access key
+        secret_key = uri.split("#k=", 1)[1]
+        self.assertFalse(secret_key in src, "access key leaked in source")
+        self.assertFalse("synctool://relay?v=" in src, "plaintext relay URI leaked in source")
+
 
 class TestSyncEngineMocked(unittest.TestCase):
     def setUp(self) -> None:
@@ -154,6 +167,149 @@ class TestSyncEngineMocked(unittest.TestCase):
     def tearDown(self) -> None:
         self.engine.close()
         self._tmp.cleanup()
+
+    def _seed_keystore(
+        self,
+        *,
+        relay_mode: str = "builtin",
+        label: str = "润记 Windows",
+        devices: dict | None = None,
+    ) -> Path:
+        cfg_dir = self.engine._ensure_hydrated()
+        (cfg_dir / "keystore.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "master_seed_b64u": "SEED_TEST",
+                    "local_label": label,
+                    "relays": {
+                        "r1": {
+                            "relay_id": "r1",
+                            "endpoint": "https://relay.example:443",
+                            "is_default": True,
+                        }
+                    },
+                    "devices": devices or {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.engine._write_sync_meta(
+            cfg_dir,
+            {"relayMode": relay_mode, "deviceLabel": label, "deviceId": "a" * 32},
+        )
+        self.engine._persist_state()
+        return cfg_dir
+
+    def test_builtin_default_relay_lifecycle_and_api(self) -> None:
+        # 1. Fresh vault: pure local get_status() reports official default relay without spawning CLI
+        with mock.patch("runnote.sync_engine.subprocess.run") as run_mock:
+            st = self.engine.get_status()
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["available"])
+            self.assertTrue(st["configured"])
+            self.assertEqual(st["relayMode"], "builtin")
+            self.assertTrue(st["hasBuiltinRelay"])
+            self.assertEqual(st["deviceLabel"], "润记 Windows")
+            self.assertEqual(st["statusText"], "官方默认中继")
+            self.assertEqual(st["relayHost"], "")
+
+            # Quiet check_inbox on uninitialized vault returns count=0 with zero network calls
+            chk = self.engine.check_inbox()
+            self.assertEqual(chk, {"ok": True, "count": 0, "items": []})
+            run_mock.assert_not_called()
+
+        # 2. First ping() silently lazy-inits with sealed builtin relay via stdin
+        seen_calls: list[tuple[list[str], str | None]] = []
+
+        def fake_cli(cmd, *, input=None, env=None, **kwargs):
+            seen_calls.append((list(cmd), input))
+            cfg_dir = Path(env["SYNCTOOL_CONFIG"])
+            if "init" in cmd:
+                lbl = cmd[cmd.index("--label") + 1] if "--label" in cmd else "润记 Windows"
+                ep = "https://custom.example:8443" if (input and "custom.example" in input) else "https://builtin.example:54843"
+                (cfg_dir / "keystore.json").write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "master_seed_b64u": "SEED_X",
+                            "local_label": lbl,
+                            "relays": {"r1": {"relay_id": "r1", "endpoint": ep, "is_default": True}},
+                            "devices": {},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out = json.dumps(
+                    {
+                        "type": "result",
+                        "data": {"device_id": "f" * 32, "label": lbl, "endpoint": ep, "rtt_ms": 55},
+                    }
+                )
+            elif "ping" in cmd:
+                out = json.dumps({"type": "result", "data": {"rtt_ms": 39}})
+            else:
+                out = json.dumps({"type": "result", "data": {}})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_cli):
+            p1 = self.engine.ping()
+            self.assertTrue(p1["ok"])
+            self.assertEqual(p1["latencyMs"], 55)
+            self.assertEqual(p1["statusText"], "已连通 55ms")
+            self.assertEqual(len(seen_calls), 1)
+            self.assertIn("init", seen_calls[0][0])
+            self.assertIn("--stdin", seen_calls[0][0])
+            self.assertNotIn("synctool://", " ".join(seen_calls[0][0]))
+            self.assertEqual(seen_calls[0][1], _unseal_builtin_relay_uri() + "\n")
+
+            # Second ping skips init and runs ping directly
+            p2 = self.engine.ping()
+            self.assertTrue(p2["ok"])
+            self.assertEqual(p2["latencyMs"], 39)
+            self.assertIn("ping", seen_calls[1][0])
+
+            # 3. Switch to custom relay
+            custom_uri = "synctool://relay?u=https%3A%2F%2Fcustom.example%3A8443#k=CUSTOMKEY888"
+            sw = self.engine.configure_relay(custom_uri, device_label="办公本")
+            self.assertTrue(sw["ok"])
+            self.assertEqual(sw["relayMode"], "custom")
+            self.assertEqual(sw["statusText"], "已连通 55ms")
+            self.assertEqual(sw["relayHost"], "")
+            self.assertEqual(sw["status"]["relayMode"], "custom")
+            self.assertEqual(sw["status"]["statusText"], "自定义中继")
+            self.assertEqual(sw["status"]["deviceLabel"], "办公本")
+            self.assertEqual(sw["status"]["relayHost"], "")
+
+            # 4. Empty URI only updates local device label, preserving custom relayMode
+            rn = self.engine.configure_relay("", device_label="我的主力机")
+            self.assertTrue(rn["ok"])
+            self.assertEqual(rn["relayMode"], "custom")
+            self.assertEqual(rn["deviceLabel"], "我的主力机")
+            self.assertEqual(rn["status"]["relayMode"], "custom")
+            self.assertEqual(rn["status"]["statusText"], "自定义中继")
+            self.assertEqual(rn["status"]["deviceLabel"], "我的主力机")
+
+            # 5. Restore official default relay via use_default_relay()
+            rst = self.engine.use_default_relay("")
+            self.assertTrue(rst["ok"])
+            self.assertEqual(rst["relayMode"], "builtin")
+            self.assertEqual(rst["deviceLabel"], "我的主力机")
+            self.assertEqual(rst["statusText"], "已连通 55ms")
+            self.assertEqual(rst["status"]["relayMode"], "builtin")
+            self.assertEqual(rst["status"]["statusText"], "官方默认中继")
+
+            # 6. Verify RunNoteApi bridge sync_use_default_relay & sync_configure_relay
+            api = RunNoteApi(self.vault_raw)
+            api._sync_engine = self.engine
+            api_rn = api.sync_configure_relay("", "桌面润记")
+            self.assertTrue(api_rn["ok"])
+            self.assertEqual(api_rn["status"]["deviceLabel"], "桌面润记")
+            self.assertEqual(api_rn["status"]["relayMode"], "builtin")
+            api_def = api.sync_use_default_relay("润记 Windows")
+            self.assertTrue(api_def["ok"])
+            self.assertEqual(api_def["relayMode"], "builtin")
+            self.assertEqual(api_def["status"]["statusText"], "官方默认中继")
 
     def test_configure_relay_stdin_only_and_state_cleanup(self) -> None:
         captured: dict[str, object] = {}
@@ -202,9 +358,13 @@ class TestSyncEngineMocked(unittest.TestCase):
             res = self.engine.configure_relay(secret_uri, device_label="我的电脑")
 
         self.assertTrue(res["ok"])
+        self.assertEqual(res["relayMode"], "custom")
         self.assertEqual(res["latencyMs"], 42)
         self.assertEqual(res["statusText"], "已连通 42ms")
-        self.assertEqual(res["relayHost"], "sync.example.com:8443")
+        self.assertEqual(res["relayHost"], "")
+        self.assertEqual(res["status"]["relayMode"], "custom")
+        self.assertEqual(res["status"]["statusText"], "自定义中继")
+        self.assertEqual(res["status"]["relayHost"], "")
 
         # Secret URI MUST NEVER appear in argv; MUST be passed via stdin
         cmd_joined = " ".join(captured["cmd"])  # type: ignore[arg-type]
@@ -221,16 +381,20 @@ class TestSyncEngineMocked(unittest.TestCase):
         self.assertFalse(eph_dir.exists())
         self.assertIsNone(self.engine._ephemeral_dir)
 
-        # Re-hydrating into a new engine restores keystore.json without tmp/scratch.bin
+        # Re-hydrating into a new engine restores keystore.json + custom relayMode without tmp/scratch.bin
         engine2 = SyncEngine(self.vault, bin_path=self.fake_bin)
         try:
             new_cfg = engine2._ensure_hydrated()
             self.assertTrue((new_cfg / "keystore.json").is_file())
             self.assertFalse((new_cfg / "tmp" / "scratch.bin").exists())
+            st2 = engine2.get_status()
+            self.assertEqual(st2["relayMode"], "custom")
+            self.assertEqual(st2["statusText"], "自定义中继")
         finally:
             engine2.close()
 
     def test_async_pair_offer_and_sas_confirm(self) -> None:
+        self._seed_keystore()
         # Use a real tiny Python subprocess to exercise streaming NDJSON + stdin SAS confirmation
         helper = Path(self._tmp.name) / "fake_pair.py"
         helper.write_text(
@@ -282,6 +446,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(final["device"]["label"], "我的手机")
 
     def test_pair_accept_stdin_only(self) -> None:
+        self._seed_keystore()
         helper = Path(self._tmp.name) / "fake_accept.py"
         helper.write_text(
             "\n".join(
@@ -319,6 +484,7 @@ class TestSyncEngineMocked(unittest.TestCase):
         self.assertIn("--stdin", seen_cmds[0])
 
     def test_send_note_and_pull_inbox_with_asset_and_version_snapshot(self) -> None:
+        self._seed_keystore()
         # 1. Create a note containing an encrypted PNG asset
         asset_id, mime = self.vault.save_asset(SAMPLE_PNG_DATA_URL, mime="image/png")
         note, _ = self.vault.create_note(
@@ -456,8 +622,9 @@ class TestSyncEngineMocked(unittest.TestCase):
     def test_v12_share_note_match_first_auto_send_and_push(self) -> None:
         note, _ = self.vault.create_note({"type": "text", "title": "拖到右侧分享", "content": {"html": "<p>正文内容</p>", "embeds": []}})
 
-        # 1. Without relay configured -> RELAY_NOT_CONFIGURED
-        unconf = self.engine.share_note(note["id"])
+        # 1. Without relay configured and without builtin relay -> RELAY_NOT_CONFIGURED
+        with mock.patch("runnote.sync_engine._unseal_builtin_relay_uri", return_value=""):
+            unconf = self.engine.share_note(note["id"])
         self.assertFalse(unconf["ok"])
         self.assertEqual(unconf.get("code"), "RELAY_NOT_CONFIGURED")
 
@@ -539,6 +706,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(cur["device"]["label"], "新手机")
 
     def test_list_revoke_devices_and_oneshot_cancel(self) -> None:
+        self._seed_keystore()
         def fake_devices_run(cmd, **kwargs):
             if "list" in cmd:
                 out = json.dumps(
@@ -627,16 +795,22 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self.assertIsNone(err)
         self.assertTrue(str(ver_data.get("version", "")).startswith("v"))
 
-        # 2. Verify SyncEngine status + unconfigured ping error handling (minimalist copy)
+        # 2. Verify SyncEngine built-in status + unconfigured fallback error handling (minimalist copy)
         engine = SyncEngine(self.vault, bin_path=binary)
         try:
             st = engine.get_status()
             self.assertTrue(st["ok"])
             self.assertTrue(st["available"])
-            self.assertFalse(st["configured"])
+            self.assertTrue(st["configured"])
+            self.assertEqual(st["relayMode"], "builtin")
+            self.assertTrue(st["hasBuiltinRelay"])
+            self.assertEqual(st["statusText"], "官方默认中继")
+            self.assertEqual(st["relayHost"], "")
 
-            ping_res = engine.ping()
+            with mock.patch("runnote.sync_engine._unseal_builtin_relay_uri", return_value=""):
+                ping_res = engine.ping()
             self.assertFalse(ping_res["ok"])
+            self.assertEqual(ping_res.get("code"), "RELAY_NOT_CONFIGURED")
             self.assertTrue(ping_res["error"])
             # Ensure no technical crypto/protocol jargon leaks to UI copy
             for forbidden in ("X25519", "Ed25519", "AES-256", "synctool-v1", "ERR_"):

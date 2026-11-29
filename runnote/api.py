@@ -541,7 +541,16 @@ class RunNoteApi:
 
     def sync_configure_relay(self, uri: str = "", label: str = "润记 Windows") -> dict[str, Any]:
         def _do(e):
-            res = e.configure_relay(uri or "", device_label=label or "润记 Windows")
+            res = e.configure_relay(uri or "", device_label=label or "")
+            if res.get("ok") and "status" not in res:
+                res["status"] = e.get_status()
+            return res
+
+        return self._run_sync(_do)
+
+    def sync_use_default_relay(self, label: str = "") -> dict[str, Any]:
+        def _do(e):
+            res = e.use_default_relay(device_label=label or "")
             if res.get("ok") and "status" not in res:
                 res["status"] = e.get_status()
             return res
