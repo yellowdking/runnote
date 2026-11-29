@@ -447,7 +447,7 @@ function renderNoteList() {
     els.noteList.innerHTML = `
       <div class="empty-state" style="padding:36px 14px;">
         <div style="font-size:12.5px;color:var(--text-muted);">${
-          state.filterView === 'trash' ? '回收站空空如也' : '暂无符合条件的笔记'
+          state.filterView === 'trash' ? '回收站空空腩也'.replace('腩', '如') : '暂无符合条件的笔记'
         }</div>
       </div>
     `;
@@ -2513,7 +2513,15 @@ async function handleDropShareNote(noteId, noteTitle, deviceId, deviceLabel) {
 function initSidebarDragAndShare() {
   let drag = null; // { noteId, noteTitle, noteType, pinned, startX, startY, active, cardEl, ghostEl, dropLineEl, hoverTarget, insertInfo }
 
+  const clearWindowSelection = () => {
+    try {
+      const sel = window.getSelection?.();
+      if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+    } catch {}
+  };
+
   const cleanupDrag = () => {
+    document.body.classList.remove('is-note-pointerdown', 'is-dragging-note');
     if (!drag) return;
     drag.cardEl?.classList.remove('is-drag-source');
     drag.ghostEl?.remove();
@@ -2527,6 +2535,22 @@ function initSidebarDragAndShare() {
     drag = null;
   };
 
+  // 拖拽准备态及拖拽进行中全局拦截原生选区与原生拖拽（捕获阶段，绝不遗漏）
+  document.addEventListener(
+    'selectstart',
+    (e) => {
+      if (drag) e.preventDefault();
+    },
+    true
+  );
+  document.addEventListener(
+    'dragstart',
+    (e) => {
+      if (drag || e.target?.closest?.('.note-card')) e.preventDefault();
+    },
+    true
+  );
+
   els.noteList.addEventListener('pointerdown', (e) => {
     if (drag) cleanupDrag();
     if (e.button !== 0) return;
@@ -2537,6 +2561,11 @@ function initSidebarDragAndShare() {
     const noteId = card.dataset.noteId;
     const item = state.notes.find((n) => n.id === noteId);
     if (!item) return;
+
+    // 关键：在按下瞬间阻止浏览器原生 mousedown / SelectionController 划词选区启动，并清空残留选区
+    e.preventDefault();
+    clearWindowSelection();
+    document.body.classList.add('is-note-pointerdown');
 
     drag = {
       noteId,
@@ -2560,6 +2589,13 @@ function initSidebarDragAndShare() {
     if (!drag.active) {
       if (dist <= 6) return;
       drag.active = true;
+      document.body.classList.add('is-dragging-note');
+      // 清除此前停留在编辑器/标题框的焦点与残留文本选区
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl !== document.body && typeof activeEl.blur === 'function') {
+        activeEl.blur();
+      }
+      clearWindowSelection();
       drag.cardEl.classList.add('is-drag-source');
 
       const ghost = document.createElement('div');
@@ -2575,6 +2611,8 @@ function initSidebarDragAndShare() {
 
       showShareDock();
     }
+
+    clearWindowSelection();
 
     const gw = drag.ghostEl.offsetWidth || 236;
     const gh = drag.ghostEl.offsetHeight || 42;
@@ -2672,6 +2710,9 @@ function initSidebarDragAndShare() {
 
   window.addEventListener('pointercancel', cleanupDrag);
   window.addEventListener('blur', cleanupDrag);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cleanupDrag();
+  });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && drag) cleanupDrag();
   });
