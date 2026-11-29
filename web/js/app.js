@@ -43,6 +43,8 @@ const state = {
   activeModalCleanup: null,
   lastActivityTs: Date.now(),
   idleInterval: null,
+  idleBound: false,
+  openSeq: 0,
 };
 
 /* ---------- DOM 引用 ---------- */
@@ -548,9 +550,12 @@ function setSaveStatus(status) {
 
 async function openNoteById(noteId, jumpMeta = null) {
   if (!noteId) return;
+  const mySeq = ++state.openSeq;
   await flushPendingSave();
+  if (mySeq !== state.openSeq) return;
 
   const res = await api.get_note(noteId);
+  if (mySeq !== state.openSeq) return;
   if (!res.ok || !res.note) {
     notify(res.error || '无法打开该笔记', 'error');
     return;
@@ -590,30 +595,39 @@ async function openNoteById(noteId, jumpMeta = null) {
   const modulePath = EDITOR_MODULES[res.note.type] || EDITOR_MODULES.text;
   try {
     const mod = await import(modulePath);
-    const ctx = buildEditorContext();
-    state.activeEditor = mod.createEditor(els.editorMount, structuredClone(res.note), ctx);
+    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) return;
+    const ctx = buildEditorContext(res.note.id);
+    const inst = mod.createEditor(els.editorMount, structuredClone(res.note), ctx);
+    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) {
+      try {
+        inst?.destroy?.();
+      } catch {}
+      return;
+    }
+    state.activeEditor = inst;
     setSaveStatus('saved');
     if (state.historyOpen) {
       renderHistoryDrawer();
     }
   } catch (err) {
+    if (mySeq !== state.openSeq) return;
     console.error('Failed to mount editor:', modulePath, err);
     els.editorMount.innerHTML = `
       <div class="empty-state">
         <div class="empty-state-icon">${icons.modeIcon(res.note.type, 26)}</div>
-        <div>编辑器模块加载中或暂不可用 (${escapeHtml(res.note.type)})</div>
+        <div>编辑器模块暂不可用</div>
       </div>
     `;
   }
 }
 
-function buildEditorContext() {
+function buildEditorContext(noteId) {
   return {
     api,
     theme: state.config.theme || 'light',
     icons,
     onChange(newContent) {
-      if (!state.activeNote) return;
+      if (!state.activeNote || state.activeNote.id !== noteId) return;
       state.activeNote.content = newContent;
       scheduleSave();
     },
@@ -722,22 +736,33 @@ function updateReturnPill() {
 function renderNoteMetaBar() {
   const n = state.activeNote;
   if (!n) return;
-  els.notebookSelect.value = n.notebookId || state.config.notebooks[0]?.id || 'nb-default';
+  const notebooks = state.config.notebooks || [];
+  const validNb = notebooks.some((nb) => nb.id === n.notebookId)
+    ? n.notebookId
+    : notebooks[0]?.id || 'nb-default';
+  els.notebookSelect.value = validNb;
   els.tagsList.innerHTML = (n.tags || [])
     .map(
       (t) =>
         `<span class="tag-chip-removable">#${escapeHtml(t)}<button type="button" data-del-tag="${escapeHtml(t)}" title="移除标签">×</button></span>`
     )
     .join('');
+
+  const isTrashed = Boolean(n.trashed);
+  els.btnNotePin.classList.toggle('hidden', isTrashed);
+  els.btnNoteFav.classList.toggle('hidden', isTrashed);
+  els.btnNoteDup.classList.toggle('hidden', isTrashed);
   els.btnNotePin.classList.toggle('active', Boolean(n.pinned));
   els.btnNoteFav.classList.toggle('active', Boolean(n.favorite));
   els.btnNoteFav.innerHTML = icons.ui(n.favorite ? 'starFilled' : 'star', 15);
+  els.btnNoteTrash.innerHTML = icons.ui(isTrashed ? 'restore' : 'trash', 15);
+  els.btnNoteTrash.title = isTrashed ? '还原' : '移入回收站';
 
   const summary = state.notes.find((x) => x.id === n.id);
   const peersMap = n.syncMeta?.peers || {};
   const peerList = Object.values(peersMap);
   const hasSyncPeers = peerList.length > 0 || (summary && summary.syncBadge && summary.syncBadge !== 'none');
-  if (hasSyncPeers && !n.trashed) {
+  if (hasSyncPeers && !isTrashed) {
     const isDirty = summary?.syncBadge === 'dirty';
     const autoPushOn = peerList.some((p) => Boolean(p?.autoPush));
     els.btnNotePushSync.classList.remove('hidden');
@@ -762,9 +787,8 @@ function renderEmptyStage() {
   els.editorMount.innerHTML = `
     <div class="empty-state">
       <div class="empty-state-icon">${icons.ui('logo', 28)}</div>
-      <div style="font-size:15px;font-weight:600;color:var(--text-primary);">选择左侧笔记，或新建一篇灵感</div>
-      <div style="font-size:13px;">支持图文笔记、自由涂鸦、思维导图与网络设备拓扑图</div>
-      <button id="empty-create-btn" class="btn btn-primary btn-sm" style="margin-top:6px;">+ 新建图文笔记</button>
+      <div style="font-size:15px;font-weight:600;color:var(--text-primary);">选择或新建笔记</div>
+      <button id="empty-create-btn" class="btn btn-primary btn-sm" style="margin-top:6px;">+ 新建</button>
     </div>
   `;
   els.editorMount.querySelector('#empty-create-btn')?.addEventListener('click', () => createNewNote('text'));
@@ -1031,7 +1055,7 @@ async function openEmbedPickerModal(onPick) {
             `
                 )
                 .join('')
-            : `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">还没有涂鸦、思维导图或网络拓扑笔记，可先点击左上角「+ 新建」创建。</div>`
+            : `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">暂无可插入的图示</div>`
         }
       </div>
     </div>
@@ -1095,6 +1119,53 @@ function openNewNotebookModal() {
     notify(`已新建笔记本「${nb.name}」`, 'info');
   });
   setTimeout(() => inp.focus(), 40);
+}
+
+const RELAY_DEPLOY_CMD = `# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）
+docker run --rm -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest init
+
+# 2. 后台常驻启动中转服务
+docker run -d --name synctool-relay --restart unless-stopped -p 54843:54843 -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest`;
+
+async function copyToClipboard(txt, okMsg = '已复制') {
+  if (!txt) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(txt);
+      notify(okMsg, 'info');
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) {
+      notify(okMsg, 'info');
+      return true;
+    }
+  } catch {}
+  notify('复制失败', 'warn');
+  return false;
+}
+
+function renderRelayDeployGuideHtml(copyBtnId) {
+  return `
+    <div class="relay-deploy-guide">
+      <div class="relay-deploy-head">
+        <span class="relay-deploy-title">自建中转部署命令（Docker，需放行 TCP 54843 端口）</span>
+        <button id="${escapeHtml(copyBtnId)}" class="btn btn-soft btn-sm relay-copy-btn" type="button">${icons.ui('copy', 12)}<span>复制命令</span></button>
+      </div>
+      <pre class="relay-deploy-code"><code>${escapeHtml(RELAY_DEPLOY_CMD)}</code></pre>
+      <div class="relay-deploy-hint">执行第 1 步后复制终端输出的 synctool://relay?... 链接粘贴至上方保存即可。</div>
+    </div>
+  `;
 }
 
 function openSettingsModal(focusPassword = false) {
@@ -1187,6 +1258,7 @@ function openSettingsModal(focusPassword = false) {
 
         <div class="setting-group">
           <div class="setting-group-title">${icons.ui('backup', 15)}<span>同步与备份</span></div>
+          <div id="set-sync-relay-box" class="set-relay-box"></div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button id="btn-set-sync" class="btn btn-soft btn-sm" type="button">多端同步</button>
             <button id="btn-export-bak" class="btn btn-soft btn-sm" type="button">导出备份</button>
@@ -1224,6 +1296,167 @@ function openSettingsModal(focusPassword = false) {
   trayHotkeySelect.addEventListener('change', saveTrayCfg);
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
   bindEyeToggles(backdrop);
+
+  // 设置页「同步中继」模式选择（官方默认 / 自定义中继）+ 自建中转命令说明
+  const setRelayBox = $('set-sync-relay-box');
+  let setRelayStatus = {
+    available: true,
+    configured: true,
+    relayMode: 'builtin',
+    hasBuiltinRelay: true,
+    deviceLabel: '润记 Windows',
+    statusText: '官方默认中继',
+  };
+  let setRelayChoice = 'builtin';
+  let setRelayPingText = '';
+  let setRelayPingOk = null;
+  let setRelayUriDraft = '';
+  let setRelayLabelDraft = '润记 Windows';
+
+  const renderSetRelayBox = () => {
+    if (!setRelayBox) return;
+    const isCustomSaved = setRelayStatus.relayMode === 'custom';
+    const dotCls = !setRelayStatus.available
+      ? 'err'
+      : setRelayPingOk === true
+      ? 'ok'
+      : setRelayPingOk === false
+      ? 'err'
+      : 'ok';
+    const statusLabel = !setRelayStatus.available
+      ? '未检测到同步组件'
+      : setRelayPingText
+      ? setRelayPingText
+      : setRelayStatus.statusText || (isCustomSaved ? '自定义中继' : '官方默认中继');
+
+    setRelayBox.innerHTML = `
+      <div class="relay-bar-head">
+        <span class="relay-status-chip">
+          <span class="relay-dot ${dotCls}"></span>
+          <span>同步中继：${escapeHtml(statusLabel)}</span>
+        </span>
+        <div class="relay-bar-controls">
+          <div class="pill-tabs pill-tabs-sm">
+            <button id="btn-set-relay-builtin" class="pill-tab${setRelayChoice === 'builtin' ? ' active' : ''}" type="button" ${setRelayStatus.available ? '' : 'disabled'}>官方默认</button>
+            <button id="btn-set-relay-custom" class="pill-tab${setRelayChoice === 'custom' ? ' active' : ''}" type="button" ${setRelayStatus.available ? '' : 'disabled'}>自定义中继</button>
+          </div>
+          <button id="btn-set-relay-ping" class="btn btn-soft btn-sm" type="button" ${setRelayStatus.available ? '' : 'disabled'}>测试</button>
+        </div>
+      </div>
+      ${
+        setRelayChoice === 'custom'
+          ? `
+            <div class="relay-custom-panel">
+              <input id="set-relay-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(setRelayLabelDraft || setRelayStatus.deviceLabel || '润记 Windows')}" autocomplete="off" />
+              <input id="set-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(setRelayUriDraft)}" autocomplete="off" />
+              <div style="display:flex;gap:8px;justify-content:flex-end;">
+                ${isCustomSaved ? `<button id="btn-set-relay-reset" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}
+                <button id="btn-set-relay-save" class="btn btn-primary btn-sm" type="button">保存</button>
+              </div>
+              ${renderRelayDeployGuideHtml('btn-set-copy-cmd')}
+            </div>
+          `
+          : ''
+      }
+    `;
+
+    $('set-relay-label')?.addEventListener('input', (e) => {
+      setRelayLabelDraft = e.target.value;
+    });
+    $('set-relay-uri')?.addEventListener('input', (e) => {
+      setRelayUriDraft = e.target.value;
+    });
+    $('btn-set-copy-cmd')?.addEventListener('click', () => {
+      copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
+    });
+
+    $('btn-set-relay-builtin')?.addEventListener('click', async () => {
+      setRelayChoice = 'builtin';
+      if (setRelayStatus.relayMode === 'custom') {
+        const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || '润记 Windows';
+        const res = await api.sync_use_default_relay(lbl);
+        if (!res.ok) return notify(res.error || '切换失败', 'error');
+        setRelayPingText = '';
+        setRelayPingOk = null;
+        const st = await api.sync_get_status();
+        if (st.ok) {
+          setRelayStatus = st;
+          setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
+        }
+        notify('已切换为官方默认中继', 'info');
+      }
+      renderSetRelayBox();
+    });
+
+    $('btn-set-relay-custom')?.addEventListener('click', () => {
+      setRelayChoice = 'custom';
+      renderSetRelayBox();
+    });
+
+    $('btn-set-relay-ping')?.addEventListener('click', async () => {
+      setRelayPingText = '测试中…';
+      setRelayPingOk = null;
+      renderSetRelayBox();
+      const res = await api.sync_ping();
+      if (res.ok) {
+        setRelayPingOk = true;
+        setRelayPingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+      } else {
+        setRelayPingOk = false;
+        setRelayPingText = res.error || '连接失败';
+      }
+      renderSetRelayBox();
+    });
+
+    $('btn-set-relay-reset')?.addEventListener('click', async () => {
+      const lbl = $('set-relay-label')?.value.trim() || setRelayStatus.deviceLabel || '润记 Windows';
+      const res = await api.sync_use_default_relay(lbl);
+      if (!res.ok) return notify(res.error || '恢复失败', 'error');
+      setRelayPingText = '';
+      setRelayPingOk = null;
+      setRelayChoice = 'builtin';
+      const st = await api.sync_get_status();
+      if (st.ok) {
+        setRelayStatus = st;
+        setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
+      }
+      notify('已切换为官方默认中继', 'info');
+      renderSetRelayBox();
+    });
+
+    $('btn-set-relay-save')?.addEventListener('click', async () => {
+      const uri = $('set-relay-uri')?.value.trim() || '';
+      const lbl = $('set-relay-label')?.value.trim() || '润记 Windows';
+      if (!uri && setRelayStatus.relayMode !== 'custom') {
+        return notify('请粘贴 synctool://relay 中继链接', 'warn');
+      }
+      if (uri && !/synctool:\/\/relay/i.test(uri)) {
+        return notify('中继链接需包含 synctool://relay', 'warn');
+      }
+      const res = await api.sync_configure_relay(uri, lbl);
+      if (!res.ok) return notify(res.error || '保存失败', 'error');
+      setRelayPingText = '';
+      setRelayPingOk = null;
+      setRelayUriDraft = '';
+      const st = await api.sync_get_status();
+      if (st.ok) {
+        setRelayStatus = st;
+        setRelayLabelDraft = st.deviceLabel || lbl;
+        setRelayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
+      }
+      notify(uri ? '已切换自定义中继' : '已保存', 'info');
+      renderSetRelayBox();
+    });
+  };
+
+  renderSetRelayBox();
+  api.sync_get_status().then((st) => {
+    if (!st?.ok) return;
+    setRelayStatus = st;
+    setRelayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
+    setRelayLabelDraft = st.deviceLabel || '润记 Windows';
+    renderSetRelayBox();
+  });
 
   // 解析粘贴的 host:port 或 http://host:port/v1/ocr 并自动拆分到 IP + 端口双框
   const trySplitHostPort = () => {
@@ -1357,15 +1590,39 @@ function openSettingsModal(focusPassword = false) {
       if (!res.cancelled) notify(res.error || '恢复失败', 'error');
       return;
     }
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.pendingSave = false;
+    state.openSeq++;
+    toggleHistoryDrawer(false);
+    hideShareDock();
+    if (state.inboxInterval) {
+      clearInterval(state.inboxInterval);
+      state.inboxInterval = null;
+    }
+    updateInboxBadge(0);
+    state.pairedDevices = [];
+    if (state.activeEditor?.destroy) {
+      try {
+        state.activeEditor.destroy();
+      } catch {}
+    }
+    state.activeEditor = null;
+    state.activeNote = null;
+    state.notes = [];
+    els.noteList.innerHTML = '';
+    els.editorMount.innerHTML = '';
+    closePopovers();
     closeModals();
-    state.status = res.status || (await api.get_vault_status());
     clearAssetCache();
+    state.status = res.status || (await api.get_vault_status());
     if (res.needsUnlock || !state.status.unlocked) {
       renderUnlockScreen();
       notify('已恢复，请解锁', 'info');
     } else {
-      await refreshNoteList();
-      if (state.notes[0]) await openNoteById(state.notes[0].id);
+      await enterWorkspace(res);
       notify('已恢复备份', 'info');
     }
   });
@@ -1393,7 +1650,9 @@ async function openSyncModal(initialTab = 'send') {
   closeModals();
 
   let activeTab = initialTab;
-  let relayExpanded = false;
+  let relayChoice = 'builtin'; // 'builtin' | 'custom'
+  let customUriDraft = '';
+  let deviceLabelDraft = '润记 Windows';
   let syncStatus = {
     available: true,
     configured: true,
@@ -1410,7 +1669,7 @@ async function openSyncModal(initialTab = 'send') {
   let pollTimer = null;
   let pairSubMode = null; // null | 'qr' | 'accept'
 
-  const isDoneState = (st) => st === 'completed' || st === 'paired' || st === 'sent';
+  const isDoneState = (st) => st === 'completed' || st === 'paired' || st === 'sent' || st === 'received';
   const isSasState = (st) => st === 'sas_required' || st === 'awaiting_sas';
 
   const stopPoll = (cancelRemote = false) => {
@@ -1448,20 +1707,16 @@ async function openSyncModal(initialTab = 'send') {
 
   const bodyEl = $('sync-modal-body');
 
-  const copyText = async (txt) => {
-    if (!txt) return;
-    try {
-      await navigator.clipboard.writeText(txt);
-      notify('已复制', 'info');
-    } catch {
-      notify('复制失败', 'warn');
-    }
-  };
+  const copyText = (txt) => copyToClipboard(txt, '已复制');
 
-  const loadSyncData = async () => {
+  const loadSyncData = async (syncChoice = false) => {
     const st = await api.sync_get_status();
     if (st.ok) {
       syncStatus = st;
+      deviceLabelDraft = st.deviceLabel || deviceLabelDraft || '润记 Windows';
+      if (syncChoice) {
+        relayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
+      }
     }
     if (syncStatus.available) {
       const [devRes, inbRes] = await Promise.all([api.sync_list_devices(), api.sync_list_inbox()]);
@@ -1499,8 +1754,13 @@ async function openSyncModal(initialTab = 'send') {
         const doneKind = activeSession.kind;
         activeSession = null;
         pairSubMode = null;
-        await loadSyncData();
-        notify(doneKind === 'oneshot' ? '已发送' : '配对成功', 'info');
+        if (doneKind === 'oneshot_recv') {
+          await handlePulledNotes(res);
+          await loadSyncData();
+        } else {
+          await loadSyncData();
+          notify(doneKind === 'oneshot' ? '已发送' : '配对成功', 'info');
+        }
         renderSyncBody();
       } else if (res.state === 'failed' || res.state === 'cancelled') {
         stopPoll(false);
@@ -1593,6 +1853,11 @@ async function openSyncModal(initialTab = 'send') {
             .join('')
         : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:13px;">暂无待接收笔记</div>`;
       return `
+        <div class="relay-builtin-row">
+          <input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴单次接收码或链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} />
+          <button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button>
+        </div>
+        ${activeSession?.kind === 'oneshot_recv' ? renderSessionPanel() : ''}
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
           <button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>
           <button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button" ${inboxItems.length ? '' : 'disabled'}>全部接收</button>
@@ -1611,8 +1876,7 @@ async function openSyncModal(initialTab = 'send') {
                 <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
                   <span class="note-type-dot type-topology">${icons.ui(isPhone ? 'phone' : 'device', 14)}</span>
                   <div class="sync-item-info">
-                    <div class="sync-item-title">${escapeHtml(d.label || d.id)}</div>
-                    <div class="sync-item-meta">${escapeHtml((d.id || '').slice(0, 12))}</div>
+                    <div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div>
                   </div>
                 </div>
                 <button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button>
@@ -1643,7 +1907,7 @@ async function openSyncModal(initialTab = 'send') {
         <button id="btn-sync-pair-accept" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('plus', 14)}<span>输入配对码</span></button>
       </div>
       ${acceptForm}
-      ${activeSession && activeSession.kind !== 'oneshot' ? renderSessionPanel() : ''}
+      ${activeSession && activeSession.kind !== 'oneshot' && activeSession.kind !== 'oneshot_recv' ? renderSessionPanel() : ''}
     `;
   };
 
@@ -1662,35 +1926,47 @@ async function openSyncModal(initialTab = 'send') {
       : pingText
       ? pingText
       : defaultStatusText;
-    const isCustomRelay = syncStatus.relayMode === 'custom';
+    const isCustomSaved = syncStatus.relayMode === 'custom';
+    const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || '润记 Windows';
 
     bodyEl.innerHTML = `
       <div class="relay-bar">
-        <div class="relay-bar-head" id="relay-toggle">
+        <div class="relay-bar-head">
           <span class="relay-status-chip">
             <span class="relay-dot ${dotCls}"></span>
             <span>${escapeHtml(statusLabel)}</span>
           </span>
-          <span class="btn btn-ghost btn-sm" style="height:24px;padding:0 10px;font-size:12px;">${relayExpanded ? '收起' : '自定义中继'}</span>
+          <div class="relay-bar-controls">
+            <div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式">
+              <button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button>
+              <button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button>
+            </div>
+            <button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button>
+          </div>
         </div>
         ${
-          relayExpanded
+          relayChoice === 'custom'
             ? `
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(syncStatus.deviceLabel || '润记 Windows')}" autocomplete="off" />
-                <input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴自定义中继链接（留空仅改本机名称）" autocomplete="off" />
+              <div class="relay-custom-panel">
+                <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" />
+                <input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" />
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
-                  <button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button>
                   ${
-                    isCustomRelay
+                    isCustomSaved
                       ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>`
                       : ''
                   }
                   <button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button>
                 </div>
+                ${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}
               </div>
             `
-            : ''
+            : `
+              <div class="relay-builtin-row">
+                <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" />
+                <button id="btn-sync-save-relay" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存名称</button>
+              </div>
+            `
         }
       </div>
 
@@ -1707,8 +1983,33 @@ async function openSyncModal(initialTab = 'send') {
       </div>
     `;
 
-    $('relay-toggle')?.addEventListener('click', () => {
-      relayExpanded = !relayExpanded;
+    $('sync-device-label')?.addEventListener('input', (e) => {
+      deviceLabelDraft = e.target.value;
+    });
+    $('sync-relay-uri')?.addEventListener('input', (e) => {
+      customUriDraft = e.target.value;
+    });
+
+    $('btn-sync-copy-cmd')?.addEventListener('click', () => {
+      copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
+    });
+
+    $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
+      relayChoice = 'builtin';
+      if (syncStatus.relayMode === 'custom') {
+        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || '润记 Windows';
+        const res = await api.sync_use_default_relay(label);
+        if (!res.ok) return notify(res.error || '切换失败', 'error');
+        pingText = '';
+        pingOk = null;
+        await loadSyncData(true);
+        notify('已切换为官方默认中继', 'info');
+      }
+      renderSyncBody();
+    });
+
+    $('btn-relay-mode-custom')?.addEventListener('click', () => {
+      relayChoice = 'custom';
       renderSyncBody();
     });
 
@@ -1720,27 +2021,43 @@ async function openSyncModal(initialTab = 'send') {
     });
 
     $('btn-sync-save-relay')?.addEventListener('click', async () => {
-      const uri = $('sync-relay-uri')?.value.trim() || '';
       const label = $('sync-device-label')?.value.trim() || '润记 Windows';
+      deviceLabelDraft = label;
+      if (relayChoice === 'builtin') {
+        const res = await api.sync_configure_relay('', label);
+        if (!res.ok) return notify(res.error || '保存失败', 'error');
+        await loadSyncData(false);
+        notify('已保存', 'info');
+        renderSyncBody();
+        return;
+      }
+      const uri = $('sync-relay-uri')?.value.trim() || '';
+      if (!uri && syncStatus.relayMode !== 'custom') {
+        return notify('请粘贴 synctool://relay 中继链接', 'warn');
+      }
+      if (uri && !/synctool:\/\/relay/i.test(uri)) {
+        return notify('中继链接需包含 synctool://relay', 'warn');
+      }
       const res = await api.sync_configure_relay(uri, label);
       if (!res.ok) return notify(res.error || '配置失败', 'error');
       pingText = '';
       pingOk = null;
-      relayExpanded = false;
-      await loadSyncData();
+      customUriDraft = '';
+      await loadSyncData(true);
       notify(uri ? '已切换自定义中继' : '已保存', 'info');
       renderSyncBody();
     });
 
     $('btn-sync-reset-default')?.addEventListener('click', async () => {
       const label = $('sync-device-label')?.value.trim() || syncStatus.deviceLabel || '润记 Windows';
+      deviceLabelDraft = label;
       const res = await api.sync_use_default_relay(label);
       if (!res.ok) return notify(res.error || '恢复失败', 'error');
       pingText = '';
       pingOk = null;
-      relayExpanded = false;
-      await loadSyncData();
-      notify('已恢复默认中继', 'info');
+      relayChoice = 'builtin';
+      await loadSyncData(true);
+      notify('已切换为官方默认中继', 'info');
       renderSyncBody();
     });
 
@@ -1764,9 +2081,43 @@ async function openSyncModal(initialTab = 'send') {
       const devId = $('sync-target-dev')?.value;
       if (!devId) return notify('请选择目标设备', 'warn');
       await flushPendingSave();
-      const res = await api.sync_send_note(devId, state.activeNote.id);
-      if (res.ok) notify('已发送', 'info');
-      else notify(res.error || '发送失败', 'error');
+      const targetNoteId = state.activeNote.id;
+      const res = await api.sync_send_note(devId, targetNoteId);
+      if (res.ok) {
+        await refreshNoteList();
+        if (state.activeNote?.id === targetNoteId) {
+          const fresh = await api.get_note(targetNoteId);
+          if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
+          renderNoteMetaBar();
+        }
+        notify('已发送', 'info');
+      } else {
+        notify(res.error || '发送失败', 'error');
+      }
+    });
+
+    $('btn-sync-oneshot-recv')?.addEventListener('click', async () => {
+      const uriOrCode = $('sync-oneshot-recv-uri')?.value.trim() || '';
+      if (!uriOrCode) return notify('请粘贴单次接收码或链接', 'warn');
+      stopPoll(true);
+      const res = await api.sync_recv_oneshot(uriOrCode);
+      if (!res.ok) return notify(res.error || '接收失败', 'error');
+      if (isDoneState(res.state)) {
+        activeSession = null;
+        await handlePulledNotes(res);
+        await loadSyncData();
+        renderSyncBody();
+      } else {
+        activeSession = {
+          sessionId: res.sessionId,
+          kind: 'oneshot_recv',
+          state: res.state || 'waiting',
+          sas: res.sas || '',
+          peerLabel: res.peerLabel || '',
+        };
+        renderSyncBody();
+        if (res.sessionId) startSessionPoll(res.sessionId);
+      }
     });
 
     $('btn-sync-oneshot')?.addEventListener('click', async () => {
@@ -1896,10 +2247,16 @@ async function openSyncModal(initialTab = 'send') {
       if (!res.ok) return notify(res.error || '核验失败', 'error');
       if (isDoneState(res.state)) {
         stopPoll(false);
+        const doneKind = activeSession.kind;
         activeSession = null;
         pairSubMode = null;
-        await loadSyncData();
-        notify('配对成功', 'info');
+        if (doneKind === 'oneshot_recv') {
+          await handlePulledNotes(res);
+          await loadSyncData();
+        } else {
+          await loadSyncData();
+          notify('配对成功', 'info');
+        }
         renderSyncBody();
       } else if (activeSession?.sessionId && !pollTimer) {
         startSessionPoll(activeSession.sessionId);
@@ -1907,7 +2264,7 @@ async function openSyncModal(initialTab = 'send') {
     });
   };
 
-  await loadSyncData();
+  await loadSyncData(true);
   renderSyncBody();
 }
 
@@ -2150,6 +2507,10 @@ window.__runnoteOpenQuickCapture = () => {
   openQuickCaptureModal();
 };
 
+window.__runnoteLock = () => {
+  triggerLock();
+};
+
 window.__runnoteFlushSave = () => {
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
@@ -2274,19 +2635,20 @@ function openRelayInlineModal(noteTitle, onSaved) {
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
   backdrop.innerHTML = `
-    <div class="modal-card" style="max-width:420px;">
+    <div class="modal-card" style="max-width:540px;">
       <div class="modal-header">
-        <h2 class="modal-title">配置同步中继</h2>
+        <h2 class="modal-title">配置自定义中继</h2>
         <button class="icon-btn" id="rly-close">${icons.ui('close', 16)}</button>
       </div>
       <div class="modal-body" style="gap:12px;">
         <span class="pending-note-pill">${icons.ui('send', 13)}<span>待发送：${escapeHtml(noteTitle || '无标题')}</span></span>
-        <input id="rly-uri" class="run-input" type="text" placeholder="粘贴中继链接" autocomplete="off" />
         <input id="rly-label" class="run-input" type="text" placeholder="本机名称" value="润记 Windows" autocomplete="off" />
+        <input id="rly-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" autocomplete="off" />
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button id="rly-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
           <button id="rly-save" class="btn btn-primary btn-sm" type="button">保存并继续</button>
         </div>
+        ${renderRelayDeployGuideHtml('btn-rly-copy-cmd')}
       </div>
     </div>
   `;
@@ -2294,13 +2656,17 @@ function openRelayInlineModal(noteTitle, onSaved) {
 
   $('rly-close').addEventListener('click', closeModals);
   $('rly-cancel').addEventListener('click', closeModals);
+  $('btn-rly-copy-cmd')?.addEventListener('click', () => {
+    copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
+  });
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) closeModals();
   });
   $('rly-save').addEventListener('click', async () => {
     const uri = $('rly-uri')?.value.trim() || '';
     const label = $('rly-label')?.value.trim() || '润记 Windows';
-    if (!uri) return notify('请粘贴中继链接', 'warn');
+    if (!uri) return notify('请粘贴 synctool://relay 中继链接', 'warn');
+    if (!/synctool:\/\/relay/i.test(uri)) return notify('中继链接需包含 synctool://relay', 'warn');
     const res = await api.sync_configure_relay(uri, label);
     if (!res.ok) return notify(res.error || '配置失败', 'error');
     closeModals();
@@ -2635,15 +3001,7 @@ function initSidebarDragAndShare() {
 
     clearWindowSelection();
 
-    const gw = drag.ghostEl.offsetWidth || 236;
-    const gh = drag.ghostEl.offsetHeight || 42;
-    const rawLeft = e.clientX + 12 + gw > window.innerWidth - 12 ? e.clientX - gw - 14 : e.clientX + 12;
-    const clampedLeft = Math.max(12, Math.min(window.innerWidth - gw - 12, rawLeft));
-    const clampedTop = Math.max(12, Math.min(window.innerHeight - gh - 12, e.clientY - 18));
-    drag.ghostEl.style.left = `${clampedLeft}px`;
-    drag.ghostEl.style.top = `${clampedTop}px`;
-
-    // 1. 检测右侧分享感应舱落点
+    // 1. 先检测右侧分享感应舱落点，再据此避让定位拖拽浮卡（绝不遮挡分享感应舱）
     let matchedTarget = null;
     const targetCards = els.shareDock.querySelectorAll('.share-target-card');
     targetCards.forEach((tc) => {
@@ -2655,6 +3013,29 @@ function initSidebarDragAndShare() {
       if (inside) matchedTarget = tc;
     });
     drag.hoverTarget = matchedTarget;
+
+    const dockVisible = !els.shareDock.classList.contains('hidden');
+    const dockRect = dockVisible ? els.shareDock.getBoundingClientRect() : null;
+    const nearDock = Boolean(
+      dockRect &&
+        dockRect.width > 0 &&
+        (matchedTarget || e.clientX >= dockRect.left - 24 || e.clientX + 260 > dockRect.left)
+    );
+    drag.ghostEl.classList.toggle('is-near-dock', nearDock);
+
+    const gw = drag.ghostEl.offsetWidth || (nearDock ? 196 : 236);
+    const gh = drag.ghostEl.offsetHeight || 40;
+    let clampedLeft;
+    if (nearDock && dockRect) {
+      const maxLeftBeforeDock = Math.max(12, dockRect.left - gw - 12);
+      clampedLeft = Math.max(12, Math.min(maxLeftBeforeDock, e.clientX - gw - 14));
+    } else {
+      const rawLeft = e.clientX + 12 + gw > window.innerWidth - 12 ? e.clientX - gw - 14 : e.clientX + 12;
+      clampedLeft = Math.max(12, Math.min(window.innerWidth - gw - 12, rawLeft));
+    }
+    const clampedTop = Math.max(12, Math.min(window.innerHeight - gh - 12, e.clientY - gh / 2));
+    drag.ghostEl.style.left = `${clampedLeft}px`;
+    drag.ghostEl.style.top = `${clampedTop}px`;
 
     if (matchedTarget) {
       drag.dropLineEl.classList.add('hidden');
@@ -2822,12 +3203,15 @@ async function triggerLock() {
 
 function startIdleMonitor() {
   if (state.idleInterval) clearInterval(state.idleInterval);
-  const bump = () => {
-    state.lastActivityTs = Date.now();
-  };
-  ['mousemove', 'keydown', 'pointerdown', 'wheel'].forEach((evt) =>
-    window.addEventListener(evt, bump, { passive: true })
-  );
+  if (!state.idleBound) {
+    state.idleBound = true;
+    const bump = () => {
+      state.lastActivityTs = Date.now();
+    };
+    ['mousemove', 'keydown', 'pointerdown', 'wheel'].forEach((evt) =>
+      window.addEventListener(evt, bump, { passive: true })
+    );
+  }
   state.idleInterval = setInterval(() => {
     const mins = Number(state.config.idleLockMin || 0);
     if (mins <= 0 || !state.status?.unlocked || state.status?.authMode !== 'password') return;
@@ -3060,6 +3444,15 @@ function initStaticUI() {
   els.btnNoteTrash.addEventListener('click', async () => {
     if (!state.activeNote) return;
     const id = state.activeNote.id;
+    if (state.activeNote.trashed) {
+      await api.restore_note(id);
+      state.activeNote.trashed = false;
+      await refreshNoteList();
+      if (state.notes[0]) await openNoteById(state.notes[0].id);
+      else renderEmptyStage();
+      notify('已还原', 'info');
+      return;
+    }
     await api.delete_note(id, false);
     state.activeNote = null;
     await refreshNoteList();
