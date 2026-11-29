@@ -120,7 +120,7 @@ function injectStyles() {
   font-size: 16.5px;
   font-weight: 600;
   line-height: 1.42;
-  color: #FCFBF8;
+  color: var(--on-accent, #FFFFFF);
   background: var(--accent, #4B8B78);
   border: 1.5px solid rgba(255, 255, 255, 0.22);
   box-shadow:
@@ -129,7 +129,8 @@ function injectStyles() {
     0 12px 28px rgba(35, 43, 39, 0.10);
 }
 .rn-mm-root[data-theme="dark"] .rn-mm-node.is-root {
-  background: var(--accent, #4B8B78);
+  color: var(--on-accent, #0F1715);
+  background: var(--accent, #6BB39B);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.2),
     0 6px 18px rgba(0, 0, 0, 0.35),
@@ -542,6 +543,14 @@ function injectStyles() {
 }
 .rn-mm-color-reset:hover {
   background: rgba(75, 139, 120, 0.1);
+}
+
+.rn-mm-root.is-compact .rn-mm-viewport-pill {
+  bottom: 72px;
+  right: 16px;
+}
+.rn-mm-root.is-compact .rn-mm-btn .rn-mm-btn-text {
+  display: none;
 }
 
 @media (max-width: 760px) {
@@ -1786,6 +1795,7 @@ export function createEditor(container, note, ctx = {}) {
 
   const onKeyDown = (e) => {
     if (!container.isConnected) return;
+    if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (editingId) return;
     if (isExternalInputFocused()) return;
 
@@ -2155,7 +2165,13 @@ export function createEditor(container, note, ctx = {}) {
     container.innerHTML = '';
   }
 
+  const updateCompactLayout = () => {
+    const w = root.clientWidth || 0;
+    if (w > 0) root.classList.toggle('is-compact', w < 900);
+  };
+
   const resizeObserver = new ResizeObserver(() => {
+    updateCompactLayout();
     if (state.viewport.x === 0 && state.viewport.y === 0) {
       fitToView();
     }
@@ -2165,7 +2181,9 @@ export function createEditor(container, note, ctx = {}) {
   // Initialize
   pushHistory(false);
   rebuildAndRender();
+  updateCompactLayout();
   requestAnimationFrame(() => {
+    updateCompactLayout();
     if (state.viewport.x === 0 && state.viewport.y === 0 && state.viewport.zoom === 1) {
       fitToView();
     } else {
