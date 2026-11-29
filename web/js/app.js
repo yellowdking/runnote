@@ -447,7 +447,7 @@ function renderNoteList() {
     els.noteList.innerHTML = `
       <div class="empty-state" style="padding:36px 14px;">
         <div style="font-size:12.5px;color:var(--text-muted);">${
-          state.filterView === 'trash' ? '回收站空空腩也'.replace('腩', '如') : '暂无符合条件的笔记'
+          state.filterView === 'trash' ? '回收站空空如也' : '暂无符合条件的笔记'
         }</div>
       </div>
     `;
@@ -1394,7 +1394,14 @@ async function openSyncModal(initialTab = 'send') {
 
   let activeTab = initialTab;
   let relayExpanded = false;
-  let syncStatus = { available: true, configured: false, deviceLabel: '润记 Windows', relayHost: '' };
+  let syncStatus = {
+    available: true,
+    configured: true,
+    relayMode: 'builtin',
+    hasBuiltinRelay: true,
+    deviceLabel: '润记 Windows',
+    statusText: '官方默认中继',
+  };
   let pingText = '';
   let pingOk = null;
   let devices = [];
@@ -1455,9 +1462,8 @@ async function openSyncModal(initialTab = 'send') {
     const st = await api.sync_get_status();
     if (st.ok) {
       syncStatus = st;
-      if (!st.configured && st.available) relayExpanded = true;
     }
-    if (syncStatus.configured) {
+    if (syncStatus.available) {
       const [devRes, inbRes] = await Promise.all([api.sync_list_devices(), api.sync_list_inbox()]);
       if (devRes.ok && Array.isArray(devRes.devices)) {
         devices = devRes.devices;
@@ -1563,7 +1569,7 @@ async function openSyncModal(initialTab = 'send') {
             <button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button>
           </div>
           <div style="display:flex;justify-content:flex-start;">
-            <button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.configured ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次码发送</span></button>
+            <button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次码发送</span></button>
           </div>
         </div>
         ${activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}
@@ -1588,7 +1594,7 @@ async function openSyncModal(initialTab = 'send') {
         : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:13px;">暂无待接收笔记</div>`;
       return `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.configured ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>
+          <button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>
           <button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button" ${inboxItems.length ? '' : 'disabled'}>全部接收</button>
         </div>
         <div class="sync-list">${listHtml}</div>
@@ -1633,8 +1639,8 @@ async function openSyncModal(initialTab = 'send') {
     return `
       <div class="sync-list">${devHtml}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="btn-sync-pair-qr" class="btn btn-primary btn-sm" type="button" ${syncStatus.configured ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>生成二维码</span></button>
-        <button id="btn-sync-pair-accept" class="btn btn-soft btn-sm" type="button" ${syncStatus.configured ? '' : 'disabled'}>${icons.ui('plus', 14)}<span>输入配对码</span></button>
+        <button id="btn-sync-pair-qr" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>生成二维码</span></button>
+        <button id="btn-sync-pair-accept" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('plus', 14)}<span>输入配对码</span></button>
       </div>
       ${acceptForm}
       ${activeSession && activeSession.kind !== 'oneshot' ? renderSessionPanel() : ''}
@@ -1648,16 +1654,15 @@ async function openSyncModal(initialTab = 'send') {
       ? 'ok'
       : pingOk === false
       ? 'err'
-      : syncStatus.configured
-      ? 'ok'
-      : 'warn';
+      : 'ok';
+    const defaultStatusText =
+      syncStatus.statusText || (syncStatus.relayMode === 'custom' ? '自定义中继' : '官方默认中继');
     const statusLabel = !syncStatus.available
       ? '未检测到同步组件'
       : pingText
       ? pingText
-      : syncStatus.configured
-      ? `已连接 · ${syncStatus.relayHost || '中继'}`
-      : '未配置中继';
+      : defaultStatusText;
+    const isCustomRelay = syncStatus.relayMode === 'custom';
 
     bodyEl.innerHTML = `
       <div class="relay-bar">
@@ -1666,16 +1671,21 @@ async function openSyncModal(initialTab = 'send') {
             <span class="relay-dot ${dotCls}"></span>
             <span>${escapeHtml(statusLabel)}</span>
           </span>
-          <span class="btn btn-ghost btn-sm" style="height:24px;padding:0 10px;font-size:12px;">${relayExpanded ? '收起' : '中继配置'}</span>
+          <span class="btn btn-ghost btn-sm" style="height:24px;padding:0 10px;font-size:12px;">${relayExpanded ? '收起' : '自定义中继'}</span>
         </div>
         ${
           relayExpanded
             ? `
               <div style="display:flex;flex-direction:column;gap:8px;">
-                <input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴中继链接" autocomplete="off" />
                 <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(syncStatus.deviceLabel || '润记 Windows')}" autocomplete="off" />
+                <input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴自定义中继链接（留空仅改本机名称）" autocomplete="off" />
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
-                  <button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.configured ? '' : 'disabled'}>测试</button>
+                  <button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button>
+                  ${
+                    isCustomRelay
+                      ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>`
+                      : ''
+                  }
                   <button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button>
                 </div>
               </div>
@@ -1712,14 +1722,25 @@ async function openSyncModal(initialTab = 'send') {
     $('btn-sync-save-relay')?.addEventListener('click', async () => {
       const uri = $('sync-relay-uri')?.value.trim() || '';
       const label = $('sync-device-label')?.value.trim() || '润记 Windows';
-      if (!uri) return notify('请粘贴中继链接', 'warn');
       const res = await api.sync_configure_relay(uri, label);
       if (!res.ok) return notify(res.error || '配置失败', 'error');
       pingText = '';
       pingOk = null;
       relayExpanded = false;
       await loadSyncData();
-      notify('已保存中继', 'info');
+      notify(uri ? '已切换自定义中继' : '已保存', 'info');
+      renderSyncBody();
+    });
+
+    $('btn-sync-reset-default')?.addEventListener('click', async () => {
+      const label = $('sync-device-label')?.value.trim() || syncStatus.deviceLabel || '润记 Windows';
+      const res = await api.sync_use_default_relay(label);
+      if (!res.ok) return notify(res.error || '恢复失败', 'error');
+      pingText = '';
+      pingOk = null;
+      relayExpanded = false;
+      await loadSyncData();
+      notify('已恢复默认中继', 'info');
       renderSyncBody();
     });
 

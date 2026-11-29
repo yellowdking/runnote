@@ -70,6 +70,10 @@ const _fb = {
   },
   notes: [],
   assets: new Map(),
+  sync: {
+    relayMode: 'builtin',
+    deviceLabel: '润记 Windows',
+  },
 };
 
 function _fbNow() {
@@ -270,8 +274,54 @@ function browserFallback(method, ...args) {
       return { ok: true, versions: [] };
     case 'scan_lan_topology':
       return { ok: false, error: '仅桌面版支持扫描' };
-    case 'sync_get_status':
-      return { ok: true, available: false, configured: false, deviceLabel: '润记 Windows', deviceId: '', deviceCount: 0, relayHost: '' };
+    case 'sync_get_status': {
+      const isCustom = _fb.sync.relayMode === 'custom';
+      return {
+        ok: true,
+        available: true,
+        configured: true,
+        relayMode: _fb.sync.relayMode,
+        hasBuiltinRelay: true,
+        deviceLabel: _fb.sync.deviceLabel || '润记 Windows',
+        deviceId: '',
+        deviceCount: 0,
+        statusText: isCustom ? '自定义中继' : '官方默认中继',
+      };
+    }
+    case 'sync_configure_relay': {
+      const [uri = '', label = ''] = args;
+      if (String(label || '').trim()) {
+        _fb.sync.deviceLabel = String(label).trim();
+      }
+      if (String(uri || '').trim()) {
+        _fb.sync.relayMode = 'custom';
+      }
+      return {
+        ok: true,
+        relayMode: _fb.sync.relayMode,
+        status: browserFallback('sync_get_status'),
+      };
+    }
+    case 'sync_use_default_relay': {
+      const [label = ''] = args;
+      if (String(label || '').trim()) {
+        _fb.sync.deviceLabel = String(label).trim();
+      }
+      _fb.sync.relayMode = 'builtin';
+      return {
+        ok: true,
+        relayMode: 'builtin',
+        latencyMs: 120,
+        statusText: '已连通 120ms',
+        status: browserFallback('sync_get_status'),
+      };
+    }
+    case 'sync_ping':
+      return {
+        ok: true,
+        latencyMs: 120,
+        statusText: '已连通 120ms',
+      };
     case 'sync_list_devices':
       return { ok: true, devices: [] };
     case 'sync_list_inbox':
@@ -410,7 +460,8 @@ export const api = {
 
   /* ---------- v2 多端同步 ---------- */
   sync_get_status: () => callPy('sync_get_status'),
-  sync_configure_relay: (uri, label = '润记 Windows') => callPy('sync_configure_relay', uri, label),
+  sync_configure_relay: (uri = '', label = '润记 Windows') => callPy('sync_configure_relay', uri, label),
+  sync_use_default_relay: (label = '') => callPy('sync_use_default_relay', label),
   sync_ping: () => callPy('sync_ping'),
   sync_pair_offer: (mode = 'qr') => callPy('sync_pair_offer', mode),
   sync_pair_accept: (uriOrCode, label = '') => callPy('sync_pair_accept', uriOrCode, label),
