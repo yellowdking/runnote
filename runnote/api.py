@@ -13,9 +13,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .crypto import VaultAuthError, VaultCorruptionError
+from .mac_window import apply_macos_window_theme
 from .templates import get_template_list
 from .vault import DEFAULT_OCR_PORT, VaultLockedError, VaultManager
 from .win_dwm import apply_window_theme, get_webview_hwnd
+
+DEFAULT_SYNC_LABEL = "润记 macOS" if sys.platform == "darwin" else "润记 Windows"
 
 SYNC_STATE_MAP = {
     "waiting": "pending",
@@ -193,7 +196,7 @@ class RunNoteApi:
     # ---- Vault & Auth ----
 
     def get_vault_status(self) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, **self._vault.status()})
+        return self._safe_call(lambda: {"ok": True, "platform": sys.platform, **self._vault.status()})
 
     def init_vault(self, mode: str = "local", password: str = "") -> dict[str, Any]:
         def _run():
@@ -592,9 +595,10 @@ class RunNoteApi:
     def sync_get_status(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.get_status())
 
-    def sync_configure_relay(self, uri: str = "", label: str = "润记 Windows") -> dict[str, Any]:
+    def sync_configure_relay(self, uri: str = "", label: str = "") -> dict[str, Any]:
         def _do(e):
-            res = e.configure_relay(uri or "", device_label=label or "")
+            eff_label = (label or "").strip() or DEFAULT_SYNC_LABEL
+            res = e.configure_relay(uri or "", device_label=eff_label)
             if res.get("ok") and "status" not in res:
                 res["status"] = e.get_status()
             return res
@@ -878,6 +882,8 @@ class RunNoteApi:
             path.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
                 os.startfile(str(path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
             else:
                 subprocess.Popen(["xdg-open", str(path)])
             return {"ok": True, "path": str(path)}
@@ -886,6 +892,9 @@ class RunNoteApi:
 
     def _apply_theme_internal(self, theme: str) -> None:
         self._current_theme = "dark" if theme == "dark" else "light"
+        if sys.platform == "darwin":
+            apply_macos_window_theme(self._window, self._current_theme)
+            return
         hwnd = get_webview_hwnd(self._window)
         if hwnd:
             apply_window_theme(hwnd, self._current_theme)
