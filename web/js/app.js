@@ -5,6 +5,11 @@
 import api, { clearAssetCache } from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import {
+  bindOcrSettingsControls,
+  normalizeOcrConfig,
+  renderOcrSettingGroupHtml,
+} from './ocr_settings.js';
+import {
   RELAY_DEPLOY_CMD,
   bindSyncAppContext,
   checkSyncInboxQuietly,
@@ -33,7 +38,7 @@ const state = {
   status: null,
   config: {
     theme: 'light',
-    idleLockMin: 15,
+    idleLockMin: 0,
     sidebarCollapsed: false,
     minimizeToTray: false,
     quickCaptureHotkey: 'Ctrl+Alt+N',
@@ -52,7 +57,7 @@ const state = {
   pendingSave: false,
   historyOpen: false,
   pendingQuickCapture: false,
-  ocrConfig: { host: '', port: 18620, autoIndex: true, configured: false },
+  ocrConfig: normalizeOcrConfig({}),
   inboxCount: 0,
   inboxInterval: null,
   pairedDevices: [],
@@ -134,17 +139,6 @@ function formatTime(iso) {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-function passwordStrength(pwd = '') {
-  if (!pwd) return { score: 0, label: '' };
-  let score = 0;
-  if (pwd.length >= 4) score++;
-  if (pwd.length >= 8) score++;
-  if (/[A-Z]/.test(pwd) && /[a-z]/.test(pwd) || /\d/.test(pwd) && /[a-zA-Z]/.test(pwd)) score++;
-  if (/[^a-zA-Z0-9]/.test(pwd) || pwd.length >= 12) score++;
-  const labels = ['', '偏弱', '适中', '良好', '很强'];
-  return { score: Math.min(4, Math.max(1, score)), label: labels[Math.min(4, Math.max(1, score))] };
-}
-
 /* ---------- Toast 温和胶囊通知 ---------- */
 export function notify(message, kind = 'info') {
   const pill = document.createElement('div');
@@ -209,85 +203,27 @@ function openPopoverNear(anchorEl, html, onBind) {
 }
 
 /* ==========================================================================
-   温润首次引导 & 密码解锁界面
+   密码解锁与异常重试界面
    ========================================================================== */
-function renderWelcomeScreen() {
+function renderInitRetryScreen(errMsg = '初始化失败') {
   els.appShell.classList.add('hidden');
   els.authScreen.classList.remove('hidden');
 
   els.authCard.innerHTML = `
     <div class="auth-emblem">${icons.ui('logo', 32)}</div>
-    <h1 class="auth-title" style="margin-bottom:20px;">润记</h1>
-
-    <form id="welcome-form" class="auth-form">
-      <div class="input-eye-wrap">
-        <input id="wl-pwd" class="run-input" type="password" placeholder="设置密码" autocomplete="new-password" />
-        <button type="button" class="input-eye-btn" data-toggle-eye="wl-pwd" title="显示/隐藏">${icons.ui('eye', 16)}</button>
-      </div>
-      <div class="strength-row" id="wl-strength">
-        <span class="strength-seg"></span>
-        <span class="strength-seg"></span>
-        <span class="strength-seg"></span>
-        <span class="strength-seg"></span>
-        <span class="strength-label"></span>
-      </div>
-      <div class="input-eye-wrap">
-        <input id="wl-pwd2" class="run-input" type="password" placeholder="确认密码" autocomplete="new-password" />
-        <button type="button" class="input-eye-btn" data-toggle-eye="wl-pwd2" title="显示/隐藏">${icons.ui('eye', 16)}</button>
-      </div>
-      <div id="wl-error" class="auth-error hidden"></div>
-      <button type="submit" class="btn btn-primary" style="width:100%;height:40px;margin-top:4px;">设置密码</button>
-    </form>
-
-    <button id="btn-skip-password" class="auth-secondary-action" type="button">暂不设置</button>
+    <h1 class="auth-title" style="margin-bottom:14px;">润记</h1>
+    <div class="auth-error">${escapeHtml(errMsg)}</div>
+    <button id="btn-retry-init" class="btn btn-primary" type="button" style="width:100%;height:40px;margin-top:12px;">重试</button>
   `;
 
-  bindEyeToggles(els.authCard);
-  const pwdInput = $('wl-pwd');
-  const pwd2Input = $('wl-pwd2');
-  const errEl = $('wl-error');
-  const strRow = $('wl-strength');
-
-  pwdInput.addEventListener('input', () => {
-    const { score, label } = passwordStrength(pwdInput.value);
-    const segs = strRow.querySelectorAll('.strength-seg');
-    segs.forEach((seg, idx) => {
-      seg.className = `strength-seg${idx < score ? ` s${score}` : ''}`;
-    });
-    strRow.querySelector('.strength-label').textContent = label;
-    errEl.classList.add('hidden');
-  });
-
-  $('welcome-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const p1 = pwdInput.value;
-    const p2 = pwd2Input.value;
-    if (p1.length < 4) {
-      showAuthError(errEl, '密码至少 4 位');
-      return;
-    }
-    if (p1 !== p2) {
-      showAuthError(errEl, '两次密码不一致');
-      return;
-    }
-    const res = await api.init_vault('password', p1);
-    if (!res.ok) {
-      showAuthError(errEl, res.error || '初始化失败');
-      return;
-    }
-    await enterWorkspace(res);
-  });
-
-  $('btn-skip-password').addEventListener('click', async () => {
+  $('btn-retry-init')?.addEventListener('click', async () => {
     const res = await api.init_vault('local', '');
     if (!res.ok) {
-      showAuthError(errEl, res.error || '初始化失败');
+      renderInitRetryScreen(res.error || '初始化失败');
       return;
     }
     await enterWorkspace(res);
   });
-
-  setTimeout(() => pwdInput.focus(), 60);
 }
 
 function renderUnlockScreen() {
@@ -376,12 +312,7 @@ async function enterWorkspace(bundle) {
   }
   const ocrRes = await api.ocr_get_config();
   if (ocrRes.ok) {
-    state.ocrConfig = {
-      host: ocrRes.host || '',
-      port: Number(ocrRes.port || 18620),
-      autoIndex: ocrRes.autoIndex !== false,
-      configured: Boolean(ocrRes.configured || ocrRes.host),
-    };
+    state.ocrConfig = normalizeOcrConfig(ocrRes);
   }
 
   await refreshNoteList();
@@ -410,9 +341,9 @@ async function enterWorkspace(bundle) {
 function updateVaultStatusUI() {
   const isProtected = state.status?.authMode === 'password';
   els.vaultDot.className = `vault-dot ${isProtected ? 'protected' : 'local'}`;
-  els.vaultStatusLabel.textContent = isProtected ? '已加密' : '未设密码';
+  els.vaultStatusLabel.textContent = isProtected ? '已设密码' : '密码关闭';
   els.btnQuickLock.innerHTML = icons.ui(isProtected ? 'lock' : 'unlock', 16);
-  els.btnQuickLock.title = isProtected ? '锁屏 (Ctrl+L)' : '设置密码';
+  els.btnQuickLock.title = isProtected ? '锁屏 (Ctrl+L)' : '密码设置';
 }
 
 async function refreshNoteList() {
@@ -1116,10 +1047,13 @@ function openSettingsModal(focusPassword = false) {
                 ? `<input id="set-cur-pwd" class="run-input" type="password" placeholder="当前密码" autocomplete="current-password" />`
                 : ''
             }
-            <input id="set-new-pwd" class="run-input" type="password" placeholder="新密码" autocomplete="new-password" />
-            <input id="set-new-pwd2" class="run-input" type="password" placeholder="确认新密码" autocomplete="new-password" />
+            <input id="set-new-pwd" class="run-input" type="password" placeholder="${isProtected ? '新密码' : '设置密码'}" autocomplete="new-password" />
+            <input id="set-new-pwd2" class="run-input" type="password" placeholder="${isProtected ? '确认新密码' : '确认密码'}" autocomplete="new-password" />
             <div id="set-pwd-err" class="auth-error hidden"></div>
-            <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-start;">保存密码</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button type="submit" class="btn btn-primary btn-sm">${isProtected ? '保存密码' : '开启密码'}</button>
+              ${isProtected ? `<button id="btn-remove-pwd" type="button" class="btn btn-soft btn-sm">关闭密码</button>` : ''}
+            </div>
           </form>
         </div>
 
@@ -1127,7 +1061,7 @@ function openSettingsModal(focusPassword = false) {
           <div class="setting-group-title">${icons.ui('lock', 15)}<span>常规</span></div>
           <div class="setting-row">
             <span>自动锁屏</span>
-            <select id="set-idle-lock" class="run-select">
+            <select id="set-idle-lock" class="run-select" ${isProtected ? '' : 'disabled title="需先开启密码"'}>
               <option value="0">关闭</option>
               <option value="5">5 分钟</option>
               <option value="15">15 分钟</option>
@@ -1158,29 +1092,7 @@ function openSettingsModal(focusPassword = false) {
           </div>
         </div>
 
-        <div class="setting-group">
-          <div class="setting-group-title">${icons.ui('scan', 15)}<span>文字识别</span></div>
-          <div style="display:flex;flex-direction:column;gap:9px;">
-            <div class="ocr-host-port-row">
-              <input id="set-ocr-host" class="run-input" type="text" placeholder="IP 地址 (127.0.0.1)" value="${escapeHtml(state.ocrConfig?.host || '')}" autocomplete="off" />
-              <input id="set-ocr-port" class="run-input" style="font-family:var(--font-mono);" type="text" inputmode="numeric" placeholder="18620" value="${escapeHtml(String(state.ocrConfig?.port || 18620))}" autocomplete="off" />
-            </div>
-            <div class="setting-row">
-              <span>自动索引图片</span>
-              <label class="run-switch">
-                <input id="set-ocr-auto" type="checkbox" ${state.ocrConfig?.autoIndex !== false ? 'checked' : ''} />
-                <span class="run-switch-track"></span>
-              </label>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <span id="set-ocr-status" class="ocr-status-inline"></span>
-              <div style="display:flex;gap:8px;">
-                <button id="btn-ocr-ping" class="btn btn-soft btn-sm" type="button">测试</button>
-                <button id="btn-ocr-save" class="btn btn-primary btn-sm" type="button">保存</button>
-              </div>
-            </div>
-          </div>
-        </div>
+        ${renderOcrSettingGroupHtml(state.ocrConfig, escapeHtml)}
 
         <div class="setting-group">
           <div class="setting-group-title">${icons.ui('backup', 15)}<span>同步与备份</span></div>
@@ -1201,7 +1113,7 @@ function openSettingsModal(focusPassword = false) {
   const themeSelect = $('set-theme');
   const trayMinToggle = $('set-tray-min');
   const trayHotkeySelect = $('set-tray-hotkey');
-  idleSelect.value = String(state.config.idleLockMin ?? 15);
+  idleSelect.value = isProtected ? String(state.config.idleLockMin ?? 0) : '0';
   themeSelect.value = state.config.theme || 'light';
   trayMinToggle.checked = Boolean(state.config.minimizeToTray);
   trayHotkeySelect.value = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
@@ -1384,87 +1296,13 @@ function openSettingsModal(focusPassword = false) {
     renderSetRelayBox();
   });
 
-  // 解析粘贴的 host:port 或 http://host:port/v1/ocr 并自动拆分到 IP + 端口双框
-  const trySplitHostPort = () => {
-    const hostEl = $('set-ocr-host');
-    const portEl = $('set-ocr-port');
-    if (!hostEl || !portEl) return;
-    let raw = hostEl.value.trim();
-    if (!raw) return;
-    if (/^https?:\/\//i.test(raw) || raw.includes('/') || (raw.includes(':') && !raw.startsWith('['))) {
-      try {
-        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
-        if (u.hostname) {
-          hostEl.value = u.hostname.replace(/^\[|\]$/g, '');
-          if (u.port) portEl.value = u.port;
-        }
-      } catch {
-        const m = raw.match(/^([^:/\s]+):(\d{1,5})/);
-        if (m) {
-          hostEl.value = m[1];
-          portEl.value = m[2];
-        }
-      }
-    }
-  };
-  $('set-ocr-host')?.addEventListener('blur', trySplitHostPort);
-  $('set-ocr-host')?.addEventListener('paste', () => setTimeout(trySplitHostPort, 0));
-
-  // 拉取最新 OCR 配置状态并绑定测试/保存
-  api.ocr_get_config().then((res) => {
-    if (!res?.ok) return;
-    state.ocrConfig = {
-      host: res.host || '',
-      port: Number(res.port || 18620),
-      autoIndex: res.autoIndex !== false,
-      configured: Boolean(res.configured || res.host),
-    };
-    const hostEl = $('set-ocr-host');
-    const portEl = $('set-ocr-port');
-    const autoEl = $('set-ocr-auto');
-    if (hostEl && !hostEl.value) hostEl.value = state.ocrConfig.host;
-    if (portEl) portEl.value = String(state.ocrConfig.port || 18620);
-    if (autoEl) autoEl.checked = state.ocrConfig.autoIndex;
-  });
-
-  $('btn-ocr-ping')?.addEventListener('click', async () => {
-    trySplitHostPort();
-    const host = $('set-ocr-host')?.value.trim() || '';
-    const port = Number($('set-ocr-port')?.value.trim()) || 18620;
-    const stEl = $('set-ocr-status');
-    stEl.className = 'ocr-status-inline';
-    stEl.textContent = '测试中…';
-    const res = await api.ocr_ping(host, port);
-    if (res.ok) {
-      stEl.className = 'ocr-status-inline ok';
-      stEl.textContent = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
-    } else {
-      stEl.className = 'ocr-status-inline err';
-      stEl.textContent = res.error || '连接失败';
-    }
-  });
-
-  $('btn-ocr-save')?.addEventListener('click', async () => {
-    trySplitHostPort();
-    const host = $('set-ocr-host')?.value.trim() || '';
-    const port = Number($('set-ocr-port')?.value.trim()) || 18620;
-    const autoIdx = Boolean($('set-ocr-auto')?.checked);
-    const res = await api.ocr_save_config(host, port, autoIdx);
-    if (!res.ok) return notify(res.error || '保存失败', 'error');
-    state.ocrConfig = {
-      host: res.host || '',
-      port: Number(res.port || 18620),
-      autoIndex: res.autoIndex !== false,
-      configured: Boolean(res.configured || res.host),
-    };
-    const hostEl = $('set-ocr-host');
-    const portEl = $('set-ocr-port');
-    if (hostEl) hostEl.value = state.ocrConfig.host;
-    if (portEl) portEl.value = String(state.ocrConfig.port || 18620);
-    notify('已保存', 'info');
-  });
+  bindOcrSettingsControls({ $, state, escapeHtml, notify });
 
   idleSelect.addEventListener('change', async () => {
+    if (state.status?.authMode !== 'password') {
+      idleSelect.value = '0';
+      return;
+    }
     state.config.idleLockMin = Number(idleSelect.value);
     await api.save_config({ idleLockMin: state.config.idleLockMin });
     notify('已保存', 'info');
@@ -1500,7 +1338,30 @@ function openSettingsModal(focusPassword = false) {
     state.status = res.status || state.status;
     updateVaultStatusUI();
     closeModals();
-    notify('密码已更新', 'info');
+    notify(isProtected ? '密码已更新' : '已开启密码', 'info');
+  });
+
+  $('btn-remove-pwd')?.addEventListener('click', async () => {
+    const cur = $('set-cur-pwd')?.value || '';
+    const errEl = $('set-pwd-err');
+    errEl.classList.add('hidden');
+    if (!cur) {
+      errEl.textContent = '请输入当前密码';
+      errEl.classList.remove('hidden');
+      $('set-cur-pwd')?.focus();
+      return;
+    }
+    const res = await api.remove_password(cur);
+    if (!res.ok) {
+      errEl.textContent = res.error || '当前密码不正确';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    state.status = res.status || { ...state.status, authMode: 'local' };
+    state.config.idleLockMin = 0;
+    updateVaultStatusUI();
+    closeModals();
+    notify('已关闭密码', 'info');
   });
 
   $('btn-export-bak').addEventListener('click', async () => {
@@ -1947,7 +1808,12 @@ async function bootstrap() {
   state.status = status;
 
   if (!status.exists) {
-    renderWelcomeScreen();
+    const res = await api.init_vault('local', '');
+    if (res.ok) {
+      await enterWorkspace(res);
+      return;
+    }
+    renderInitRetryScreen(res.error || '初始化失败');
     return;
   }
 
