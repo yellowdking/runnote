@@ -21,7 +21,7 @@ VENDOR_DIR = ROOT / "vendor"
 ICON_PATH = BUILD_DIR / "runnote.ico"
 
 SYNCTOOL_REPO = "yellowdking/synctool"
-SYNCTOOL_FALLBACK_TAG = "v0.3.1"
+SYNCTOOL_FALLBACK_TAG = "v0.4.1"
 SYNCTOOL_ASSET_NAME = "synctool_windows_amd64.exe"
 
 EXCLUDED_STDLIB_MODULES = [
@@ -115,11 +115,33 @@ def _http_get_bytes(url: str, timeout: int = 30) -> bytes:
         return resp.read()
 
 
-def ensure_synctool_binary() -> Path | None:
-    """Ensure vendor/synctool.exe exists, auto-downloading from yellowdking/synctool release."""
+def _binary_matches_version(path: Path, expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> bool:
+    """Return True iff `path` runs `version` cleanly and reports `expected_tag`."""
+    want = (expected_tag or "").strip().lstrip("v")
+    if not want or not path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [str(path), "version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+        )
+        out = f"{proc.stdout or ''} {proc.stderr or ''}"
+        return proc.returncode == 0 and want in out
+    except Exception:
+        return False
+
+
+def ensure_synctool_binary(expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> Path | None:
+    """Ensure vendor/synctool.exe exists and matches `expected_tag`, auto-downloading if stale or missing."""
     target = VENDOR_DIR / "synctool.exe"
     if target.is_file() and target.stat().st_size > 100_000:
-        return target
+        if _binary_matches_version(target, expected_tag):
+            return target
+        print(f"[INFO] Cached synctool.exe does not match {expected_tag}; refreshing ...")
 
     VENDOR_DIR.mkdir(parents=True, exist_ok=True)
     download_url = (
