@@ -338,16 +338,15 @@ class TestPortableVault(unittest.TestCase):
         self.assertEqual(vm.load_sync_state(), sync_blob)
         self.assertNotIn(sync_blob, (self.data_dir / "sync_state.enc").read_bytes())
 
-        # Backup & restore preserves history + sync_state.enc
+        # Backup & restore preserves history while isolating sync_state.enc (prevents clone/format collision)
         bak = self.root / "v2_full.rnbak"
         vm.export_backup(bak)
         vm.delete_note(note["id"], permanent=True)
         self.assertFalse((self.data_dir / "history" / note["id"]).exists())
-        (self.data_dir / "sync_state.enc").unlink()
 
         vm.restore_backup(bak)
         vm.unlock("HistPass123")
-        self.assertEqual(vm.load_sync_state(), sync_blob)
+        self.assertIsNone(vm.load_sync_state())
         self.assertGreaterEqual(len(vm.list_note_history(note["id"])), 1)
 
     def test_v11_runnoteconfig_autocreate_legacy_migration_ocr_bootstrap_and_gc(self):
@@ -861,6 +860,79 @@ class TestPortableVault(unittest.TestCase):
             err_ping = api4.ocr_ping("", 0, "builtin")
             self.assertFalse(err_ping["ok"])
             self.assertNotIn(b_host, json.dumps(err_ping, ensure_ascii=False))
+
+    def test_v140_dual_kdf_pbkdf2_rnbak_sync_isolation_canonical_nfc_and_darwin_path(self):
+        import json
+        import os
+        import sys
+        from unittest import mock
+        from runnote.crypto import derive_kek, derive_kek_from_params
+        from runnote.vault import canonical_json_str, compute_note_content_hash, resolve_data_dir
+
+        # 1. Dual KDF derivation (argon2id + pbkdf2_sha256 with both keyLen and key_len)
+        salt = bytes.fromhex("b0b1b2b3b4b5b6b7b8b9babbbcbdbebf")
+        k1 = derive_kek("MobilePass!42", salt, algorithm="pbkdf2_sha256", iterations=10000, key_len=32)
+        k2 = derive_kek_from_params(
+            "MobilePass!42",
+            {"algorithm": "pbkdf2_sha256", "iterations": 10000, "keyLen": 32, "salt": base64.b64encode(salt).decode()},
+        )
+        self.assertEqual(len(k1), 32)
+        self.assertEqual(k1, k2)
+
+        # 2. Create an Android-style pbkdf2_sha256 .rnbak (with keyLen + JSON sync_state.enc) and restore on Desktop
+        android_dir = self.root / "android_vault"
+        vm_android = VaultManager(
+            data_dir=android_dir,
+            kdf_params={"algorithm": "pbkdf2_sha256", "iterations": 12000, "key_len": 32},
+        )
+        vm_android.init_vault("password", "AndroidPass99")
+        created, _ = vm_android.create_note(
+            {
+                "type": "text",
+                "title": "来自手机加密备份",
+                "content": {"html": "<p>PBKDF2_CROSS_PLATFORM_OK</p>", "markdown": "PBKDF2_CROSS_PLATFORM_OK", "embeds": []},
+            }
+        )
+        vm_android.save_sync_state(b'{"deviceId":"android-foreign-json-state"}')
+        mf = json.loads(vm_android.manifest_path.read_text(encoding="utf-8"))
+        mf["kdf"]["keyLen"] = mf["kdf"].pop("key_len")
+        vm_android.manifest_path.write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        android_bak = self.root / "android_export.rnbak"
+        vm_android.export_backup(android_bak)
+
+        # Target desktop vault initially has its own sync_state.enc under a different DEK
+        desktop_dir = self.root / "desktop_restore"
+        vm_desk = VaultManager(data_dir=desktop_dir, kdf_params=TEST_KDF)
+        vm_desk.init_vault("local")
+        vm_desk.save_sync_state(b"OLD_DESKTOP_SYNC_ZIP")
+
+        restore_res = vm_desk.restore_backup(android_bak)
+        self.assertTrue(restore_res["needsUnlock"])
+        unl = vm_desk.unlock("AndroidPass99")
+        self.assertIn("PBKDF2_CROSS_PLATFORM_OK", vm_desk.get_note(created["id"])["content"]["html"])
+        # Both foreign backup sync_state.enc and stale old-DEK sync_state.enc are isolated/cleaned!
+        self.assertIsNone(vm_desk.load_sync_state())
+        self.assertFalse(vm_desk.sync_state_path.exists())
+
+        # Password change & remove_password also work seamlessly on restored pbkdf2_sha256 vault
+        vm_desk.set_or_change_password("AndroidPass99", "DesktopUpgraded99")
+        rem = vm_desk.remove_password("DesktopUpgraded99")
+        self.assertEqual(rem["status"]["authMode"], "local")
+        self.assertGreaterEqual(len(unl["notes"]), 5)
+
+        # 3. CanonicalJSON unescaped '/' + NFC/NFD equivalence
+        nfd = {"type": "text", "title": "Cafe\u0301", "tags": ["e\u0301"], "content": {"html": "<p>a/b</p>"}}
+        nfc = {"type": "text", "title": "Café", "tags": ["é"], "content": {"html": "<p>a/b</p>"}}
+        self.assertEqual(compute_note_content_hash(nfd), compute_note_content_hash(nfc))
+        self.assertIn("</p>", canonical_json_str(nfc))
+        self.assertNotIn(r"\/", canonical_json_str(nfc))
+
+        # 4. macOS Application Support default data dir resolution
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUNNOTE_DATA_DIR", None)
+            mac_dir = resolve_data_dir()
+            self.assertEqual(mac_dir.parts[-3:], ("Library", "Application Support", "RunNote"))
 
 
 if __name__ == "__main__":
