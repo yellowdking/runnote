@@ -1,16 +1,4 @@
-"""Portable encrypted vault storage engine for 润记 (RunNote).
-
-Directory layout strictly beside the executable / project root:
-    RunNoteConfig/
-    ├── vault.json                  # Manifest: version, vaultId, authMode, KDF params/salt, wrapped DEK
-    ├── config.enc                  # AES-256-GCM: theme, idleLockMin, notebooks, tray/window/OCR prefs
-    ├── index.enc                   # AES-256-GCM: note metadata + sortOrder + syncBadge + searchText + ocrText
-    ├── sync_state.enc              # AES-256-GCM: encrypted synctool keystore/config archive
-    ├── notes/<uuid>.rn             # Per-note AES-256-GCM encrypted envelope (with sortOrder & syncMeta)
-    ├── history/<uuid>/<rev>.rnh    # Per-note encrypted version history snapshots (capped at 30)
-    ├── assets/<sha256>.rna         # Content-addressed encrypted images & diagram snapshots
-    └── backups/                    # Pre-password-change & pre-restore safety copies
-"""
+"""Portable vault storage engine for 润记 (RunNote)."""
 
 from __future__ import annotations
 
@@ -19,19 +7,15 @@ import binascii
 import copy
 import functools
 import hashlib
-import html
 import json
 import os
 import re
 import secrets
 import shutil
-import sys
 import threading
 import time
-import urllib.parse
 import uuid
-import zipfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -66,542 +50,46 @@ from .templates import (
     get_seed_templates,
     get_template_by_id,
 )
+from .vault_codec import (
+    ASSET_HEX_RE,
+    DEFAULT_OCR_PORT,
+    KIND_HISTORY,
+    KIND_SYNC_STATE,
+    SAFE_ID_RE,
+    SORT_REBALANCE_EPS,
+    SORT_STEP,
+    TAG_RE,
+    VALID_NOTE_TYPES,
+    WS_RE,
+    _collect_asset_hashes,
+    _content_fingerprint,
+    _inline_html_to_md,
+    _normalize_sync_meta,
+    _parse_host_port_fallback,
+    _strip_html,
+    compute_note_content_hash,
+    default_config,
+    default_sync_meta,
+    export_vault_archive,
+    extract_search_and_excerpt,
+    html_to_markdown,
+    make_index_entry,
+    markdown_to_html,
+    normalize_ocr_host_port,
+    prune_orphan_asset_files,
+    public_summary,
+    rank_note_search_results,
+    read_encrypted_asset_file,
+    resolve_app_dir,
+    resolve_data_dir,
+    save_encrypted_asset_file,
+    summarize_sync_meta,
+    utc_now_iso,
+    validate_and_stage_restore_archive,
+)
 
-KIND_HISTORY = 5
-KIND_SYNC_STATE = 6
-
-DEFAULT_OCR_PORT = 18620
 HISTORY_MIN_INTERVAL_SEC = 120.0
 HISTORY_MAX_PER_NOTE = 30
-SORT_STEP = 1000.0
-SORT_REBALANCE_EPS = 1e-4
-
-VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology"}
-TAG_RE = re.compile(r"<[^>]+>")
-WS_RE = re.compile(r"\s+")
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
-ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def resolve_app_dir() -> Path:
-    """Return the portable program directory (beside exe when frozen, else project root)."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
-
-
-def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
-    """Resolve the sibling RunNoteConfig directory (never %AppData%)."""
-    if custom_dir:
-        return Path(custom_dir).resolve()
-    env_dir = os.environ.get("RUNNOTE_DATA_DIR")
-    if env_dir:
-        return Path(env_dir).resolve()
-    return resolve_app_dir() / "RunNoteConfig"
-
-
-def _parse_host_port_fallback(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
-    """Normalize host + port (also accepts 'ip:port' or 'http://ip:port/v1/ocr')."""
-    raw = str(host_or_url or "").strip()
-    parsed_port = DEFAULT_OCR_PORT
-    if port not in (None, "", 0, "0"):
-        try:
-            parsed_port = int(port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("端口无效") from exc
-        if not (1 <= parsed_port <= 65535):
-            raise ValueError("端口无效")
-
-    if not raw:
-        return "", parsed_port
-
-    candidate = raw if "://" in raw else f"http://{raw}"
-    split = urllib.parse.urlsplit(candidate)
-    hostname = (split.hostname or "").strip()
-    if not hostname:
-        raise ValueError("服务地址无效")
-    try:
-        url_port = split.port
-    except ValueError as exc:
-        raise ValueError("端口无效") from exc
-    if url_port is not None:
-        parsed_port = url_port
-    elif split.scheme.lower() == "https" and port in (None, "", 0, "0"):
-        parsed_port = 443
-    return hostname, parsed_port
-
-
-def normalize_ocr_host_port(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
-    """Delegate to runnote.ocr_client.parse_ocr_endpoint when available, else fallback."""
-    raw = str(host_or_url or "").strip()
-    if not raw:
-        _, clean_port = _parse_host_port_fallback("", port)
-        return "", clean_port
-    try:
-        from . import ocr_client
-
-        if hasattr(ocr_client, "parse_ocr_endpoint"):
-            parsed = ocr_client.parse_ocr_endpoint(raw, port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT)
-            return str(parsed.host), int(parsed.port)
-    except ValueError:
-        raise
-    except Exception:
-        pass
-    return _parse_host_port_fallback(raw, port)
-
-
-def _strip_html(markup: str) -> str:
-    text = TAG_RE.sub(" ", markup or "")
-    text = html.unescape(text)
-    return WS_RE.sub(" ", text).strip()
-
-
-def compute_note_content_hash(note: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 content hash for causal 3-way sync & history deduplication."""
-    payload = json.dumps(
-        {
-            "type": note.get("type", "text"),
-            "title": (note.get("title") or "").strip(),
-            "tags": sorted(str(t).strip() for t in (note.get("tags") or []) if str(t).strip()),
-            "content": note.get("content"),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _content_fingerprint(note: dict[str, Any]) -> str:
-    return compute_note_content_hash(note)
-
-
-def default_sync_meta(note: dict[str, Any]) -> dict[str, Any]:
-    chash = compute_note_content_hash(note)
-    return {
-        "rev": 1,
-        "contentHash": chash,
-        "baseHash": "",
-        "lastModifiedBy": "",
-        "ocrAssetIds": [],
-        "peers": {},
-    }
-
-
-def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
-    chash = compute_note_content_hash(note)
-    if not isinstance(raw_meta, dict):
-        return default_sync_meta(note)
-    peers_in = raw_meta.get("peers") if isinstance(raw_meta.get("peers"), dict) else {}
-    clean_peers: dict[str, dict[str, Any]] = {}
-    for pid, pinfo in peers_in.items():
-        if not pid or not isinstance(pinfo, dict):
-            continue
-        clean_peers[str(pid)] = {
-            "label": str(pinfo.get("label") or "已配对设备"),
-            "platform": str(pinfo.get("platform") or ""),
-            "lastSyncedRev": int(pinfo.get("lastSyncedRev") or 0),
-            "lastSyncedHash": str(pinfo.get("lastSyncedHash") or ""),
-            "peerLastHash": str(pinfo.get("peerLastHash") or ""),
-            "lastSyncedAt": str(pinfo.get("lastSyncedAt") or ""),
-            "autoPush": bool(pinfo.get("autoPush", False)),
-        }
-    ocr_aids = [
-        str(a).strip().lower()
-        for a in (raw_meta.get("ocrAssetIds") or [])
-        if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
-    ]
-    # Deduplicate preserving order
-    dedup_aids = list(dict.fromkeys(ocr_aids))
-    return {
-        "rev": max(1, int(raw_meta.get("rev") or 1)),
-        "contentHash": str(raw_meta.get("contentHash") or chash),
-        "baseHash": str(raw_meta.get("baseHash") or ""),
-        "lastModifiedBy": str(raw_meta.get("lastModifiedBy") or ""),
-        "ocrAssetIds": dedup_aids,
-        "peers": clean_peers,
-    }
-
-
-def summarize_sync_meta(sync_meta: dict[str, Any]) -> tuple[str, list[dict[str, Any]], bool]:
-    peers = sync_meta.get("peers") if isinstance(sync_meta.get("peers"), dict) else {}
-    if not peers:
-        return "none", [], False
-    chash = str(sync_meta.get("contentHash") or "")
-    peer_list: list[dict[str, Any]] = []
-    all_synced = True
-    any_autopush = False
-    for pid, info in peers.items():
-        if not isinstance(info, dict):
-            continue
-        p_hash = str(info.get("lastSyncedHash") or "")
-        if not chash or p_hash != chash:
-            all_synced = False
-        ap = bool(info.get("autoPush", False))
-        if ap:
-            any_autopush = True
-        peer_list.append(
-            {
-                "deviceId": pid,
-                "label": str(info.get("label") or "已配对设备"),
-                "platform": str(info.get("platform") or ""),
-                "lastSyncedRev": int(info.get("lastSyncedRev") or 0),
-                "lastSyncedHash": p_hash,
-                "lastSyncedAt": str(info.get("lastSyncedAt") or ""),
-                "autoPush": ap,
-            }
-        )
-    peer_list.sort(key=lambda x: x.get("lastSyncedAt") or "", reverse=True)
-    badge = "synced" if all_synced else "dirty"
-    return badge, peer_list, any_autopush
-
-
-def markdown_to_html(md_text: str) -> str:
-    """Convert clean Markdown to sanitized RunNote text-editor HTML."""
-    lines = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    out: list[str] = []
-    in_code = False
-    code_lines: list[str] = []
-    list_mode: str | None = None  # "ul" | "ol" | "checklist"
-
-    def _close_list():
-        nonlocal list_mode
-        if list_mode == "ol":
-            out.append("</ol>")
-        elif list_mode in ("ul", "checklist"):
-            out.append("</ul>")
-        list_mode = None
-
-    def _inline(text: str) -> str:
-        esc = html.escape(text)
-        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
-        esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
-        esc = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", esc)
-        esc = re.sub(r"==([^=]+)==", r"<mark>\1</mark>", esc)
-        return esc
-
-    for raw_line in lines:
-        stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            _close_list()
-            if in_code:
-                out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
-                code_lines = []
-                in_code = False
-            else:
-                in_code = True
-            continue
-        if in_code:
-            code_lines.append(raw_line)
-            continue
-        if not stripped:
-            _close_list()
-            continue
-
-        m_h = re.match(r"^(#{1,3})\s+(.*)$", stripped)
-        if m_h:
-            _close_list()
-            lvl = len(m_h.group(1))
-            out.append(f"<h{lvl}>{_inline(m_h.group(2).strip())}</h{lvl}>")
-            continue
-
-        m_chk = re.match(r"^[-*]\s+\[([ xX])\]\s*(.*)$", stripped)
-        if m_chk:
-            if list_mode != "checklist":
-                _close_list()
-                out.append('<ul class="checklist">')
-                list_mode = "checklist"
-            checked = "true" if m_chk.group(1).lower() == "x" else "false"
-            out.append(f'<li data-checked="{checked}">{_inline(m_chk.group(2).strip())}</li>')
-            continue
-
-        m_ul = re.match(r"^[-*+]\s+(.*)$", stripped)
-        if m_ul:
-            if list_mode != "ul":
-                _close_list()
-                out.append("<ul>")
-                list_mode = "ul"
-            out.append(f"<li>{_inline(m_ul.group(1).strip())}</li>")
-            continue
-
-        m_ol = re.match(r"^\d+\.\s+(.*)$", stripped)
-        if m_ol:
-            if list_mode != "ol":
-                _close_list()
-                out.append("<ol>")
-                list_mode = "ol"
-            out.append(f"<li>{_inline(m_ol.group(1).strip())}</li>")
-            continue
-
-        m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
-        if m_img:
-            _close_list()
-            alt_esc = html.escape(m_img.group(1), quote=True)
-            aid = m_img.group(2).lower()
-            out.append(
-                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="100">'
-                f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
-            )
-            continue
-
-        if stripped.startswith(">"):
-            _close_list()
-            out.append(f"<blockquote>{_inline(stripped.lstrip('>').strip())}</blockquote>")
-            continue
-
-        _close_list()
-        out.append(f"<p>{_inline(stripped)}</p>")
-
-    if in_code:
-        out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
-    _close_list()
-    return "".join(out) or "<p></p>"
-
-
-def html_to_markdown(html_text: str) -> str:
-    """Convert RunNote text-editor HTML into clean canonical Markdown for cross-platform sync."""
-    if not html_text:
-        return ""
-    s = html_text.replace("\r\n", "\n")
-
-    # Preserve fenced code blocks
-    def _code_block(m: re.Match) -> str:
-        inner = html.unescape(TAG_RE.sub("", m.group(1)))
-        return f"\n```\n{inner}\n```\n"
-
-    s = re.sub(r"<pre[^>]*><code[^>]*>(.*?)</code></pre>", _code_block, s, flags=re.IGNORECASE | re.DOTALL)
-    # Headings
-    for lvl in (1, 2, 3):
-        prefix = "#" * lvl
-        s = re.sub(
-            rf"<h{lvl}[^>]*>(.*?)</h{lvl}>",
-            lambda m, p=prefix: f"\n{p} {_strip_html(m.group(1))}\n",
-            s,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    # Blockquotes
-    s = re.sub(
-        r"<blockquote[^>]*>(.*?)</blockquote>",
-        lambda m: "\n> " + _strip_html(m.group(1)) + "\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    # Checklists & list items
-    s = re.sub(
-        r'<li[^>]*data-checked=["\']true["\'][^>]*>(.*?)</li>',
-        lambda m: f"\n- [x] {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r'<li[^>]*data-checked=["\']false["\'][^>]*>(.*?)</li>',
-        lambda m: f"\n- [ ] {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r"<li[^>]*>(.*?)</li>",
-        lambda m: f"\n- {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    # Inline images carrying data-asset-id -> portable markdown placeholder
-    s = re.sub(
-        r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
-        r"\n![image](asset://\1)\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r'<img[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*/?>',
-        r"\n![image](asset://\1)\n",
-        s,
-        flags=re.IGNORECASE,
-    )
-    # Paragraphs & breaks
-    s = re.sub(
-        r"<p[^>]*>(.*?)</p>",
-        lambda m: "\n" + _inline_html_to_md(m.group(1)) + "\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
-    s = TAG_RE.sub("", s)
-    s = html.unescape(s)
-    lines = [ln.rstrip() for ln in s.splitlines()]
-    # Collapse >2 consecutive blank lines
-    cleaned: list[str] = []
-    blanks = 0
-    for ln in lines:
-        if not ln.strip():
-            blanks += 1
-            if blanks <= 1 and cleaned:
-                cleaned.append("")
-        else:
-            blanks = 0
-            cleaned.append(ln)
-    return "\n".join(cleaned).strip()
-
-
-def _inline_html_to_md(fragment: str) -> str:
-    s = fragment
-    s = re.sub(r"<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>", r"**\1**", s, flags=re.IGNORECASE | re.DOTALL)
-    s = re.sub(r"<(?:em|i)[^>]*>(.*?)</(?:em|i)>", r"*\1*", s, flags=re.IGNORECASE | re.DOTALL)
-    s = re.sub(r"<code[^>]*>(.*?)</code>", r"`\1`", s, flags=re.IGNORECASE | re.DOTALL)
-    s = re.sub(r"<mark[^>]*>(.*?)</mark>", r"==\1==", s, flags=re.IGNORECASE | re.DOTALL)
-    return html.unescape(TAG_RE.sub("", s)).strip()
-
-
-def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> None:
-    if isinstance(obj, str):
-        if len(obj) == 64 and obj in known_ids:
-            found.add(obj)
-        elif len(obj) >= 64:
-            for m in ASSET_HEX_RE.findall(obj):
-                if m in known_ids:
-                    found.add(m)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _collect_asset_hashes(v, known_ids, found)
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            _collect_asset_hashes(item, known_ids, found)
-
-
-def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
-    """Extract normalized plaintext for encrypted index search + concise card excerpt."""
-    ntype = note.get("type", "text")
-    content = note.get("content") or {}
-    parts: list[str] = []
-    excerpt = ""
-
-    if ntype == "text":
-        plain = _strip_html(content.get("html", "")) or str(content.get("markdown") or "").strip()
-        parts.append(plain)
-        for emb in content.get("embeds") or []:
-            if emb.get("title"):
-                parts.append(str(emb["title"]))
-        excerpt = plain[:96]
-    elif ntype == "mindmap":
-        nodes = content.get("nodes") or {}
-        labels = [str(n.get("text", "")).strip() for n in nodes.values() if n.get("text")]
-        parts.extend(labels)
-        excerpt = " · ".join(labels[:5])[:96]
-    elif ntype == "topology":
-        groups = content.get("groups") or []
-        nodes = content.get("nodes") or []
-        links = content.get("links") or []
-        for g in groups:
-            for k in ("title", "subnet"):
-                if g.get(k):
-                    parts.append(str(g[k]))
-        device_names: list[str] = []
-        for n in nodes:
-            name = str(n.get("name", "")).strip()
-            if name:
-                device_names.append(name)
-            for k in ("name", "ip", "mac", "role", "notes", "deviceType"):
-                if n.get(k):
-                    parts.append(str(n[k]))
-        for lnk in links:
-            for k in ("label", "vlan", "bandwidth"):
-                if lnk.get(k):
-                    parts.append(str(lnk[k]))
-        excerpt = (
-            f"{len(nodes)} 台设备 · " + " / ".join(device_names[:4])
-            if nodes
-            else "空白网络拓扑"
-        )[:96]
-    elif ntype == "sketch":
-        shapes = content.get("shapes") or []
-        strokes = content.get("strokes") or []
-        texts = [str(s.get("text", "")).strip() for s in shapes if s.get("kind") == "text" and s.get("text")]
-        parts.extend(texts)
-        if texts:
-            excerpt = " · ".join(texts[:4])[:96]
-        else:
-            excerpt = f"{len(strokes)} 笔手绘 · {len(shapes)} 个图形" if (strokes or shapes) else "空白涂鸦画板"
-
-    search_text = WS_RE.sub(" ", " ".join(p for p in parts if p)).strip()[:4000]
-    return search_text, excerpt
-
-
-def make_index_entry(
-    note: dict[str, Any],
-    *,
-    prev_ocr_text: str = "",
-    fallback_sort_order: float | None = None,
-) -> dict[str, Any]:
-    search_text, excerpt = extract_search_and_excerpt(note)
-    sync_meta = _normalize_sync_meta(note.get("syncMeta"), note)
-    badge, peers_list, auto_push = summarize_sync_meta(sync_meta)
-    sort_val = note.get("sortOrder")
-    if sort_val is None:
-        sort_val = fallback_sort_order if fallback_sort_order is not None else 0.0
-    return {
-        "id": note["id"],
-        "type": note.get("type", "text"),
-        "title": note.get("title", "未命名笔记"),
-        "notebookId": note.get("notebookId"),
-        "tags": list(note.get("tags") or []),
-        "pinned": bool(note.get("pinned", False)),
-        "favorite": bool(note.get("favorite", False)),
-        "trashed": bool(note.get("trashed", False)),
-        "createdAt": note.get("createdAt") or utc_now_iso(),
-        "updatedAt": note.get("updatedAt") or utc_now_iso(),
-        "sortOrder": float(sort_val),
-        "rev": int(sync_meta["rev"]),
-        "syncBadge": badge,
-        "syncedPeers": peers_list,
-        "autoPush": auto_push,
-        "excerpt": excerpt,
-        "searchText": search_text,
-        "ocrText": (prev_ocr_text or "")[:4000],
-    }
-
-
-def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": entry["id"],
-        "type": entry["type"],
-        "title": entry["title"],
-        "notebookId": entry.get("notebookId"),
-        "tags": list(entry.get("tags") or []),
-        "pinned": bool(entry.get("pinned", False)),
-        "favorite": bool(entry.get("favorite", False)),
-        "trashed": bool(entry.get("trashed", False)),
-        "createdAt": entry.get("createdAt"),
-        "updatedAt": entry.get("updatedAt"),
-        "sortOrder": float(entry.get("sortOrder", 0.0)),
-        "rev": int(entry.get("rev", 1)),
-        "syncBadge": str(entry.get("syncBadge") or "none"),
-        "syncedPeers": list(entry.get("syncedPeers") or []),
-        "autoPush": bool(entry.get("autoPush", False)),
-        "excerpt": entry.get("excerpt", ""),
-    }
-
-
-def default_config() -> dict[str, Any]:
-    return {
-        "theme": "light",
-        "idleLockMin": 15,
-        "sidebarCollapsed": False,
-        "notebooks": copy.deepcopy(DEFAULT_NOTEBOOKS),
-        "lastNoteId": None,
-        "minimizeToTray": False,
-        "quickCaptureHotkey": "Ctrl+Alt+N",
-        "windowWidth": 1280,
-        "windowHeight": 820,
-        "ocr": {
-            "host": "",
-            "port": DEFAULT_OCR_PORT,
-            "autoIndex": True,
-        },
-    }
 
 
 class VaultLockedError(Exception):
@@ -620,7 +108,7 @@ def _synchronized(fn):
 
 
 class VaultManager:
-    """Manages the portable encrypted RunNoteConfig folder."""
+    """Manages the portable RunNoteConfig folder."""
 
     def __init__(
         self,
@@ -633,7 +121,6 @@ class VaultManager:
         self._lock = threading.RLock()
         self.data_dir = resolve_data_dir(data_dir)
         self._migrate_legacy_data_dir()
-        # Ensure sibling RunNoteConfig/ exists immediately upon app startup
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.notes_dir = self.data_dir / "notes"
@@ -692,14 +179,14 @@ class VaultManager:
             with open(self.manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-            raise VaultCorruptionError("保险库清单文件已损坏") from exc
+            raise VaultCorruptionError("清单文件已损坏") from exc
         if not isinstance(data, dict):
-            raise VaultCorruptionError("保险库清单文件格式无效")
+            raise VaultCorruptionError("清单文件格式无效")
         return data
 
     def _require_unlocked(self) -> bytes:
         if self._dek is None:
-            raise VaultLockedError("保险库尚未解锁")
+            raise VaultLockedError("尚未解锁")
         return bytes(self._dek)
 
     def _ensure_dirs(self) -> None:
@@ -710,8 +197,8 @@ class VaultManager:
         self.backups_dir.mkdir(parents=True, exist_ok=True)
 
     def _migrate_ocr_config_dict(self, loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
-        """Migrate legacy {endpoint, apiKey, autoIndex} -> {host, port, autoIndex}."""
-        defaults = default_config()["ocr"]
+        """Migrate legacy OCR config to `{mode, host, port, autoIndex}` without leaking builtin IP."""
+        defaults = copy.deepcopy(default_config()["ocr"])
         if not isinstance(loaded_ocr, dict):
             return defaults, False
         changed = False
@@ -732,10 +219,23 @@ class VaultManager:
             except ValueError:
                 host, port = "", DEFAULT_OCR_PORT
 
-        return {"host": host, "port": int(port), "autoIndex": auto_index}, changed
+        from .ocr_client import is_builtin_ocr_host
+
+        if host and is_builtin_ocr_host(host):
+            host = ""
+            changed = True
+
+        raw_mode = str(loaded_ocr.get("mode") or "").strip().lower()
+        if raw_mode not in ("builtin", "custom"):
+            mode = "custom" if host else "builtin"
+            changed = True
+        else:
+            mode = raw_mode
+
+        return {"mode": mode, "host": host, "port": int(port), "autoIndex": auto_index}, changed
 
     def _ensure_index_sort_orders(self) -> bool:
-        """Ensure every index entry has numeric sortOrder & v1.2 sync summary fields."""
+        """Ensure every index entry has numeric sortOrder & sync summary fields."""
         changed = False
         missing = [e for e in self._index.values() if e.get("sortOrder") is None]
         if missing:
@@ -790,19 +290,20 @@ class VaultManager:
         return out
 
     @_synchronized
-    def init_vault(self, mode: str = "password", password: str = "") -> dict[str, Any]:
+    def init_vault(self, mode: str = "local", password: str = "") -> dict[str, Any]:
         if self.exists:
-            raise ValueError("数据保险库已存在，请直接解锁")
-        if mode not in ("password", "local"):
+            raise ValueError("数据目录已存在，请直接打开")
+        eff_mode = (mode or "local").strip() or "local"
+        if eff_mode not in ("password", "local"):
             raise ValueError("无效的认证模式")
-        if mode == "password" and len(password) < 4:
-            raise ValueError("访问密码至少需要 4 位字符")
+        if eff_mode == "password" and len(password) < 4:
+            raise ValueError("密码至少需要 4 位字符")
 
         self._ensure_dirs()
         vault_id = str(uuid.uuid4())
         dek = generate_dek()
 
-        if mode == "password":
+        if eff_mode == "password":
             salt = generate_salt(16)
             kek = derive_kek(
                 password,
@@ -871,7 +372,7 @@ class VaultManager:
     def unlock(self, password: str = "") -> dict[str, Any]:
         manifest = self._read_manifest()
         if manifest is None:
-            raise FileNotFoundError("尚未初始化保险库")
+            raise FileNotFoundError("尚未初始化数据目录")
 
         try:
             vault_id = str(manifest["vaultId"])
@@ -897,7 +398,7 @@ class VaultManager:
         except VaultCorruptionError:
             raise
         except (KeyError, TypeError, ValueError, binascii.Error) as exc:
-            raise VaultCorruptionError("保险库清单结构无效") from exc
+            raise VaultCorruptionError("清单结构无效") from exc
 
         dek = unwrap_dek(wrapped_dek, kek, vault_id=vault_id, auth_mode=auth_mode, version=version)
 
@@ -1014,7 +515,7 @@ class VaultManager:
             raise ValueError("新密码至少需要 4 位字符")
         manifest = self._manifest or self._read_manifest()
         if manifest is None:
-            raise FileNotFoundError("保险库不存在")
+            raise FileNotFoundError("数据目录不存在")
 
         auth_mode = manifest.get("authMode", "password")
         vault_id = manifest["vaultId"]
@@ -1040,15 +541,12 @@ class VaultManager:
                 shutil.copy2(self.manifest_path, backup_manifest)
                 self._prune_manifest_backups(keep=5)
         else:
-            # Upgrading from local (passwordless) -> password: never back up plaintext localKey,
-            # and scrub any historical manifest backups that still contain a plaintext localKey.
             for bak in self.backups_dir.glob("vault_*.json.bak"):
                 try:
                     if '"localKey"' in bak.read_text(encoding="utf-8", errors="ignore"):
                         bak.unlink(missing_ok=True)
                 except OSError:
                     pass
-
         new_salt = generate_salt(16)
         new_kek = derive_kek(
             new_password,
@@ -1072,6 +570,62 @@ class VaultManager:
         self._manifest = new_manifest
         return self.status()
 
+    @_synchronized
+    def remove_password(self, current_password: str = "") -> dict[str, Any]:
+        """Verify `current_password`, switch back to `local` passwordless mode, and reset `idleLockMin = 0`."""
+        dek = self._require_unlocked()
+        manifest = self._manifest or self._read_manifest()
+        if manifest is None:
+            raise FileNotFoundError("数据目录不存在")
+
+        auth_mode = manifest.get("authMode", "password")
+        if auth_mode != "password":
+            raise PermissionError("尚未设置密码")
+        if not current_password:
+            raise VaultAuthError("请输入当前密码")
+
+        vault_id = str(manifest["vaultId"])
+        version = int(manifest.get("formatVersion", FORMAT_VERSION))
+        kdf = manifest["kdf"]
+        cur_kek = derive_kek(
+            current_password,
+            b64d(kdf["salt"]),
+            memory_cost=int(kdf["memory_cost"]),
+            iterations=int(kdf["iterations"]),
+            lanes=int(kdf["lanes"]),
+            key_len=int(kdf.get("key_len", 32)),
+        )
+        unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
+
+        local_key = generate_dek()
+        new_wrapped = wrap_dek(dek, local_key, vault_id=vault_id, auth_mode="local", version=FORMAT_VERSION)
+        new_manifest = {
+            "formatVersion": FORMAT_VERSION,
+            "vaultId": vault_id,
+            "authMode": "local",
+            "createdAt": manifest.get("createdAt", utc_now_iso()),
+            "updatedAt": utc_now_iso(),
+            "localKey": b64e(local_key),
+            "wrappedDek": new_wrapped,
+        }
+        atomic_write_json(self.manifest_path, new_manifest)
+        self._manifest = new_manifest
+
+        self._config["idleLockMin"] = 0
+        self._persist_config()
+
+        if self.backups_dir.is_dir():
+            for bak in self.backups_dir.glob("vault_*.json.bak"):
+                try:
+                    bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        return {
+            "status": self.status(),
+            "config": self.get_public_config(),
+        }
+
     def _prune_manifest_backups(self, keep: int = 5) -> None:
         baks = sorted(self.backups_dir.glob("vault_*.json.bak"), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in baks[keep:]:
@@ -1093,7 +647,15 @@ class VaultManager:
     @_synchronized
     def get_config(self) -> dict[str, Any]:
         self._require_unlocked()
-        return copy.deepcopy(self._config)
+        cfg = copy.deepcopy(self._config)
+        ocr_cfg = cfg.get("ocr")
+        if isinstance(ocr_cfg, dict):
+            from .ocr_client import is_builtin_ocr_host
+
+            h = str(ocr_cfg.get("host") or "").strip()
+            if h and is_builtin_ocr_host(h):
+                ocr_cfg["host"] = ""
+        return cfg
 
     @_synchronized
     def get_public_config(self) -> dict[str, Any]:
@@ -1105,14 +667,31 @@ class VaultManager:
     @_synchronized
     def get_ocr_public_config(self) -> dict[str, Any]:
         self._require_unlocked()
+        from .ocr_client import has_builtin_ocr, is_builtin_ocr_host
+
         ocr_cfg = self._config.get("ocr") or {}
         host = str(ocr_cfg.get("host") or "").strip()
+        if host and is_builtin_ocr_host(host):
+            host = ""
         port = int(ocr_cfg.get("port") or DEFAULT_OCR_PORT)
+        auto_index = bool(ocr_cfg.get("autoIndex", True))
+        raw_mode = str(ocr_cfg.get("mode") or "").strip().lower()
+        mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
+        has_builtin = has_builtin_ocr()
+        if mode == "builtin":
+            configured = bool(has_builtin)
+            status_text = "官方中继"
+        else:
+            configured = bool(host)
+            status_text = "自定义中继" if host else "未配置自定义中继"
         return {
+            "mode": mode,
+            "hasBuiltinOcr": has_builtin,
             "host": host,
             "port": port,
-            "autoIndex": bool(ocr_cfg.get("autoIndex", True)),
-            "configured": bool(host),
+            "autoIndex": auto_index,
+            "configured": configured,
+            "statusText": status_text,
         }
 
     @_synchronized
@@ -1121,12 +700,62 @@ class VaultManager:
         host: str = "",
         port: int | str | None = DEFAULT_OCR_PORT,
         auto_index: bool = True,
+        mode: str = "",
     ) -> dict[str, Any]:
         self._require_unlocked()
-        clean_host, clean_port = normalize_ocr_host_port(host, port)
+        from .ocr_client import is_builtin_ocr_host
+
+        cur_ocr = self._config.get("ocr") if isinstance(self._config.get("ocr"), dict) else {}
+        cur_host = str(cur_ocr.get("host") or "").strip()
+        if cur_host and is_builtin_ocr_host(cur_host):
+            cur_host = ""
+        cur_port = int(cur_ocr.get("port") or DEFAULT_OCR_PORT)
+
+        raw_host = str(host or "").strip()
+        raw_mode = str(mode or "").strip().lower()
+        if raw_mode == "":
+            eff_mode = "custom" if raw_host else "builtin"
+        elif raw_mode in ("builtin", "custom"):
+            eff_mode = raw_mode
+        else:
+            raise ValueError("无效的中继模式")
+
+        if eff_mode == "builtin":
+            if raw_host:
+                try:
+                    cand_host, cand_port = normalize_ocr_host_port(raw_host, port)
+                    if is_builtin_ocr_host(cand_host):
+                        cand_host = ""
+                    saved_host, saved_port = cand_host, int(cand_port)
+                except ValueError:
+                    saved_host, saved_port = cur_host, cur_port
+            elif raw_mode == "builtin":
+                saved_host = cur_host
+                try:
+                    _, p_val = _parse_host_port_fallback("", port)
+                    saved_port = int(p_val)
+                except ValueError:
+                    saved_port = cur_port
+            else:
+                saved_host = ""
+                _, p_val = _parse_host_port_fallback("", port)
+                saved_port = int(p_val)
+        else:
+            if not raw_host:
+                raise ValueError("请输入服务地址")
+            clean_host, clean_port = normalize_ocr_host_port(raw_host, port)
+            if is_builtin_ocr_host(clean_host):
+                saved_host = ""
+                saved_port = int(clean_port)
+                eff_mode = "builtin"
+            else:
+                saved_host = clean_host
+                saved_port = int(clean_port)
+
         self._config["ocr"] = {
-            "host": clean_host,
-            "port": int(clean_port),
+            "mode": eff_mode,
+            "host": saved_host,
+            "port": int(saved_port),
             "autoIndex": bool(auto_index),
         }
         self._persist_config()
@@ -1158,6 +787,7 @@ class VaultManager:
                 host=ocr_in.get("host", ocr_in.get("endpoint", cur["host"])),
                 port=ocr_in.get("port", cur["port"]),
                 auto_index=ocr_in.get("autoIndex", cur["autoIndex"]),
+                mode=ocr_in.get("mode", ""),
             )
         else:
             self._persist_config()
@@ -1205,7 +835,6 @@ class VaultManager:
                 continue
             items.append(public_summary(entry))
 
-        # Stable sort: updatedAt desc -> sortOrder asc -> pinned first
         items.sort(key=lambda x: x.get("updatedAt") or "", reverse=True)
         items.sort(key=self._sort_key)
         return items
@@ -1282,7 +911,7 @@ class VaultManager:
         markdown_text: str = "",
         notebook_id: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Import a Markdown document into an encrypted RunNote text note at top sortOrder."""
+        """Import a Markdown document into a RunNote text note at top sortOrder."""
         self._require_unlocked()
         md = (markdown_text or "").replace("\r\n", "\n").strip()
         clean_title = (title or "").strip()
@@ -1360,7 +989,6 @@ class VaultManager:
 
         pinned_flag = bool(entry.get("pinned", False))
 
-        # Resolve neighbor entries only within the same pinned group (never cross pinned boundary)
         before_entry = None
         if before_id and before_id != note_id:
             cand = self._index.get(before_id)
@@ -1379,9 +1007,7 @@ class VaultManager:
             hi = float(after_entry.get("sortOrder", 0.0))
             if abs(hi - lo) < SORT_REBALANCE_EPS:
                 need_rebalance = True
-                new_order = (lo + hi) / 2.0
-            else:
-                new_order = (lo + hi) / 2.0
+            new_order = (lo + hi) / 2.0
         elif after_entry is not None:
             new_order = float(after_entry.get("sortOrder", 0.0)) - SORT_STEP
         elif before_entry is not None:
@@ -1600,7 +1226,6 @@ class VaultManager:
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
 
-        # Preserve & advance causal syncMeta
         prev_sync = _normalize_sync_meta(
             note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else (existing_disk or {}).get("syncMeta"),
             existing_disk or clean_note,
@@ -1624,7 +1249,7 @@ class VaultManager:
 
         return now, public_summary(self._index[note_id])
 
-    # ---- Causal Sync Helpers (v1.2 Cross-Platform) ----
+    # ---- Causal Sync Helpers ----
 
     @_synchronized
     def record_note_synced(
@@ -1719,7 +1344,6 @@ class VaultManager:
             ntype = "text"
         inc["type"] = ntype
 
-        # Ensure text notes coming from Android Markdown-only clients render cleanly on Windows
         if ntype == "text":
             content = inc.get("content") if isinstance(inc.get("content"), dict) else {}
             if not content.get("html") and content.get("markdown"):
@@ -1747,7 +1371,6 @@ class VaultManager:
 
         exists_locally = self._note_path(note_id).is_file()
 
-        # Case 1: New note from peer
         if not exists_locally:
             inc["ocrText"] = inc_ocr_text
             created = self._create_note_internal(inc, persist_index=False)
@@ -1778,7 +1401,6 @@ class VaultManager:
                 "summary": public_summary(self._index[created["id"]]),
             }
 
-        # Existing note -> 3-way causal check
         local_note = self.get_note(note_id)
         local_sync = _normalize_sync_meta(local_note.get("syncMeta"), local_note)
         local_hash = compute_note_content_hash(local_note)
@@ -1786,7 +1408,6 @@ class VaultManager:
         last_synced_hash = str(prev_peer.get("lastSyncedHash") or local_sync.get("baseHash") or "")
         peer_last_hash = str(prev_peer.get("peerLastHash") or "")
 
-        # Case 2: Identical content -> idempotent refresh
         if (
             inc_hash == local_hash
             or inc_norm_hash == local_hash
@@ -1809,7 +1430,6 @@ class VaultManager:
             )
             return {"action": "unchanged", "note": self.get_note(note_id), "summary": summary}
 
-        # Determine if clean fast-forward vs true concurrent conflict
         local_clean_since_sync = bool(last_synced_hash and local_hash == last_synced_hash)
         known_clean_bases = {h for h in (local_hash, last_synced_hash, peer_last_hash) if h}
         incoming_extends_local = bool(
@@ -1818,7 +1438,6 @@ class VaultManager:
         is_fast_forward = incoming_extends_local or local_clean_since_sync or (not inc_base and not last_synced_hash)
 
         if is_fast_forward:
-            # Case 3: Clean fast-forward -> snapshot local to history first
             if snapshot_cb is not None:
                 snapshot_cb(note_id, label="同步前")
             else:
@@ -1852,8 +1471,6 @@ class VaultManager:
             )
             return {"action": "updated", "note": self.get_note(note_id), "summary": summary}
 
-        # Case 4: True concurrent conflict -> never lose data!
-        # Snapshot local to history, keep newer on main note, save older as sibling conflict copy.
         if snapshot_cb is not None:
             snapshot_cb(note_id, label="冲突前")
         else:
@@ -1863,7 +1480,6 @@ class VaultManager:
         incoming_wins_main = inc_ts >= local_ts
 
         if incoming_wins_main:
-            # Save local version as sibling conflict copy
             copy_payload = {
                 "type": local_note["type"],
                 "title": f"{local_note.get('title', '未命名笔记')}（冲突副本）",
@@ -1877,7 +1493,6 @@ class VaultManager:
             }
             _, conflict_summary = self.create_note(copy_payload)
 
-            # Apply incoming as main note
             main_note = copy.deepcopy(local_note)
             main_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
             main_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
@@ -1911,7 +1526,6 @@ class VaultManager:
                 "conflictCopy": conflict_summary,
             }
 
-        # Local is newer -> keep local as main note, save incoming as sibling conflict copy
         copy_payload = {
             "type": inc["type"],
             "title": f"{(inc.get('title') or local_note.get('title', '未命名笔记')).strip()}（冲突副本）",
@@ -1929,7 +1543,7 @@ class VaultManager:
             peer_key,
             sender_label,
             sender_platform,
-            synced_hash=inc_hash,  # leaves main note "dirty" since local_hash != inc_hash so user can push local back
+            synced_hash=inc_hash,
             peer_last_hash=inc_hash,
             synced_rev=inc_rev,
         )
@@ -1947,7 +1561,7 @@ class VaultManager:
 
     @_synchronized
     def update_note_ocr_text(self, note_id: str, ocr_text: str, append: bool = True) -> dict[str, Any]:
-        """Persist OCR-extracted text inside encrypted index.enc for instant Ctrl+K search."""
+        """Persist OCR-extracted text inside index.enc for instant Ctrl+K search."""
         self._require_unlocked()
         entry = self._index.get(note_id)
         if entry is None:
@@ -2020,79 +1634,7 @@ class VaultManager:
     @_synchronized
     def search_notes(self, query: str) -> list[dict[str, Any]]:
         self._require_unlocked()
-        q = (query or "").strip().lower()
-        if not q:
-            return [
-                dict(public_summary(e), snippet=e.get("excerpt", ""), matchSource="content")
-                for e in self._sorted_active_entries()[:20]
-            ]
-
-        terms = [t for t in q.split() if t]
-        results: list[tuple[int, dict[str, Any]]] = []
-        for entry in self._index.values():
-            if entry.get("trashed"):
-                continue
-            title = str(entry.get("title", ""))
-            tags = " ".join(entry.get("tags") or [])
-            body = str(entry.get("searchText", ""))
-            ocr = str(entry.get("ocrText", ""))
-            title_l = title.lower()
-            tags_l = tags.lower()
-            body_l = body.lower()
-            ocr_l = ocr.lower()
-
-            haystack = f"{title_l}\n{tags_l}\n{body_l}\n{ocr_l}"
-            if not all(term in haystack for term in terms):
-                continue
-
-            score = 0
-            in_title = any(term in title_l for term in terms)
-            in_tags = any(term in tags_l for term in terms)
-            in_body = any(term in body_l for term in terms)
-            in_ocr = any(term in ocr_l for term in terms)
-
-            for term in terms:
-                if term in title_l:
-                    score += 10
-                if term in tags_l:
-                    score += 5
-                if term in body_l:
-                    score += 2
-                if term in ocr_l:
-                    score += 2
-
-            first_term = terms[0]
-            snippet = entry.get("excerpt", "")
-            if in_ocr and not (in_title or in_tags or in_body):
-                match_source = "ocr"
-                pos = ocr_l.find(first_term)
-                if pos >= 0:
-                    start = max(0, pos - 20)
-                    end = min(len(ocr), pos + len(first_term) + 60)
-                    prefix = "…" if start > 0 else ""
-                    suffix = "…" if end < len(ocr) else ""
-                    snippet = f"{prefix}{ocr[start:end]}{suffix}"
-            elif in_title:
-                match_source = "title"
-            elif in_tags:
-                match_source = "tag"
-            else:
-                match_source = "content"
-                pos = body_l.find(first_term)
-                if pos >= 0:
-                    start = max(0, pos - 24)
-                    end = min(len(body), pos + len(first_term) + 64)
-                    prefix = "…" if start > 0 else ""
-                    suffix = "…" if end < len(body) else ""
-                    snippet = f"{prefix}{body[start:end]}{suffix}"
-
-            item = public_summary(entry)
-            item["snippet"] = snippet
-            item["matchSource"] = match_source
-            results.append((score, item))
-
-        results.sort(key=lambda pair: (pair[0], pair[1].get("updatedAt") or ""), reverse=True)
-        return [item for _, item in results[:50]]
+        return rank_note_search_results(self._index.values(), self._sorted_active_entries(), query)
 
     def _sorted_active_entries(self) -> list[dict[str, Any]]:
         active = [e for e in self._index.values() if not e.get("trashed")]
@@ -2100,7 +1642,7 @@ class VaultManager:
         active.sort(key=self._sort_key)
         return active
 
-    # ---- Encrypted Sync State (synctool) ----
+    # ---- Sync State ----
 
     @_synchronized
     def save_sync_state(self, blob: bytes) -> None:
@@ -2120,59 +1662,17 @@ class VaultManager:
             file_id="sync_state",
         )
 
-    # ---- Encrypted Assets & Orphan GC ----
+    # ---- Assets & Orphan GC ----
 
     @_synchronized
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
         dek = self._require_unlocked()
-        detected_mime = mime or "image/png"
-        b64_part = (data_url or "").strip()
-        if not b64_part:
-            raise ValueError("图片数据为空")
-        if b64_part.startswith("data:"):
-            header, sep, b64_part = b64_part.partition(",")
-            if not sep:
-                raise ValueError("图片数据格式无效")
-            if ";base64" in header:
-                detected_mime = header[5:].split(";")[0] or detected_mime
-        try:
-            raw_bytes = base64.b64decode(b64_part, validate=False)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("图片数据格式无效") from exc
-        if not raw_bytes:
-            raise ValueError("图片数据为空")
-        asset_id = hashlib.sha256(raw_bytes).hexdigest()
-        asset_path = self.assets_dir / f"{asset_id}.rna"
-        if not asset_path.is_file():
-            meta_prefix = json.dumps({"mime": detected_mime}, separators=(",", ":")).encode("utf-8")
-            payload = len(meta_prefix).to_bytes(4, "big") + meta_prefix + raw_bytes
-            blob = encrypt_envelope(payload, dek, kind=KIND_ASSET, file_id=asset_id, compress=False)
-            atomic_write_bytes(asset_path, blob)
-        return asset_id, detected_mime
+        return save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime)
 
     @_synchronized
     def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
         dek = self._require_unlocked()
-        if not re.match(r"^[a-f0-9]{64}$", asset_id):
-            raise ValueError("无效的资源 ID")
-        asset_path = self.assets_dir / f"{asset_id}.rna"
-        if not asset_path.is_file():
-            raise FileNotFoundError("找不到加密资源")
-        payload = decrypt_envelope(asset_path.read_bytes(), dek, expected_kind=KIND_ASSET, file_id=asset_id)
-        if len(payload) < 4:
-            raise VaultCorruptionError("加密资源头损坏")
-        meta_len = int.from_bytes(payload[:4], "big")
-        if meta_len <= 0 or 4 + meta_len > len(payload):
-            raise VaultCorruptionError("加密资源头损坏")
-        try:
-            meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise VaultCorruptionError("加密资源头损坏") from exc
-        if not isinstance(meta, dict):
-            raise VaultCorruptionError("加密资源头损坏")
-        raw_bytes = payload[4 + meta_len :]
-        mime = str(meta.get("mime") or "image/png")
-        return raw_bytes, mime
+        return read_encrypted_asset_file(self.assets_dir, dek, asset_id)
 
     def get_asset(self, asset_id: str) -> tuple[str, str]:
         raw_bytes, mime = self.get_asset_bytes(asset_id)
@@ -2181,146 +1681,18 @@ class VaultManager:
 
     @_synchronized
     def prune_orphan_assets(self) -> int:
-        """Safely delete `.rna` assets unreferenced by ANY note (incl. trashed) or history snapshot."""
         dek = self._require_unlocked()
-        if not self.assets_dir.is_dir():
-            return 0
-
-        asset_files = {
-            p.stem: p
-            for p in self.assets_dir.glob("*.rna")
-            if re.match(r"^[a-f0-9]{64}$", p.stem)
-        }
-        if not asset_files:
-            return 0
-
-        known_ids = set(asset_files.keys())
-        referenced: set[str] = set()
-
-        if self.notes_dir.is_dir():
-            for p in self.notes_dir.glob("*.rn"):
-                try:
-                    note = decrypt_json(p.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=p.stem)
-                except VaultCorruptionError:
-                    return 0
-                _collect_asset_hashes(note, known_ids, referenced)
-
-        if self.history_dir.is_dir():
-            for note_dir in self.history_dir.iterdir():
-                if not note_dir.is_dir() or not SAFE_ID_RE.match(note_dir.name):
-                    continue
-                for p in note_dir.glob("*.rnh"):
-                    try:
-                        rec = decrypt_json(
-                            p.read_bytes(),
-                            dek,
-                            expected_kind=KIND_HISTORY,
-                            file_id=f"hist:{note_dir.name}:{p.stem}",
-                        )
-                    except VaultCorruptionError:
-                        return 0
-                    _collect_asset_hashes(rec, known_ids, referenced)
-
-        removed = 0
-        for aid, path in asset_files.items():
-            if aid not in referenced:
-                try:
-                    path.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
-        return removed
+        return prune_orphan_asset_files(self.assets_dir, self.notes_dir, self.history_dir, dek)
 
     @_synchronized
     def export_backup(self, dest_path: str | Path) -> int:
-        """Package already-encrypted vault files into a .rnbak ZIP (zero plaintext)."""
         if not self.exists:
-            raise FileNotFoundError("尚未初始化保险库")
-        dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        count = 0
-        tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(6)}.tmp")
-        try:
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
-                for rel in ("vault.json", "config.enc", "index.enc", "sync_state.enc"):
-                    p = self.data_dir / rel
-                    if p.is_file():
-                        zf.write(p, arcname=rel)
-                        count += 1
-                for folder in ("notes", "assets"):
-                    d = self.data_dir / folder
-                    if d.is_dir():
-                        for f in sorted(d.iterdir()):
-                            if f.is_file() and f.suffix in (".rn", ".rna"):
-                                zf.write(f, arcname=f"{folder}/{f.name}")
-                                count += 1
-                if self.history_dir.is_dir():
-                    for note_dir in sorted(self.history_dir.iterdir()):
-                        if note_dir.is_dir() and SAFE_ID_RE.match(note_dir.name):
-                            for f in sorted(note_dir.glob("*.rnh")):
-                                zf.write(f, arcname=f"history/{note_dir.name}/{f.name}")
-                                count += 1
-            os.replace(tmp, dest)
-        except Exception:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-            raise
-        return count
+            raise FileNotFoundError("尚未初始化数据目录")
+        return export_vault_archive(self.data_dir, self.history_dir, dest_path)
 
     @_synchronized
     def restore_backup(self, src_path: str | Path) -> dict[str, Any]:
-        """Validate and restore an encrypted .rnbak archive safely (pre-validated before wiping)."""
-        src = Path(src_path)
-        if not src.is_file():
-            raise FileNotFoundError("找不到备份文件")
-
-        staged_files: list[tuple[Path, bytes]] = []
-        data_root = self.data_dir.resolve()
-        try:
-            with zipfile.ZipFile(src, "r") as zf:
-                bad_member = zf.testzip()
-                if bad_member is not None:
-                    raise VaultCorruptionError("备份文件已损坏（校验和异常）")
-                names = zf.namelist()
-                if "vault.json" not in names:
-                    raise VaultCorruptionError("无效的润记备份包（缺少 vault.json）")
-                for name in names:
-                    if "\\" in name or ":" in name:
-                        raise VaultCorruptionError("备份包包含非法路径")
-                    norm = Path(name)
-                    if norm.is_absolute() or ".." in norm.parts:
-                        raise VaultCorruptionError("备份包包含非法路径")
-                try:
-                    manifest = json.loads(zf.read("vault.json").decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise VaultCorruptionError("备份包 vault.json 结构无效") from exc
-                if not isinstance(manifest, dict) or "vaultId" not in manifest or "wrappedDek" not in manifest:
-                    raise VaultCorruptionError("备份包 vault.json 结构无效")
-
-                # Pre-read and validate every allowed entry BEFORE touching live vault files
-                for name in names:
-                    parts = Path(name).parts
-                    allowed = (
-                        name in ("vault.json", "config.enc", "index.enc", "sync_state.enc")
-                        or (len(parts) == 2 and parts[0] == "notes" and parts[1].endswith(".rn"))
-                        or (len(parts) == 2 and parts[0] == "assets" and parts[1].endswith(".rna"))
-                        or (
-                            len(parts) == 3
-                            and parts[0] == "history"
-                            and SAFE_ID_RE.match(parts[1])
-                            and parts[2].endswith(".rnh")
-                        )
-                    )
-                    if not allowed:
-                        continue
-                    target = (self.data_dir / name).resolve()
-                    if data_root not in target.parents:
-                        raise VaultCorruptionError("备份包包含越界路径")
-                    staged_files.append((target, zf.read(name)))
-        except VaultCorruptionError:
-            raise
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
-            raise VaultCorruptionError("备份文件已损坏或格式无效") from exc
+        staged_files = validate_and_stage_restore_archive(self.data_dir, src_path)
 
         self._ensure_dirs()
         if self.exists:
