@@ -1,0 +1,837 @@
+"""Stateless Markdown/HTML conversion, note search ranking, and backup archive helpers for RunNote."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import sys
+import urllib.parse
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .crypto import (
+    KIND_ASSET,
+    KIND_NOTE,
+    VaultCorruptionError,
+    atomic_write_bytes,
+    decrypt_envelope,
+    decrypt_json,
+    encrypt_envelope,
+)
+from .templates import DEFAULT_NOTEBOOKS
+
+KIND_HISTORY = 5
+KIND_SYNC_STATE = 6
+
+DEFAULT_OCR_PORT = 18620
+SORT_STEP = 1000.0
+SORT_REBALANCE_EPS = 1e-4
+
+VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology"}
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"\s+")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def resolve_app_dir() -> Path:
+    """Return the portable program directory (beside exe when frozen, else project root)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
+    """Resolve the sibling RunNoteConfig directory (never %AppData%)."""
+    if custom_dir:
+        return Path(custom_dir).resolve()
+    env_dir = os.environ.get("RUNNOTE_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return resolve_app_dir() / "RunNoteConfig"
+
+
+def _parse_host_port_fallback(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
+    """Normalize host + port (also accepts 'ip:port' or 'http://ip:port/v1/ocr')."""
+    raw = str(host_or_url or "").strip()
+    parsed_port = DEFAULT_OCR_PORT
+    if port not in (None, "", 0, "0"):
+        try:
+            parsed_port = int(port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("端口无效") from exc
+        if not (1 <= parsed_port <= 65535):
+            raise ValueError("端口无效")
+
+    if not raw:
+        return "", parsed_port
+
+    candidate = raw if "://" in raw else f"http://{raw}"
+    split = urllib.parse.urlsplit(candidate)
+    hostname = (split.hostname or "").strip()
+    if not hostname:
+        raise ValueError("服务地址无效")
+    try:
+        url_port = split.port
+    except ValueError as exc:
+        raise ValueError("端口无效") from exc
+    if url_port is not None:
+        parsed_port = url_port
+    elif split.scheme.lower() == "https" and port in (None, "", 0, "0"):
+        parsed_port = 443
+    return hostname, parsed_port
+
+
+def normalize_ocr_host_port(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
+    """Delegate to runnote.ocr_client.parse_ocr_endpoint when available, else fallback."""
+    raw = str(host_or_url or "").strip()
+    if not raw:
+        _, clean_port = _parse_host_port_fallback("", port)
+        return "", clean_port
+    try:
+        from . import ocr_client
+
+        if hasattr(ocr_client, "parse_ocr_endpoint"):
+            parsed = ocr_client.parse_ocr_endpoint(raw, port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT)
+            return str(parsed.host), int(parsed.port)
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return _parse_host_port_fallback(raw, port)
+
+
+def _strip_html(markup: str) -> str:
+    text = TAG_RE.sub(" ", markup or "")
+    text = html.unescape(text)
+    return WS_RE.sub(" ", text).strip()
+
+
+def compute_note_content_hash(note: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 content hash for causal 3-way sync & history deduplication."""
+    payload = json.dumps(
+        {
+            "type": note.get("type", "text"),
+            "title": (note.get("title") or "").strip(),
+            "tags": sorted(str(t).strip() for t in (note.get("tags") or []) if str(t).strip()),
+            "content": note.get("content"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _content_fingerprint(note: dict[str, Any]) -> str:
+    return compute_note_content_hash(note)
+
+
+def default_sync_meta(note: dict[str, Any]) -> dict[str, Any]:
+    chash = compute_note_content_hash(note)
+    return {
+        "rev": 1,
+        "contentHash": chash,
+        "baseHash": "",
+        "lastModifiedBy": "",
+        "ocrAssetIds": [],
+        "peers": {},
+    }
+
+
+def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
+    chash = compute_note_content_hash(note)
+    if not isinstance(raw_meta, dict):
+        return default_sync_meta(note)
+    peers_in = raw_meta.get("peers") if isinstance(raw_meta.get("peers"), dict) else {}
+    clean_peers: dict[str, dict[str, Any]] = {}
+    for pid, pinfo in peers_in.items():
+        if not pid or not isinstance(pinfo, dict):
+            continue
+        clean_peers[str(pid)] = {
+            "label": str(pinfo.get("label") or "已配对设备"),
+            "platform": str(pinfo.get("platform") or ""),
+            "lastSyncedRev": int(pinfo.get("lastSyncedRev") or 0),
+            "lastSyncedHash": str(pinfo.get("lastSyncedHash") or ""),
+            "peerLastHash": str(pinfo.get("peerLastHash") or ""),
+            "lastSyncedAt": str(pinfo.get("lastSyncedAt") or ""),
+            "autoPush": bool(pinfo.get("autoPush", False)),
+        }
+    ocr_aids = [
+        str(a).strip().lower()
+        for a in (raw_meta.get("ocrAssetIds") or [])
+        if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
+    ]
+    dedup_aids = list(dict.fromkeys(ocr_aids))
+    return {
+        "rev": max(1, int(raw_meta.get("rev") or 1)),
+        "contentHash": str(raw_meta.get("contentHash") or chash),
+        "baseHash": str(raw_meta.get("baseHash") or ""),
+        "lastModifiedBy": str(raw_meta.get("lastModifiedBy") or ""),
+        "ocrAssetIds": dedup_aids,
+        "peers": clean_peers,
+    }
+
+
+def summarize_sync_meta(sync_meta: dict[str, Any]) -> tuple[str, list[dict[str, Any]], bool]:
+    peers = sync_meta.get("peers") if isinstance(sync_meta.get("peers"), dict) else {}
+    if not peers:
+        return "none", [], False
+    chash = str(sync_meta.get("contentHash") or "")
+    peer_list: list[dict[str, Any]] = []
+    all_synced = True
+    any_autopush = False
+    for pid, info in peers.items():
+        if not isinstance(info, dict):
+            continue
+        p_hash = str(info.get("lastSyncedHash") or "")
+        if not chash or p_hash != chash:
+            all_synced = False
+        ap = bool(info.get("autoPush", False))
+        if ap:
+            any_autopush = True
+        peer_list.append(
+            {
+                "deviceId": pid,
+                "label": str(info.get("label") or "已配对设备"),
+                "platform": str(info.get("platform") or ""),
+                "lastSyncedRev": int(info.get("lastSyncedRev") or 0),
+                "lastSyncedHash": p_hash,
+                "lastSyncedAt": str(info.get("lastSyncedAt") or ""),
+                "autoPush": ap,
+            }
+        )
+    peer_list.sort(key=lambda x: x.get("lastSyncedAt") or "", reverse=True)
+    badge = "synced" if all_synced else "dirty"
+    return badge, peer_list, any_autopush
+
+
+def markdown_to_html(md_text: str) -> str:
+    """Convert clean Markdown to sanitized RunNote text-editor HTML."""
+    lines = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    in_code = False
+    code_lines: list[str] = []
+    list_mode: str | None = None  # "ul" | "ol" | "checklist"
+
+    def _close_list():
+        nonlocal list_mode
+        if list_mode == "ol":
+            out.append("</ol>")
+        elif list_mode in ("ul", "checklist"):
+            out.append("</ul>")
+        list_mode = None
+
+    def _inline(text: str) -> str:
+        esc = html.escape(text)
+        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
+        esc = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", esc)
+        esc = re.sub(r"==([^=]+)==", r"<mark>\1</mark>", esc)
+        return esc
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            _close_list()
+            if in_code:
+                out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
+                code_lines = []
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_lines.append(raw_line)
+            continue
+        if not stripped:
+            _close_list()
+            continue
+
+        m_h = re.match(r"^(#{1,3})\s+(.*)$", stripped)
+        if m_h:
+            _close_list()
+            lvl = len(m_h.group(1))
+            out.append(f"<h{lvl}>{_inline(m_h.group(2).strip())}</h{lvl}>")
+            continue
+
+        m_chk = re.match(r"^[-*]\s+\[([ xX])\]\s*(.*)$", stripped)
+        if m_chk:
+            if list_mode != "checklist":
+                _close_list()
+                out.append('<ul class="checklist">')
+                list_mode = "checklist"
+            checked = "true" if m_chk.group(1).lower() == "x" else "false"
+            out.append(f'<li data-checked="{checked}">{_inline(m_chk.group(2).strip())}</li>')
+            continue
+
+        m_ul = re.match(r"^[-*+]\s+(.*)$", stripped)
+        if m_ul:
+            if list_mode != "ul":
+                _close_list()
+                out.append("<ul>")
+                list_mode = "ul"
+            out.append(f"<li>{_inline(m_ul.group(1).strip())}</li>")
+            continue
+
+        m_ol = re.match(r"^\d+\.\s+(.*)$", stripped)
+        if m_ol:
+            if list_mode != "ol":
+                _close_list()
+                out.append("<ol>")
+                list_mode = "ol"
+            out.append(f"<li>{_inline(m_ol.group(1).strip())}</li>")
+            continue
+
+        m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
+        if m_img:
+            _close_list()
+            alt_esc = html.escape(m_img.group(1), quote=True)
+            aid = m_img.group(2).lower()
+            out.append(
+                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="100">'
+                f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
+            )
+            continue
+
+        if stripped.startswith(">"):
+            _close_list()
+            out.append(f"<blockquote>{_inline(stripped.lstrip('>').strip())}</blockquote>")
+            continue
+
+        _close_list()
+        out.append(f"<p>{_inline(stripped)}</p>")
+
+    if in_code:
+        out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
+    _close_list()
+    return "".join(out) or "<p></p>"
+
+
+def _inline_html_to_md(fragment: str) -> str:
+    s = fragment
+    s = re.sub(r"<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>", r"**\1**", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<(?:em|i)[^>]*>(.*?)</(?:em|i)>", r"*\1*", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<code[^>]*>(.*?)</code>", r"`\1`", s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<mark[^>]*>(.*?)</mark>", r"==\1==", s, flags=re.IGNORECASE | re.DOTALL)
+    return html.unescape(TAG_RE.sub("", s)).strip()
+
+
+def html_to_markdown(html_text: str) -> str:
+    """Convert RunNote text-editor HTML into clean canonical Markdown for cross-platform sync."""
+    if not html_text:
+        return ""
+    s = html_text.replace("\r\n", "\n")
+
+    def _code_block(m: re.Match) -> str:
+        inner = html.unescape(TAG_RE.sub("", m.group(1)))
+        return f"\n```\n{inner}\n```\n"
+
+    s = re.sub(r"<pre[^>]*><code[^>]*>(.*?)</code></pre>", _code_block, s, flags=re.IGNORECASE | re.DOTALL)
+    for lvl in (1, 2, 3):
+        prefix = "#" * lvl
+        s = re.sub(
+            rf"<h{lvl}[^>]*>(.*?)</h{lvl}>",
+            lambda m, p=prefix: f"\n{p} {_strip_html(m.group(1))}\n",
+            s,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    s = re.sub(
+        r"<blockquote[^>]*>(.*?)</blockquote>",
+        lambda m: "\n> " + _strip_html(m.group(1)) + "\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<li[^>]*data-checked=["\']true["\'][^>]*>(.*?)</li>',
+        lambda m: f"\n- [x] {_inline_html_to_md(m.group(1))}",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<li[^>]*data-checked=["\']false["\'][^>]*>(.*?)</li>',
+        lambda m: f"\n- [ ] {_inline_html_to_md(m.group(1))}",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r"<li[^>]*>(.*?)</li>",
+        lambda m: f"\n- {_inline_html_to_md(m.group(1))}",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
+        r"\n![image](asset://\1)\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<img[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*/?>',
+        r"\n![image](asset://\1)\n",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"<p[^>]*>(.*?)</p>",
+        lambda m: "\n" + _inline_html_to_md(m.group(1)) + "\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
+    s = TAG_RE.sub("", s)
+    s = html.unescape(s)
+    lines = [ln.rstrip() for ln in s.splitlines()]
+    cleaned: list[str] = []
+    blanks = 0
+    for ln in lines:
+        if not ln.strip():
+            blanks += 1
+            if blanks <= 1 and cleaned:
+                cleaned.append("")
+        else:
+            blanks = 0
+            cleaned.append(ln)
+    return "\n".join(cleaned).strip()
+
+
+def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> None:
+    if isinstance(obj, str):
+        if len(obj) == 64 and obj in known_ids:
+            found.add(obj)
+        elif len(obj) >= 64:
+            for m in ASSET_HEX_RE.findall(obj):
+                if m in known_ids:
+                    found.add(m)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_asset_hashes(v, known_ids, found)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_asset_hashes(item, known_ids, found)
+
+
+def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
+    """Extract normalized plaintext for encrypted index search + concise card excerpt."""
+    ntype = note.get("type", "text")
+    content = note.get("content") or {}
+    parts: list[str] = []
+    excerpt = ""
+
+    if ntype == "text":
+        plain = _strip_html(content.get("html", "")) or str(content.get("markdown") or "").strip()
+        parts.append(plain)
+        for emb in content.get("embeds") or []:
+            if emb.get("title"):
+                parts.append(str(emb["title"]))
+        excerpt = plain[:96]
+    elif ntype == "mindmap":
+        nodes = content.get("nodes") or {}
+        labels = [str(n.get("text", "")).strip() for n in nodes.values() if n.get("text")]
+        parts.extend(labels)
+        excerpt = " · ".join(labels[:5])[:96]
+    elif ntype == "topology":
+        groups = content.get("groups") or []
+        nodes = content.get("nodes") or []
+        links = content.get("links") or []
+        for g in groups:
+            for k in ("title", "subnet"):
+                if g.get(k):
+                    parts.append(str(g[k]))
+        device_names: list[str] = []
+        for n in nodes:
+            name = str(n.get("name", "")).strip()
+            if name:
+                device_names.append(name)
+            for k in ("name", "ip", "mac", "role", "notes", "deviceType"):
+                if n.get(k):
+                    parts.append(str(n[k]))
+        for lnk in links:
+            for k in ("label", "vlan", "bandwidth"):
+                if lnk.get(k):
+                    parts.append(str(lnk[k]))
+        excerpt = (
+            f"{len(nodes)} 台设备 · " + " / ".join(device_names[:4])
+            if nodes
+            else "空白网络拓扑"
+        )[:96]
+    elif ntype == "sketch":
+        shapes = content.get("shapes") or []
+        strokes = content.get("strokes") or []
+        texts = [str(s.get("text", "")).strip() for s in shapes if s.get("kind") == "text" and s.get("text")]
+        parts.extend(texts)
+        if texts:
+            excerpt = " · ".join(texts[:4])[:96]
+        else:
+            excerpt = f"{len(strokes)} 笔手绘 · {len(shapes)} 个图形" if (strokes or shapes) else "空白涂鸦画板"
+
+    search_text = WS_RE.sub(" ", " ".join(p for p in parts if p)).strip()[:4000]
+    return search_text, excerpt
+
+
+def make_index_entry(
+    note: dict[str, Any],
+    *,
+    prev_ocr_text: str = "",
+    fallback_sort_order: float | None = None,
+) -> dict[str, Any]:
+    search_text, excerpt = extract_search_and_excerpt(note)
+    sync_meta = _normalize_sync_meta(note.get("syncMeta"), note)
+    badge, peers_list, auto_push = summarize_sync_meta(sync_meta)
+    sort_val = note.get("sortOrder")
+    if sort_val is None:
+        sort_val = fallback_sort_order if fallback_sort_order is not None else 0.0
+    return {
+        "id": note["id"],
+        "type": note.get("type", "text"),
+        "title": note.get("title", "未命名笔记"),
+        "notebookId": note.get("notebookId"),
+        "tags": list(note.get("tags") or []),
+        "pinned": bool(note.get("pinned", False)),
+        "favorite": bool(note.get("favorite", False)),
+        "trashed": bool(note.get("trashed", False)),
+        "createdAt": note.get("createdAt") or utc_now_iso(),
+        "updatedAt": note.get("updatedAt") or utc_now_iso(),
+        "sortOrder": float(sort_val),
+        "rev": int(sync_meta["rev"]),
+        "syncBadge": badge,
+        "syncedPeers": peers_list,
+        "autoPush": auto_push,
+        "excerpt": excerpt,
+        "searchText": search_text,
+        "ocrText": (prev_ocr_text or "")[:4000],
+    }
+
+
+def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": entry["id"],
+        "type": entry["type"],
+        "title": entry["title"],
+        "notebookId": entry.get("notebookId"),
+        "tags": list(entry.get("tags") or []),
+        "pinned": bool(entry.get("pinned", False)),
+        "favorite": bool(entry.get("favorite", False)),
+        "trashed": bool(entry.get("trashed", False)),
+        "createdAt": entry.get("createdAt"),
+        "updatedAt": entry.get("updatedAt"),
+        "sortOrder": float(entry.get("sortOrder", 0.0)),
+        "rev": int(entry.get("rev", 1)),
+        "syncBadge": str(entry.get("syncBadge") or "none"),
+        "syncedPeers": list(entry.get("syncedPeers") or []),
+        "autoPush": bool(entry.get("autoPush", False)),
+        "excerpt": entry.get("excerpt", ""),
+    }
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "theme": "light",
+        "idleLockMin": 0,
+        "sidebarCollapsed": False,
+        "notebooks": copy.deepcopy(DEFAULT_NOTEBOOKS),
+        "lastNoteId": None,
+        "minimizeToTray": False,
+        "quickCaptureHotkey": "Ctrl+Alt+N",
+        "windowWidth": 1280,
+        "windowHeight": 820,
+        "ocr": {
+            "mode": "builtin",
+            "host": "",
+            "port": DEFAULT_OCR_PORT,
+            "autoIndex": True,
+        },
+    }
+
+
+def rank_note_search_results(
+    index_values: Any,
+    sorted_active: list[dict[str, Any]],
+    query: str,
+) -> list[dict[str, Any]]:
+    """Score and snippet-extract notes across title, tags, body, and OCR text."""
+    q = (query or "").strip().lower()
+    if not q:
+        return [
+            dict(public_summary(e), snippet=e.get("excerpt", ""), matchSource="content")
+            for e in sorted_active[:20]
+        ]
+
+    terms = [t for t in q.split() if t]
+    results: list[tuple[int, dict[str, Any]]] = []
+    for entry in index_values:
+        if entry.get("trashed"):
+            continue
+        title = str(entry.get("title", ""))
+        tags = " ".join(entry.get("tags") or [])
+        body = str(entry.get("searchText", ""))
+        ocr = str(entry.get("ocrText", ""))
+        title_l = title.lower()
+        tags_l = tags.lower()
+        body_l = body.lower()
+        ocr_l = ocr.lower()
+
+        haystack = f"{title_l}\n{tags_l}\n{body_l}\n{ocr_l}"
+        if not all(term in haystack for term in terms):
+            continue
+
+        score = 0
+        in_title = any(term in title_l for term in terms)
+        in_tags = any(term in tags_l for term in terms)
+        in_body = any(term in body_l for term in terms)
+        in_ocr = any(term in ocr_l for term in terms)
+
+        for term in terms:
+            if term in title_l:
+                score += 10
+            if term in tags_l:
+                score += 5
+            if term in body_l:
+                score += 2
+            if term in ocr_l:
+                score += 2
+
+        first_term = terms[0]
+        snippet = entry.get("excerpt", "")
+        if in_ocr and not (in_title or in_tags or in_body):
+            match_source = "ocr"
+            pos = ocr_l.find(first_term)
+            if pos >= 0:
+                start = max(0, pos - 20)
+                end = min(len(ocr), pos + len(first_term) + 60)
+                prefix = "…" if start > 0 else ""
+                suffix = "…" if end < len(ocr) else ""
+                snippet = f"{prefix}{ocr[start:end]}{suffix}"
+        elif in_title:
+            match_source = "title"
+        elif in_tags:
+            match_source = "tag"
+        else:
+            match_source = "content"
+            pos = body_l.find(first_term)
+            if pos >= 0:
+                start = max(0, pos - 24)
+                end = min(len(body), pos + len(first_term) + 64)
+                prefix = "…" if start > 0 else ""
+                suffix = "…" if end < len(body) else ""
+                snippet = f"{prefix}{body[start:end]}{suffix}"
+
+        item = public_summary(entry)
+        item["snippet"] = snippet
+        item["matchSource"] = match_source
+        results.append((score, item))
+
+    results.sort(key=lambda pair: (pair[0], pair[1].get("updatedAt") or ""), reverse=True)
+    return [item for _, item in results[:50]]
+
+
+def export_vault_archive(data_dir: Path, history_dir: Path, dest_path: str | Path) -> int:
+    """Package already-encrypted vault files into a .rnbak ZIP (zero plaintext)."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
+            for rel in ("vault.json", "config.enc", "index.enc", "sync_state.enc"):
+                p = data_dir / rel
+                if p.is_file():
+                    zf.write(p, arcname=rel)
+                    count += 1
+            for folder in ("notes", "assets"):
+                d = data_dir / folder
+                if d.is_dir():
+                    for f in sorted(d.iterdir()):
+                        if f.is_file() and f.suffix in (".rn", ".rna"):
+                            zf.write(f, arcname=f"{folder}/{f.name}")
+                            count += 1
+            if history_dir.is_dir():
+                for note_dir in sorted(history_dir.iterdir()):
+                    if note_dir.is_dir() and SAFE_ID_RE.match(note_dir.name):
+                        for f in sorted(note_dir.glob("*.rnh")):
+                            zf.write(f, arcname=f"history/{note_dir.name}/{f.name}")
+                            count += 1
+        os.replace(tmp, dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return count
+
+
+def validate_and_stage_restore_archive(data_dir: Path, src_path: str | Path) -> list[tuple[Path, bytes]]:
+    """Validate an encrypted .rnbak archive and stage `(target_path, bytes)` before touching live files."""
+    src = Path(src_path)
+    if not src.is_file():
+        raise FileNotFoundError("找不到备份文件")
+
+    staged_files: list[tuple[Path, bytes]] = []
+    data_root = data_dir.resolve()
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise VaultCorruptionError("备份文件已损坏")
+            names = zf.namelist()
+            if "vault.json" not in names:
+                raise VaultCorruptionError("无效的备份包")
+            for name in names:
+                if "\\" in name or ":" in name:
+                    raise VaultCorruptionError("备份包包含非法路径")
+                norm = Path(name)
+                if norm.is_absolute() or ".." in norm.parts:
+                    raise VaultCorruptionError("备份包包含非法路径")
+            try:
+                manifest = json.loads(zf.read("vault.json").decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise VaultCorruptionError("备份包清单结构无效") from exc
+            if not isinstance(manifest, dict) or "vaultId" not in manifest or "wrappedDek" not in manifest:
+                raise VaultCorruptionError("备份包清单结构无效")
+
+            for name in names:
+                parts = Path(name).parts
+                allowed = (
+                    name in ("vault.json", "config.enc", "index.enc", "sync_state.enc")
+                    or (len(parts) == 2 and parts[0] == "notes" and parts[1].endswith(".rn"))
+                    or (len(parts) == 2 and parts[0] == "assets" and parts[1].endswith(".rna"))
+                    or (
+                        len(parts) == 3
+                        and parts[0] == "history"
+                        and SAFE_ID_RE.match(parts[1])
+                        and parts[2].endswith(".rnh")
+                    )
+                )
+                if not allowed:
+                    continue
+                target = (data_dir / name).resolve()
+                if data_root not in target.parents:
+                    raise VaultCorruptionError("备份包包含越界路径")
+                staged_files.append((target, zf.read(name)))
+    except VaultCorruptionError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
+        raise VaultCorruptionError("备份文件已损坏或格式无效") from exc
+
+    return staged_files
+
+
+def save_encrypted_asset_file(
+    assets_dir: Path,
+    dek: bytes,
+    data_url: str,
+    mime: str = "image/png",
+) -> tuple[str, str]:
+    detected_mime = mime or "image/png"
+    b64_part = (data_url or "").strip()
+    if not b64_part:
+        raise ValueError("图片数据为空")
+    if b64_part.startswith("data:"):
+        header, sep, b64_part = b64_part.partition(",")
+        if not sep:
+            raise ValueError("图片数据格式无效")
+        if ";base64" in header:
+            detected_mime = header[5:].split(";")[0] or detected_mime
+    try:
+        raw_bytes = base64.b64decode(b64_part, validate=False)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("图片数据格式无效") from exc
+    if not raw_bytes:
+        raise ValueError("图片数据为空")
+    asset_id = hashlib.sha256(raw_bytes).hexdigest()
+    asset_path = assets_dir / f"{asset_id}.rna"
+    if not asset_path.is_file():
+        meta_prefix = json.dumps({"mime": detected_mime}, separators=(",", ":")).encode("utf-8")
+        payload = len(meta_prefix).to_bytes(4, "big") + meta_prefix + raw_bytes
+        blob = encrypt_envelope(payload, dek, kind=KIND_ASSET, file_id=asset_id, compress=False)
+        atomic_write_bytes(asset_path, blob)
+    return asset_id, detected_mime
+
+
+def read_encrypted_asset_file(assets_dir: Path, dek: bytes, asset_id: str) -> tuple[bytes, str]:
+    if not re.match(r"^[a-f0-9]{64}$", asset_id):
+        raise ValueError("无效的资源 ID")
+    asset_path = assets_dir / f"{asset_id}.rna"
+    if not asset_path.is_file():
+        raise FileNotFoundError("找不到图片资源")
+    payload = decrypt_envelope(asset_path.read_bytes(), dek, expected_kind=KIND_ASSET, file_id=asset_id)
+    if len(payload) < 4:
+        raise VaultCorruptionError("资源数据已损坏")
+    meta_len = int.from_bytes(payload[:4], "big")
+    if meta_len <= 0 or 4 + meta_len > len(payload):
+        raise VaultCorruptionError("资源数据已损坏")
+    try:
+        meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VaultCorruptionError("资源数据已损坏") from exc
+    if not isinstance(meta, dict):
+        raise VaultCorruptionError("资源数据已损坏")
+    raw_bytes = payload[4 + meta_len :]
+    mime = str(meta.get("mime") or "image/png")
+    return raw_bytes, mime
+
+
+def prune_orphan_asset_files(
+    assets_dir: Path,
+    notes_dir: Path,
+    history_dir: Path,
+    dek: bytes,
+) -> int:
+    if not assets_dir.is_dir():
+        return 0
+    asset_files = {
+        p.stem: p
+        for p in assets_dir.glob("*.rna")
+        if re.match(r"^[a-f0-9]{64}$", p.stem)
+    }
+    if not asset_files:
+        return 0
+
+    known_ids = set(asset_files.keys())
+    referenced: set[str] = set()
+
+    if notes_dir.is_dir():
+        for p in notes_dir.glob("*.rn"):
+            try:
+                note = decrypt_json(p.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=p.stem)
+            except VaultCorruptionError:
+                return 0
+            _collect_asset_hashes(note, known_ids, referenced)
+
+    if history_dir.is_dir():
+        for note_dir in history_dir.iterdir():
+            if not note_dir.is_dir() or not SAFE_ID_RE.match(note_dir.name):
+                continue
+            for p in note_dir.glob("*.rnh"):
+                try:
+                    rec = decrypt_json(
+                        p.read_bytes(),
+                        dek,
+                        expected_kind=KIND_HISTORY,
+                        file_id=f"hist:{note_dir.name}:{p.stem}",
+                    )
+                except VaultCorruptionError:
+                    return 0
+                _collect_asset_hashes(rec, known_ids, referenced)
+
+    removed = 0
+    for aid, path in asset_files.items():
+        if aid not in referenced:
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
