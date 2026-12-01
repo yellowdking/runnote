@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sys
+import unicodedata
 import urllib.parse
 import zipfile
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from .crypto import (
     decrypt_envelope,
     decrypt_json,
     encrypt_envelope,
+    encrypt_json,
 )
 from .templates import DEFAULT_NOTEBOOKS
 
@@ -55,12 +57,14 @@ def resolve_app_dir() -> Path:
 
 
 def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
-    """Resolve the sibling RunNoteConfig directory (never %AppData%)."""
+    """Resolve portable RunNoteConfig (Windows/Linux) or ~/Library/Application Support/RunNote (macOS)."""
     if custom_dir:
         return Path(custom_dir).resolve()
     env_dir = os.environ.get("RUNNOTE_DATA_DIR")
     if env_dir:
         return Path(env_dir).resolve()
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "Application Support" / "RunNote").resolve()
     return resolve_app_dir() / "RunNoteConfig"
 
 
@@ -120,20 +124,41 @@ def _strip_html(markup: str) -> str:
     return WS_RE.sub(" ", text).strip()
 
 
-def compute_note_content_hash(note: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 content hash for causal 3-way sync & history deduplication."""
-    payload = json.dumps(
-        {
-            "type": note.get("type", "text"),
-            "title": (note.get("title") or "").strip(),
-            "tags": sorted(str(t).strip() for t in (note.get("tags") or []) if str(t).strip()),
-            "content": note.get("content"),
-        },
+def _nfc_normalize(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return unicodedata.normalize("NFC", obj)
+    if isinstance(obj, dict):
+        return {unicodedata.normalize("NFC", str(k)): _nfc_normalize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_nfc_normalize(x) for x in obj]
+    return obj
+
+
+def canonical_json_str(obj: Any) -> str:
+    """Serialize `obj` to canonical UTF-8 JSON (NFC normalized, sorted keys, unescaped `/`)."""
+    return json.dumps(
+        _nfc_normalize(obj),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    )
+
+
+def compute_note_content_hash(note: dict[str, Any]) -> str:
+    """Compute canonical NFC SHA-256 content hash for causal 3-way sync & history deduplication."""
+    raw = canonical_json_str(
+        {
+            "type": str(note.get("type") or "text"),
+            "title": (note.get("title") or "").strip(),
+            "tags": sorted(
+                unicodedata.normalize("NFC", str(t).strip())
+                for t in (note.get("tags") or [])
+                if str(t).strip()
+            ),
+            "content": note.get("content"),
+        }
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _content_fingerprint(note: dict[str, Any]) -> str:
@@ -703,8 +728,9 @@ def validate_and_stage_restore_archive(data_dir: Path, src_path: str | Path) -> 
 
             for name in names:
                 parts = Path(name).parts
+                # Never restore sync_state.enc across backups (isolates per-device sync identity & format)
                 allowed = (
-                    name in ("vault.json", "config.enc", "index.enc", "sync_state.enc")
+                    name in ("vault.json", "config.enc", "index.enc")
                     or (len(parts) == 2 and parts[0] == "notes" and parts[1].endswith(".rn"))
                     or (len(parts) == 2 and parts[0] == "assets" and parts[1].endswith(".rna"))
                     or (
@@ -835,3 +861,286 @@ def prune_orphan_asset_files(
             except OSError:
                 pass
     return removed
+
+
+def write_note_history_file(
+    hdir: Path,
+    dek: bytes,
+    note: dict[str, Any],
+    *,
+    label: str = "",
+    auto: bool = True,
+    max_per_note: int = 30,
+) -> tuple[dict[str, Any], str]:
+    hdir.mkdir(parents=True, exist_ok=True)
+    note_id = note["id"]
+    ts_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    version_id = f"{ts_ms}_{secrets.token_hex(4)}"
+    _, excerpt = extract_search_and_excerpt(note)
+    fp = _content_fingerprint(note)
+    record = {
+        "versionId": version_id,
+        "noteId": note_id,
+        "createdAt": utc_now_iso(),
+        "label": (label or "").strip()[:60],
+        "auto": bool(auto),
+        "title": note.get("title", "未命名笔记"),
+        "excerpt": excerpt,
+        "fingerprint": fp,
+        "note": copy.deepcopy(note),
+    }
+    blob = encrypt_json(record, dek, kind=KIND_HISTORY, file_id=f"hist:{note_id}:{version_id}")
+    atomic_write_bytes(hdir / f"{version_id}.rnh", blob)
+    files = sorted(hdir.glob("*.rnh"), key=lambda p: p.name, reverse=True)
+    for old in files[max_per_note:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    summary = {
+        "versionId": record["versionId"],
+        "createdAt": record["createdAt"],
+        "label": record["label"],
+        "auto": record["auto"],
+        "title": record["title"],
+        "excerpt": record["excerpt"],
+    }
+    return summary, fp
+
+
+def list_note_history_files(hdir: Path, dek: bytes, note_id: str) -> list[dict[str, Any]]:
+    if not hdir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for p in sorted(hdir.glob("*.rnh"), key=lambda f: f.name, reverse=True):
+        vid = p.stem
+        try:
+            rec = decrypt_json(p.read_bytes(), dek, expected_kind=KIND_HISTORY, file_id=f"hist:{note_id}:{vid}")
+            items.append(
+                {
+                    "versionId": rec.get("versionId", vid),
+                    "createdAt": rec.get("createdAt", ""),
+                    "label": rec.get("label", ""),
+                    "auto": bool(rec.get("auto", True)),
+                    "title": rec.get("title", ""),
+                    "excerpt": rec.get("excerpt", ""),
+                }
+            )
+        except VaultCorruptionError:
+            continue
+    return items
+
+
+def read_note_history_file(path: Path, dek: bytes, note_id: str, version_id: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError("找不到该历史版本")
+    rec = decrypt_json(path.read_bytes(), dek, expected_kind=KIND_HISTORY, file_id=f"hist:{note_id}:{version_id}")
+    return {
+        "versionId": rec.get("versionId", version_id),
+        "createdAt": rec.get("createdAt", ""),
+        "label": rec.get("label", ""),
+        "auto": bool(rec.get("auto", True)),
+        "title": rec.get("title", ""),
+        "excerpt": rec.get("excerpt", ""),
+        "note": rec.get("note"),
+    }
+
+
+def stage_parcel_files_for_send(
+    vault: Any,
+    note_id: str,
+    *,
+    asset_ids: list[str],
+    mime_to_ext: dict[str, str],
+    origin_device_id: str = "",
+    origin_platform: str = "windows",
+) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
+    import tempfile
+
+    note = vault.get_note(note_id)
+    export_note = json.loads(json.dumps(note, ensure_ascii=False))
+    export_note["schemaVersion"] = 2
+
+    if export_note.get("type") == "text":
+        content = export_note.get("content") if isinstance(export_note.get("content"), dict) else {}
+        if content.get("html") and not content.get("markdown"):
+            content["markdown"] = html_to_markdown(str(content.get("html") or ""))
+        export_note["content"] = content
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_send_{os.getpid()}_"))
+    try:
+        os.chmod(stage_dir, 0o700)
+    except OSError:
+        pass
+
+    note_file = stage_dir / "note.json"
+    note_file.write_text(json.dumps(export_note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    file_specs: list[tuple[Path, str]] = [(note_file, "note")]
+    asset_metas: list[dict[str, str]] = []
+
+    for idx, aid in enumerate(asset_ids):
+        try:
+            data_url, mime = vault.get_asset(aid)
+        except Exception:
+            continue
+        b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
+        raw_bytes = base64.b64decode(b64_part)
+        ext = mime_to_ext.get((mime or "").lower(), ".bin")
+        fname = f"asset_{idx}_{aid[:12]}{ext}"
+        apath = stage_dir / fname
+        apath.write_bytes(raw_bytes)
+        file_specs.append((apath, "asset"))
+        asset_metas.append(
+            {
+                "assetId": aid,
+                "sha256": aid,
+                "mime": mime or "application/octet-stream",
+                "fileName": fname,
+            }
+        )
+
+    ocr_text = ""
+    if hasattr(vault, "get_note_ocr_text"):
+        try:
+            ocr_text = str(vault.get_note_ocr_text(note_id) or "")
+        except Exception:
+            ocr_text = ""
+    elif hasattr(vault, "_index") and isinstance(vault._index, dict):
+        ocr_text = str((vault._index.get(note_id) or {}).get("ocrText") or "")
+
+    sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
+    local_hash = compute_note_content_hash(note)
+    content_hash = compute_note_content_hash(export_note)
+    rev = max(1, int(sync_meta.get("rev") or 1))
+    base_hash = str(sync_meta.get("baseHash") or "")
+    ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
+
+    inline_meta = {
+        "schemaVersion": 2,
+        "format": 2,
+        "noteId": str(note.get("id") or ""),
+        "title": str(note.get("title") or "未命名笔记")[:120],
+        "noteType": str(note.get("type") or "text"),
+        "rev": rev,
+        "contentHash": content_hash,
+        "localContentHash": local_hash,
+        "baseHash": base_hash,
+        "sortOrder": float(note.get("sortOrder", 0.0)),
+        "originDeviceId": origin_device_id,
+        "originPlatform": origin_platform,
+        "updatedAt": str(note.get("updatedAt") or ""),
+        "assetCount": len(asset_metas),
+        "assets": asset_metas,
+        "ocrText": ocr_text[:4000],
+        "ocrAssetIds": ocr_asset_ids,
+    }
+    meta_file = stage_dir / "meta.json"
+    meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return stage_dir, meta_file, file_specs, inline_meta
+
+
+def import_pulled_parcel_into_vault(
+    vault: Any,
+    manifest: Any,
+    files: list[str],
+    *,
+    ext_to_mime: dict[str, str],
+) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict):
+        return []
+    inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
+    blobs_meta = manifest.get("blobs") if isinstance(manifest.get("blobs"), list) else []
+    sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
+
+    mime_by_name: dict[str, str] = {}
+    for am in inline.get("assets") or []:
+        if isinstance(am, dict) and am.get("fileName"):
+            mime_by_name[str(am["fileName"])] = str(am.get("mime") or "application/octet-stream")
+    for bm in blobs_meta:
+        if isinstance(bm, dict) and bm.get("name") and bm.get("mime"):
+            mime_by_name.setdefault(str(bm["name"]), str(bm["mime"]))
+
+    note_payload: dict[str, Any] | None = None
+    asset_files: list[Path] = []
+
+    for fstr in files or []:
+        fpath = Path(fstr)
+        if not fpath.is_file():
+            continue
+        fname = fpath.name
+        if note_payload is None and (fname == "note.json" or (fname.startswith("note_") and fname.endswith(".json"))):
+            try:
+                parsed = json.loads(fpath.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and ("content" in parsed or "title" in parsed):
+                    note_payload = parsed
+                    continue
+            except Exception:
+                pass
+        asset_files.append(fpath)
+
+    for af in asset_files:
+        raw = af.read_bytes()
+        mime = mime_by_name.get(af.name) or ext_to_mime.get(af.suffix.lower(), "application/octet-stream")
+        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+        vault.save_asset(data_url, mime=mime)
+
+    if note_payload is None:
+        if isinstance(inline.get("note"), dict):
+            note_payload = inline["note"]
+        elif isinstance(inline.get("text"), str):
+            text_body = inline["text"]
+            first_line = next((ln.strip() for ln in text_body.splitlines() if ln.strip()), "")
+            title = str(inline.get("title") or first_line[:36] or "同步笔记")
+            escaped_body = html.escape(text_body).replace("\r\n", "\n").replace("\n", "<br>")
+            note_payload = {
+                "type": "text",
+                "title": title,
+                "content": {"html": f"<p>{escaped_body}</p>", "markdown": text_body, "embeds": []},
+            }
+        else:
+            return []
+
+    sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
+    sender_label = str(sender.get("label") or "已配对设备").strip()
+    sender_platform = str(sender.get("platform") or inline.get("originPlatform") or "").strip()
+
+    if hasattr(vault, "apply_incoming_sync_note"):
+        merge_res = vault.apply_incoming_sync_note(
+            note_payload,
+            sender_id=sender_id,
+            sender_label=sender_label,
+            sender_platform=sender_platform,
+            incoming_meta=inline,
+            snapshot_cb=getattr(vault, "create_note_snapshot", None),
+        )
+        summary = merge_res["summary"]
+        item: dict[str, Any] = {
+            "id": summary["id"],
+            "title": summary["title"],
+            "type": summary["type"],
+            "action": merge_res.get("action", "updated"),
+            "summary": summary,
+        }
+        if merge_res.get("conflictCopy"):
+            item["conflictCopy"] = merge_res["conflictCopy"]
+        return [item]
+
+    note_id = str(note_payload.get("id") or "").strip()
+    if note_id:
+        try:
+            vault.get_note(note_id)
+            if hasattr(vault, "create_note_snapshot"):
+                vault.create_note_snapshot(note_id, label="同步前")
+        except Exception:
+            pass
+        _, summary = vault.save_note(note_payload)
+    else:
+        _, summary = vault.create_note(note_payload)
+    imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
+    if imported_ocr and hasattr(vault, "update_note_ocr_text"):
+        try:
+            vault.update_note_ocr_text(summary["id"], imported_ocr, append=False)
+        except Exception:
+            pass
+    return [{"id": summary["id"], "title": summary["title"], "type": summary["type"], "action": "updated"}]
