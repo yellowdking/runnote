@@ -36,6 +36,7 @@ from .crypto import (
     decrypt_envelope,
     decrypt_json,
     derive_kek,
+    derive_kek_from_params,
     encrypt_envelope,
     encrypt_json,
     generate_dek,
@@ -67,12 +68,14 @@ from .vault_codec import (
     _normalize_sync_meta,
     _parse_host_port_fallback,
     _strip_html,
+    canonical_json_str,
     compute_note_content_hash,
     default_config,
     default_sync_meta,
     export_vault_archive,
     extract_search_and_excerpt,
     html_to_markdown,
+    list_note_history_files,
     make_index_entry,
     markdown_to_html,
     normalize_ocr_host_port,
@@ -80,12 +83,14 @@ from .vault_codec import (
     public_summary,
     rank_note_search_results,
     read_encrypted_asset_file,
+    read_note_history_file,
     resolve_app_dir,
     resolve_data_dir,
     save_encrypted_asset_file,
     summarize_sync_meta,
     utc_now_iso,
     validate_and_stage_restore_archive,
+    write_note_history_file,
 )
 
 HISTORY_MIN_INTERVAL_SEC = 120.0
@@ -305,21 +310,15 @@ class VaultManager:
 
         if eff_mode == "password":
             salt = generate_salt(16)
-            kek = derive_kek(
-                password,
-                salt,
-                memory_cost=self._kdf_params["memory_cost"],
-                iterations=self._kdf_params["iterations"],
-                lanes=self._kdf_params["lanes"],
-                key_len=self._kdf_params["key_len"],
-            )
+            kdf_entry = {**self._kdf_params, "salt": b64e(salt)}
+            kek = derive_kek_from_params(password, kdf_entry)
             wrapped = wrap_dek(dek, kek, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
             manifest = {
                 "formatVersion": FORMAT_VERSION,
                 "vaultId": vault_id,
                 "authMode": "password",
                 "createdAt": utc_now_iso(),
-                "kdf": {**self._kdf_params, "salt": b64e(salt)},
+                "kdf": kdf_entry,
                 "wrappedDek": wrapped,
             }
         else:
@@ -380,16 +379,7 @@ class VaultManager:
             version = int(manifest.get("formatVersion", FORMAT_VERSION))
 
             if auth_mode == "password":
-                kdf = manifest["kdf"]
-                salt = b64d(kdf["salt"])
-                kek = derive_kek(
-                    password,
-                    salt,
-                    memory_cost=int(kdf["memory_cost"]),
-                    iterations=int(kdf["iterations"]),
-                    lanes=int(kdf["lanes"]),
-                    key_len=int(kdf.get("key_len", 32)),
-                )
+                kek = derive_kek_from_params(password, manifest["kdf"])
             elif auth_mode == "local":
                 kek = b64d(manifest["localKey"])
             else:
@@ -522,15 +512,7 @@ class VaultManager:
         version = int(manifest.get("formatVersion", FORMAT_VERSION))
 
         if auth_mode == "password":
-            kdf = manifest["kdf"]
-            cur_kek = derive_kek(
-                current_password,
-                b64d(kdf["salt"]),
-                memory_cost=int(kdf["memory_cost"]),
-                iterations=int(kdf["iterations"]),
-                lanes=int(kdf["lanes"]),
-                key_len=int(kdf.get("key_len", 32)),
-            )
+            cur_kek = derive_kek_from_params(current_password, manifest["kdf"])
             unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
 
         self._ensure_dirs()
@@ -548,14 +530,8 @@ class VaultManager:
                 except OSError:
                     pass
         new_salt = generate_salt(16)
-        new_kek = derive_kek(
-            new_password,
-            new_salt,
-            memory_cost=self._kdf_params["memory_cost"],
-            iterations=self._kdf_params["iterations"],
-            lanes=self._kdf_params["lanes"],
-            key_len=self._kdf_params["key_len"],
-        )
+        new_kdf = {**self._kdf_params, "salt": b64e(new_salt)}
+        new_kek = derive_kek_from_params(new_password, new_kdf)
         new_wrapped = wrap_dek(dek, new_kek, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
         new_manifest = {
             "formatVersion": FORMAT_VERSION,
@@ -563,7 +539,7 @@ class VaultManager:
             "authMode": "password",
             "createdAt": manifest.get("createdAt", utc_now_iso()),
             "updatedAt": utc_now_iso(),
-            "kdf": {**self._kdf_params, "salt": b64e(new_salt)},
+            "kdf": new_kdf,
             "wrappedDek": new_wrapped,
         }
         atomic_write_json(self.manifest_path, new_manifest)
@@ -586,15 +562,7 @@ class VaultManager:
 
         vault_id = str(manifest["vaultId"])
         version = int(manifest.get("formatVersion", FORMAT_VERSION))
-        kdf = manifest["kdf"]
-        cur_kek = derive_kek(
-            current_password,
-            b64d(kdf["salt"]),
-            memory_cost=int(kdf["memory_cost"]),
-            iterations=int(kdf["iterations"]),
-            lanes=int(kdf["lanes"]),
-            key_len=int(kdf.get("key_len", 32)),
-        )
+        cur_kek = derive_kek_from_params(current_password, manifest["kdf"])
         unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
 
         local_key = generate_dek()
@@ -1030,48 +998,16 @@ class VaultManager:
     def _write_history_snapshot(self, note: dict[str, Any], *, label: str = "", auto: bool = True) -> dict[str, Any]:
         dek = self._require_unlocked()
         note_id = note["id"]
-        hdir = self._note_history_dir(note_id)
-        hdir.mkdir(parents=True, exist_ok=True)
-
-        ts_ms = int(time.time() * 1000)
-        rev_id = secrets.token_hex(4)
-        version_id = f"{ts_ms}_{rev_id}"
-        _, excerpt = extract_search_and_excerpt(note)
-        fp = _content_fingerprint(note)
-        record = {
-            "versionId": version_id,
-            "noteId": note_id,
-            "createdAt": utc_now_iso(),
-            "label": (label or "").strip()[:60],
-            "auto": bool(auto),
-            "title": note.get("title", "未命名笔记"),
-            "excerpt": excerpt,
-            "fingerprint": fp,
-            "note": copy.deepcopy(note),
-        }
-        blob = encrypt_json(record, dek, kind=KIND_HISTORY, file_id=f"hist:{note_id}:{version_id}")
-        atomic_write_bytes(self._version_path(note_id, version_id), blob)
+        summary, fp = write_note_history_file(
+            self._note_history_dir(note_id),
+            dek,
+            note,
+            label=label,
+            auto=auto,
+            max_per_note=self._history_max_per_note,
+        )
         self._last_snapshot_meta[note_id] = (time.monotonic(), fp)
-        self._prune_note_history(note_id)
-        return {
-            "versionId": record["versionId"],
-            "createdAt": record["createdAt"],
-            "label": record["label"],
-            "auto": record["auto"],
-            "title": record["title"],
-            "excerpt": record["excerpt"],
-        }
-
-    def _prune_note_history(self, note_id: str) -> None:
-        hdir = self._note_history_dir(note_id)
-        if not hdir.is_dir():
-            return
-        files = sorted(hdir.glob("*.rnh"), key=lambda p: p.name, reverse=True)
-        for old in files[self._history_max_per_note :]:
-            try:
-                old.unlink()
-            except OSError:
-                pass
+        return summary
 
     def _maybe_auto_snapshot(self, note: dict[str, Any]) -> None:
         note_id = note["id"]
@@ -1105,54 +1041,12 @@ class VaultManager:
     @_synchronized
     def list_note_history(self, note_id: str) -> list[dict[str, Any]]:
         dek = self._require_unlocked()
-        hdir = self._note_history_dir(note_id)
-        if not hdir.is_dir():
-            return []
-        items: list[dict[str, Any]] = []
-        for p in sorted(hdir.glob("*.rnh"), key=lambda f: f.name, reverse=True):
-            vid = p.stem
-            try:
-                rec = decrypt_json(
-                    p.read_bytes(),
-                    dek,
-                    expected_kind=KIND_HISTORY,
-                    file_id=f"hist:{note_id}:{vid}",
-                )
-                items.append(
-                    {
-                        "versionId": rec.get("versionId", vid),
-                        "createdAt": rec.get("createdAt", ""),
-                        "label": rec.get("label", ""),
-                        "auto": bool(rec.get("auto", True)),
-                        "title": rec.get("title", ""),
-                        "excerpt": rec.get("excerpt", ""),
-                    }
-                )
-            except VaultCorruptionError:
-                continue
-        return items
+        return list_note_history_files(self._note_history_dir(note_id), dek, note_id)
 
     @_synchronized
     def get_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
         dek = self._require_unlocked()
-        path = self._version_path(note_id, version_id)
-        if not path.is_file():
-            raise FileNotFoundError("找不到该历史版本")
-        rec = decrypt_json(
-            path.read_bytes(),
-            dek,
-            expected_kind=KIND_HISTORY,
-            file_id=f"hist:{note_id}:{version_id}",
-        )
-        return {
-            "versionId": rec.get("versionId", version_id),
-            "createdAt": rec.get("createdAt", ""),
-            "label": rec.get("label", ""),
-            "auto": bool(rec.get("auto", True)),
-            "title": rec.get("title", ""),
-            "excerpt": rec.get("excerpt", ""),
-            "note": rec.get("note"),
-        }
+        return read_note_history_file(self._version_path(note_id, version_id), dek, note_id, version_id)
 
     @_synchronized
     def create_note_snapshot(self, note_id: str, label: str = "") -> dict[str, Any]:
@@ -1655,12 +1549,15 @@ class VaultManager:
         dek = self._require_unlocked()
         if not self.sync_state_path.is_file():
             return None
-        return decrypt_envelope(
-            self.sync_state_path.read_bytes(),
-            dek,
-            expected_kind=KIND_SYNC_STATE,
-            file_id="sync_state",
-        )
+        try:
+            return decrypt_envelope(
+                self.sync_state_path.read_bytes(),
+                dek,
+                expected_kind=KIND_SYNC_STATE,
+                file_id="sync_state",
+            )
+        except VaultCorruptionError:
+            return None
 
     # ---- Assets & Orphan GC ----
 
