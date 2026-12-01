@@ -1,28 +1,38 @@
-"""Build a single-file portable Windows executable `dist/RunNote.exe` via PyInstaller."""
+"""Build RunNote desktop packages:
+- Windows (`win32`): single-file `dist/RunNote.exe` + `dist/RunNote-windows-x64.zip`
+- macOS (`darwin`): native `dist/RunNote.app` + ad-hoc signed `dist/RunNote-macos-<arch>.dmg`
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import platform
+import plistlib
 import shutil
 import struct
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
 DIST_DIR = ROOT / "dist"
 VENDOR_DIR = ROOT / "vendor"
-ICON_PATH = BUILD_DIR / "runnote.ico"
+ICON_ICO_PATH = BUILD_DIR / "runnote.ico"
+ICON_ICNS_PATH = BUILD_DIR / "runnote.icns"
+TRAY_PNG_PATH = BUILD_DIR / "runnote_tray.png"
 
+BUNDLE_ID = "com.yellowdking.runnote"
 SYNCTOOL_REPO = "yellowdking/synctool"
-SYNCTOOL_FALLBACK_TAG = "v0.4.1"
-SYNCTOOL_ASSET_NAME = "synctool_windows_amd64.exe"
+SYNCTOOL_FALLBACK_TAG = "v0.4.2"
 
 EXCLUDED_STDLIB_MODULES = [
     "tkinter",
@@ -35,8 +45,57 @@ EXCLUDED_STDLIB_MODULES = [
 ]
 
 
-def _make_png_rgba(size: int) -> bytes:
-    """Generate a smooth rounded celadon-jade pebble RGBA PNG icon with zero external deps."""
+def read_app_version() -> str:
+    ver_file = ROOT / "VERSION"
+    if ver_file.is_file():
+        val = ver_file.read_text(encoding="utf-8").strip().lstrip("v")
+        if val:
+            return val
+    return "1.4.0"
+
+
+def resolve_synctool_target(
+    plat: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, str, str]:
+    """Return `(release_asset_name, local_binary_name, arch_label)` for the target OS/CPU."""
+    eff_plat = plat or sys.platform
+    eff_mach = (machine or platform.machine() or "").strip().lower()
+    if eff_plat == "win32":
+        return ("synctool_windows_amd64.exe", "synctool.exe", "x64")
+    if eff_plat == "darwin":
+        if eff_mach in ("arm64", "aarch64"):
+            return ("synctool_darwin_arm64", "synctool", "arm64")
+        return ("synctool_darwin_amd64", "synctool", "x64")
+    if eff_mach in ("arm64", "aarch64"):
+        return ("synctool_linux_arm64", "synctool", "arm64")
+    return ("synctool_linux_amd64", "synctool", "x64")
+
+
+# Backward-compatible constant for callers expecting SYNCTOOL_ASSET_NAME
+SYNCTOOL_ASSET_NAME = resolve_synctool_target()[0]
+
+
+def _encode_png_rgba(w: int, h: int, rows: bytes) -> bytes:
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _make_png_rgba_raw(size: int) -> tuple[int, bytearray]:
+    """Render smooth rounded celadon-jade pebble RGBA scanlines (filter byte + RGBA pixels)."""
     w = h = size
     cx = cy = (size - 1) / 2.0
     radius = size * 0.44
@@ -70,26 +129,46 @@ def _make_png_rgba(size: int) -> bytes:
                 b = int(b * (1 - mix) + 248 * mix)
 
             rows.extend((r, g, b, int(alpha * 255)))
+    return size, rows
 
-    def chunk(tag: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + tag
-            + payload
-            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-        )
 
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
-        + chunk(b"IEND", b"")
-    )
+def _upscale_scanlines_2x(src_size: int, src_rows: bytearray) -> tuple[int, bytearray]:
+    """Fast 2x pixel upscale from rendered scanlines to avoid slow 1024x1024 Python loops."""
+    dst_size = src_size * 2
+    stride = 1 + src_size * 4
+    out = bytearray()
+    for y in range(src_size):
+        row_off = y * stride + 1
+        doubled_row = bytearray([0])
+        for x in range(src_size):
+            px = src_rows[row_off + x * 4 : row_off + x * 4 + 4]
+            doubled_row.extend(px)
+            doubled_row.extend(px)
+        out.extend(doubled_row)
+        out.extend(doubled_row)
+    return dst_size, out
+
+
+def _make_png_rgba(size: int) -> bytes:
+    """Generate a smooth rounded celadon-jade pebble RGBA PNG icon with zero external deps."""
+    if size <= 256:
+        _, rows = _make_png_rgba_raw(size)
+        return _encode_png_rgba(size, size, bytes(rows))
+    if size == 512:
+        s256, r256 = _make_png_rgba_raw(256)
+        _, r512 = _upscale_scanlines_2x(s256, r256)
+        return _encode_png_rgba(512, 512, bytes(r512))
+    if size == 1024:
+        s256, r256 = _make_png_rgba_raw(256)
+        s512, r512 = _upscale_scanlines_2x(s256, r256)
+        _, r1024 = _upscale_scanlines_2x(s512, r512)
+        return _encode_png_rgba(1024, 1024, bytes(r1024))
+    _, rows = _make_png_rgba_raw(size)
+    return _encode_png_rgba(size, size, bytes(rows))
 
 
 def generate_ico(dest: Path, sizes: tuple[int, ...] = (16, 32, 48, 64, 256)) -> Path:
-    """Generate a crisp multi-resolution Windows .ico file (PNG-encoded ICO frames)."""
+    """Generate a crisp multi-resolution Windows `.ico` file (PNG-encoded ICO frames)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     images = [(sz, _make_png_rgba(sz)) for sz in sizes]
     header = struct.pack("<HHH", 0, 1, len(images))
@@ -105,8 +184,68 @@ def generate_ico(dest: Path, sizes: tuple[int, ...] = (16, 32, 48, 64, 256)) -> 
     return dest
 
 
+def _pack_icns_binary(png_by_size: dict[int, bytes]) -> bytes:
+    """Pack PNG frames directly into Apple ICNS container (`icns` magic + big-endian chunks)."""
+    tag_map = (
+        (16, b"icp4"),
+        (32, b"icp5"),
+        (64, b"icp6"),
+        (128, b"ic07"),
+        (256, b"ic08"),
+        (512, b"ic09"),
+        (1024, b"ic10"),
+    )
+    chunks = bytearray()
+    for sz, tag in tag_map:
+        png = png_by_size.get(sz)
+        if not png:
+            continue
+        chunks.extend(tag)
+        chunks.extend(struct.pack(">I", 8 + len(png)))
+        chunks.extend(png)
+    return b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks)
+
+
+def generate_icns(dest: Path) -> Path:
+    """Generate macOS `.icns` via `iconutil -c icns` (with pure-Python ICNS container fallback)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    needed_sizes = (16, 32, 64, 128, 256, 512, 1024)
+    png_cache = {sz: _make_png_rgba(sz) for sz in needed_sizes}
+
+    if sys.platform == "darwin" and shutil.which("iconutil"):
+        iconset_dir = dest.parent / "runnote.iconset"
+        if iconset_dir.exists():
+            shutil.rmtree(iconset_dir, ignore_errors=True)
+        iconset_dir.mkdir(parents=True, exist_ok=True)
+        iconset_files = {
+            "icon_16x16.png": 16,
+            "icon_16x16@2x.png": 32,
+            "icon_32x32.png": 32,
+            "icon_32x32@2x.png": 64,
+            "icon_128x128.png": 128,
+            "icon_128x128@2x.png": 256,
+            "icon_256x256.png": 256,
+            "icon_256x256@2x.png": 512,
+            "icon_512x512.png": 512,
+            "icon_512x512@2x.png": 1024,
+        }
+        for fname, sz in iconset_files.items():
+            (iconset_dir / fname).write_bytes(png_cache[sz])
+        proc = subprocess.run(
+            ["iconutil", "-c", "icns", "-o", str(dest), str(iconset_dir)],
+            capture_output=True,
+            text=True,
+        )
+        shutil.rmtree(iconset_dir, ignore_errors=True)
+        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 256:
+            return dest
+
+    dest.write_bytes(_pack_icns_binary(png_cache))
+    return dest
+
+
 def _http_get_bytes(url: str, timeout: int = 30) -> bytes:
-    headers = {"User-Agent": "RunNote-Portable-Builder/1.1"}
+    headers = {"User-Agent": "RunNote-Portable-Builder/1.4"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and "github.com" in url:
         headers["Authorization"] = f"Bearer {token}"
@@ -121,6 +260,8 @@ def _binary_matches_version(path: Path, expected_tag: str = SYNCTOOL_FALLBACK_TA
     if not want or not path.is_file():
         return False
     try:
+        if sys.platform != "win32":
+            os.chmod(path, 0o755)
         proc = subprocess.run(
             [str(path), "version"],
             capture_output=True,
@@ -136,62 +277,251 @@ def _binary_matches_version(path: Path, expected_tag: str = SYNCTOOL_FALLBACK_TA
 
 
 def ensure_synctool_binary(expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> Path | None:
-    """Ensure vendor/synctool.exe exists and matches `expected_tag`, auto-downloading if stale or missing."""
-    target = VENDOR_DIR / "synctool.exe"
+    """Ensure `vendor/synctool(.exe)` exists for the current OS/arch, downloading if needed."""
+    asset_name, local_name, _arch = resolve_synctool_target()
+    target = VENDOR_DIR / local_name
     if target.is_file() and target.stat().st_size > 100_000:
         if _binary_matches_version(target, expected_tag):
             return target
-        print(f"[INFO] Cached synctool.exe does not match {expected_tag}; refreshing ...")
+        print(f"[INFO] Cached {local_name} does not match {expected_tag}; refreshing ...")
 
     VENDOR_DIR.mkdir(parents=True, exist_ok=True)
-    download_url = (
-        f"https://github.com/{SYNCTOOL_REPO}/releases/download/"
-        f"{SYNCTOOL_FALLBACK_TAG}/{SYNCTOOL_ASSET_NAME}"
-    )
-    sums_url: str | None = (
-        f"https://github.com/{SYNCTOOL_REPO}/releases/download/"
-        f"{SYNCTOOL_FALLBACK_TAG}/SHA256SUMS.txt"
-    )
+    tag_clean = (expected_tag or SYNCTOOL_FALLBACK_TAG).strip()
+    if not tag_clean.startswith("v"):
+        tag_clean = f"v{tag_clean}"
+
+    candidates: list[tuple[str, str | None]] = [
+        (
+            f"https://github.com/{SYNCTOOL_REPO}/releases/download/{tag_clean}/{asset_name}",
+            f"https://github.com/{SYNCTOOL_REPO}/releases/download/{tag_clean}/SHA256SUMS.txt",
+        )
+    ]
+
     try:
         rel_data = json.loads(
             _http_get_bytes(f"https://api.github.com/repos/{SYNCTOOL_REPO}/releases/latest", timeout=15).decode("utf-8")
         )
+        latest_dl = None
+        latest_sums = None
         for asset in rel_data.get("assets", []):
-            if asset.get("name") == SYNCTOOL_ASSET_NAME:
-                download_url = asset["browser_download_url"]
+            if asset.get("name") == asset_name:
+                latest_dl = asset["browser_download_url"]
             elif asset.get("name") == "SHA256SUMS.txt":
-                sums_url = asset["browser_download_url"]
+                latest_sums = asset["browser_download_url"]
+        if latest_dl and all(latest_dl != u for u, _ in candidates):
+            candidates.append((latest_dl, latest_sums))
     except Exception as exc:
-        print(f"[WARN] Release lookup failed ({exc}); using fallback {SYNCTOOL_FALLBACK_TAG}")
+        print(f"[WARN] Latest release lookup skipped ({exc})")
 
-    print(f"[INFO] Downloading {SYNCTOOL_ASSET_NAME} from {download_url} ...")
-    try:
-        raw = _http_get_bytes(download_url, timeout=60)
-        if sums_url:
-            try:
-                sums_text = _http_get_bytes(sums_url, timeout=15).decode("utf-8", errors="ignore")
-                expected = None
-                for line in sums_text.splitlines():
-                    parts = line.strip().split()
-                    if len(parts) >= 2 and parts[-1].lstrip("*") == SYNCTOOL_ASSET_NAME:
-                        expected = parts[0].lower()
-                        break
-                if expected:
-                    actual = hashlib.sha256(raw).hexdigest().lower()
-                    if actual != expected:
-                        raise RuntimeError(f"SHA-256 mismatch: {actual} != {expected}")
-                    print(f"[OK] Verified synctool.exe SHA-256 ({actual[:12]}...)")
-            except Exception as exc:
-                print(f"[WARN] Could not verify SHA256SUMS.txt: {exc}")
+    for download_url, sums_url in candidates:
+        print(f"[INFO] Downloading {asset_name} from {download_url} ...")
+        try:
+            raw = _http_get_bytes(download_url, timeout=60)
+            if sums_url:
+                try:
+                    sums_text = _http_get_bytes(sums_url, timeout=15).decode("utf-8", errors="ignore")
+                    expected = None
+                    for line in sums_text.splitlines():
+                        parts = line.strip().split()
+                        if len(parts) >= 2 and parts[-1].lstrip("*") == asset_name:
+                            expected = parts[0].lower()
+                            break
+                    if expected:
+                        actual = hashlib.sha256(raw).hexdigest().lower()
+                        if actual != expected:
+                            raise RuntimeError(f"SHA-256 mismatch: {actual} != {expected}")
+                        print(f"[OK] Verified {asset_name} SHA-256 ({actual[:12]}...)")
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    print(f"[WARN] Could not verify SHA256SUMS.txt: {exc}")
 
-        tmp = target.with_suffix(".exe.tmp")
-        tmp.write_bytes(raw)
-        os.replace(tmp, target)
-        print(f"[OK] Cached synctool.exe ({len(raw)} bytes) -> {target}")
-        return target
-    except Exception as exc:
-        print(f"[WARN] Failed to download synctool.exe: {exc}", file=sys.stderr)
-        return None
+            tmp = target.with_name(f".{local_name}.tmp")
+            tmp.write_bytes(raw)
+            if sys.platform != "win32":
+                os.chmod(tmp, 0o755)
+            os.replace(tmp, target)
+            if sys.platform != "win32":
+                os.chmod(target, 0o755)
+            print(f"[OK] Cached {local_name} ({len(raw)} bytes) -> {target}")
+            return target
+        except urllib.error.HTTPError as exc:
+            print(f"[WARN] Candidate {download_url} returned HTTP {exc.code}; trying fallback ...")
+            continue
+        except Exception as exc:
+            print(f"[WARN] Failed downloading from {download_url}: {exc}", file=sys.stderr)
+            continue
+
+    return None
+
+
+def patch_macos_info_plist(plist_path: Path, version: str) -> dict[str, Any]:
+    """Update macOS `Contents/Info.plist` with Retina, Dark Mode, Local Network & ATS keys."""
+    info: dict[str, Any] = {}
+    if plist_path.is_file():
+        with open(plist_path, "rb") as f:
+            loaded = plistlib.load(f)
+            if isinstance(loaded, dict):
+                info.update(loaded)
+
+    info.update(
+        {
+            "CFBundleName": "RunNote",
+            "CFBundleDisplayName": "润记",
+            "CFBundleIdentifier": BUNDLE_ID,
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
+            "LSMinimumSystemVersion": "12.0",
+            "NSHighResolutionCapable": True,
+            "NSRequiresAquaSystemAppearance": False,
+            "NSLocalNetworkUsageDescription": "用于局域网设备扫描与同步服务连接",
+            "NSAppTransportSecurity": {
+                "NSAllowsArbitraryLoads": True,
+            },
+        }
+    )
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(plist_path, "wb") as f:
+        plistlib.dump(info, f)
+    return info
+
+
+def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_flags: list[str]) -> int:
+    from runnote.tray import make_template_tray_png
+
+    version = read_app_version()
+    _asset_name, _local_name, arch_label = resolve_synctool_target("darwin")
+    icns = generate_icns(ICON_ICNS_PATH)
+    TRAY_PNG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TRAY_PNG_PATH.write_bytes(make_template_tray_png(36))
+    os.chmod(synctool_bin, 0o755)
+
+    app_bundle = DIST_DIR / "RunNote.app"
+    if app_bundle.exists():
+        shutil.rmtree(app_bundle, ignore_errors=True)
+    legacy_onedir = DIST_DIR / "RunNote"
+    if legacy_onedir.exists():
+        shutil.rmtree(legacy_onedir, ignore_errors=True)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--windowed",
+        "--name",
+        "RunNote",
+        "--osx-bundle-identifier",
+        BUNDLE_ID,
+        "--icon",
+        str(icns),
+        "--distpath",
+        str(DIST_DIR),
+        "--workpath",
+        str(BUILD_DIR / "pyinstaller"),
+        "--specpath",
+        str(BUILD_DIR),
+        "--add-data",
+        f"{web_dir}:web",
+        "--add-data",
+        f"{TRAY_PNG_PATH}:.",
+        "--add-binary",
+        f"{synctool_bin}:bin",
+        *exclude_flags,
+        "--collect-all",
+        "webview",
+        "--hidden-import",
+        "AppKit",
+        "--hidden-import",
+        "Foundation",
+        "--hidden-import",
+        "WebKit",
+        "--hidden-import",
+        "PyObjCTools.AppHelper",
+        "--hidden-import",
+        "cryptography.hazmat.primitives.kdf.argon2",
+        "--hidden-import",
+        "runnote.mac_window",
+        "--hidden-import",
+        "runnote.lan_scan",
+        "--hidden-import",
+        "runnote.tray",
+        "--hidden-import",
+        "runnote.sync_engine",
+        "--hidden-import",
+        "runnote.qr_codec",
+        "--hidden-import",
+        "runnote.vault_codec",
+        "--hidden-import",
+        "runnote.ocr_client",
+        str(entry_script),
+    ]
+    print("Running:", " ".join(cmd))
+    proc = subprocess.run(cmd, cwd=str(ROOT))
+    if proc.returncode != 0:
+        return proc.returncode
+
+    if not app_bundle.is_dir():
+        print(f"[ERROR] Expected macOS app bundle missing: {app_bundle}", file=sys.stderr)
+        return 1
+
+    # Ensure executable permissions on main launcher & bundled synctool binaries
+    main_bin = app_bundle / "Contents" / "MacOS" / "RunNote"
+    if main_bin.is_file():
+        os.chmod(main_bin, 0o755)
+    for dirpath, _dirnames, filenames in os.walk(app_bundle / "Contents"):
+        for fn in filenames:
+            if fn == "synctool":
+                p = Path(dirpath) / fn
+                if not p.is_symlink():
+                    os.chmod(p, 0o755)
+
+    patch_macos_info_plist(app_bundle / "Contents" / "Info.plist", version)
+
+    # Strip extended attributes & apply mandatory ad-hoc signature for Apple Silicon / Gatekeeper
+    subprocess.run(["xattr", "-cr", str(app_bundle)], check=False)
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_bundle)], check=True)
+
+    # Package compressed UDZO .dmg with /Applications drag-install symlink
+    dmg_root = BUILD_DIR / f"dmg-root-{arch_label}"
+    if dmg_root.exists():
+        shutil.rmtree(dmg_root, ignore_errors=True)
+    dmg_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(app_bundle, dmg_root / "RunNote.app", symlinks=True)
+    os.symlink("/Applications", dmg_root / "Applications")
+
+    dmg_path = DIST_DIR / f"RunNote-macos-{arch_label}.dmg"
+    if dmg_path.exists():
+        dmg_path.unlink()
+
+    dmg_cmd = [
+        "hdiutil",
+        "create",
+        "-volname",
+        "RunNote",
+        "-srcfolder",
+        str(dmg_root),
+        "-ov",
+        "-format",
+        "UDZO",
+        str(dmg_path),
+    ]
+    rc = subprocess.run(dmg_cmd).returncode
+    if rc != 0:
+        time.sleep(2.0)
+        rc = subprocess.run(dmg_cmd).returncode
+    shutil.rmtree(dmg_root, ignore_errors=True)
+    if rc != 0 or not dmg_path.is_file():
+        print(f"[ERROR] Failed creating DMG archive: {dmg_path}", file=sys.stderr)
+        return 1
+
+    size_mb = dmg_path.stat().st_size / (1024 * 1024)
+    print(f"\n[OK] macOS app bundle ready: {app_bundle}")
+    print(f"[OK] macOS DMG ready: {dmg_path} ({size_mb:.2f} MiB)")
+    return 0
 
 
 def build() -> int:
@@ -200,19 +530,25 @@ def build() -> int:
         print(f"[ERROR] Missing frontend files in {web_dir}", file=sys.stderr)
         return 1
 
-    ico = generate_ico(ICON_PATH)
     synctool_bin = ensure_synctool_binary()
     if not synctool_bin or not synctool_bin.is_file():
-        print("[ERROR] Missing synctool.exe; refusing to build incomplete portable package.", file=sys.stderr)
+        print("[ERROR] Missing synctool binary; refusing to build incomplete package.", file=sys.stderr)
         return 1
 
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
     entry_script = BUILD_DIR / "_pyinstaller_entry.py"
     entry_script.write_text("from runnote.app import main\nraise SystemExit(main())\n", encoding="utf-8")
 
+    exclude_flags: list[str] = []
+    for mod in EXCLUDED_STDLIB_MODULES:
+        exclude_flags.extend(["--exclude-module", mod])
+
+    if sys.platform == "darwin":
+        return _build_macos(web_dir, synctool_bin, entry_script, exclude_flags)
+
+    ico = generate_ico(ICON_ICO_PATH)
     sep = ";" if sys.platform == "win32" else ":"
 
-    # Python 3.15+ ships abi3t-compat/python3t.dll (needed by cryptography _rust.pyd)
-    # and python3.dll; PyInstaller may miss them unless added explicitly.
     extra_binaries: list[str] = []
     if sys.platform == "win32":
         py_roots = {Path(sys.executable).resolve().parent, Path(sys.base_prefix).resolve()}
@@ -227,18 +563,22 @@ def build() -> int:
                     extra_binaries.extend(["--add-binary", f"{candidate}{sep}."])
                     seen_names.add(candidate.name.lower())
 
-    # Bundle synctool.exe directly INSIDE the single-file executable under bin/
-    if synctool_bin and synctool_bin.is_file():
-        extra_binaries.extend(["--add-binary", f"{synctool_bin}{sep}bin"])
+    extra_binaries.extend(["--add-binary", f"{synctool_bin}{sep}bin"])
 
-    exclude_flags: list[str] = []
-    for mod in EXCLUDED_STDLIB_MODULES:
-        exclude_flags.extend(["--exclude-module", mod])
-
-    # Remove stale legacy onedir folder so dist/ contains clean single-file RunNote.exe
     legacy_onedir = DIST_DIR / "RunNote"
     if legacy_onedir.is_dir():
         shutil.rmtree(legacy_onedir, ignore_errors=True)
+
+    win_collect_flags: list[str] = []
+    if sys.platform == "win32":
+        win_collect_flags.extend(
+            [
+                "--collect-submodules",
+                "clr_loader",
+                "--collect-submodules",
+                "pythonnet",
+            ]
+        )
 
     cmd = [
         sys.executable,
@@ -266,12 +606,11 @@ def build() -> int:
         *exclude_flags,
         "--collect-all",
         "webview",
-        "--collect-submodules",
-        "clr_loader",
-        "--collect-submodules",
-        "pythonnet",
+        *win_collect_flags,
         "--hidden-import",
         "cryptography.hazmat.primitives.kdf.argon2",
+        "--hidden-import",
+        "runnote.mac_window",
         "--hidden-import",
         "runnote.lan_scan",
         "--hidden-import",
@@ -291,17 +630,15 @@ def build() -> int:
     if proc.returncode != 0:
         return proc.returncode
 
-    # Ensure clean dist/ output (no stray RunNoteConfig or RunNoteData)
     for stray in (DIST_DIR / "RunNoteConfig", DIST_DIR / "RunNoteData"):
         if stray.exists():
-            shutil.rmtree(stray, ignore_errors=True)
+            shutil.rmtree(str(stray), ignore_errors=True)
 
     exe_path = DIST_DIR / "RunNote.exe"
     if not exe_path.is_file():
         print(f"[ERROR] Expected single-file executable missing: {exe_path}", file=sys.stderr)
         return 1
 
-    # Also produce RunNote-windows-x64.zip containing the single RunNote.exe
     zip_path = DIST_DIR / "RunNote-windows-x64.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(exe_path, arcname="RunNote.exe")
@@ -309,7 +646,6 @@ def build() -> int:
     size_mb = exe_path.stat().st_size / (1024 * 1024)
     print(f"\n[OK] Single-file portable build ready: {exe_path} ({size_mb:.2f} MiB)")
     print(f"[OK] Portable ZIP ready: {zip_path}")
-    print("Run RunNote.exe anywhere; encrypted RunNoteConfig/ will auto-create right beside it.")
     return 0
 
 
