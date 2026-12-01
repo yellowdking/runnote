@@ -197,7 +197,7 @@ class TestQRAndHelpers(unittest.TestCase):
 
         pair_uri_234 = (
             "synctool://pair?r=9PX20WKQ&m=1&p=pair&v=1"
-            "&u=https%3A%2F%2F43.155.231.14%3A54843"
+            "&u=https%3A%2F%2F203.0.113.114%3A54843"
             "&pin=f7757f3863cfd16d6f3c92c36d48d12fc500058f42a8946987056f6263335da8"
             "&exp=1796108271"
             "#s=0123456789abcdefghijkl"
