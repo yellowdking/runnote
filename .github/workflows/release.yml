@@ -103,24 +103,73 @@ jobs:
       - name: Run unit & integration tests
         shell: bash
         run: |
-          python -m unittest discover -s tests -v
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          keys = ("FAIL", "ERROR", "Traceback", 'File "', "AssertionError", "Error:", "Exception")
+          focus = [l for l in lines if any(k in l for k in keys)]
+          sel = list(dict.fromkeys((focus[-15:] + lines[-15:]) if focus else lines[-25:]))[-25:]
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in sel) or "unittest failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Build RunNote.app & RunNote-macos-arm64.dmg
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/build_portable.py
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          python scripts/build_portable.py 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          keys = ("ERROR", "Traceback", 'File "', "Error", "Exception", "failed", "codesign", "hdiutil")
+          focus = [l for l in lines if any(k in l for k in keys)]
+          sel = list(dict.fromkeys((focus[-15:] + lines[-15:]) if focus else lines[-25:]))[-25:]
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in sel) or "build_portable failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Verify packaged RunNote.app headless self-test & DMG
         shell: bash
         run: |
-          set -euo pipefail
-          OUT="$(./dist/RunNote.app/Contents/MacOS/RunNote --self-test)"
-          echo "$OUT"
-          echo "$OUT" | grep -q "SELF_TEST_OK"
-          test -f dist/RunNote-macos-arm64.dmg
-          ls -lh dist/RunNote-macos-arm64.dmg
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          bash -eo pipefail -c '
+            OUT="$(./dist/RunNote.app/Contents/MacOS/RunNote --self-test)"
+            echo "$OUT"
+            echo "$OUT" | grep -q "SELF_TEST_OK"
+            test -f dist/RunNote-macos-arm64.dmg
+            ls -lh dist/RunNote-macos-arm64.dmg
+          ' 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in lines[-25:]) or "self-test failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Upload macOS arm64 artifact
         uses: actions/upload-artifact@v4
@@ -160,24 +209,73 @@ jobs:
       - name: Run unit & integration tests
         shell: bash
         run: |
-          python -m unittest discover -s tests -v
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          keys = ("FAIL", "ERROR", "Traceback", 'File "', "AssertionError", "Error:", "Exception")
+          focus = [l for l in lines if any(k in l for k in keys)]
+          sel = list(dict.fromkeys((focus[-15:] + lines[-15:]) if focus else lines[-25:]))[-25:]
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in sel) or "unittest failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Build RunNote.app & RunNote-macos-x64.dmg
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python scripts/build_portable.py
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          python scripts/build_portable.py 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          keys = ("ERROR", "Traceback", 'File "', "Error", "Exception", "failed", "codesign", "hdiutil")
+          focus = [l for l in lines if any(k in l for k in keys)]
+          sel = list(dict.fromkeys((focus[-15:] + lines[-15:]) if focus else lines[-25:]))[-25:]
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in sel) or "build_portable failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Verify packaged RunNote.app headless self-test & DMG
         shell: bash
         run: |
-          set -euo pipefail
-          OUT="$(./dist/RunNote.app/Contents/MacOS/RunNote --self-test)"
-          echo "$OUT"
-          echo "$OUT" | grep -q "SELF_TEST_OK"
-          test -f dist/RunNote-macos-x64.dmg
-          ls -lh dist/RunNote-macos-x64.dmg
+          set +e
+          set -o pipefail
+          rm -f "$RUNNER_TEMP/step.log"
+          bash -eo pipefail -c '
+            OUT="$(./dist/RunNote.app/Contents/MacOS/RunNote --self-test)"
+            echo "$OUT"
+            echo "$OUT" | grep -q "SELF_TEST_OK"
+            test -f dist/RunNote-macos-x64.dmg
+            ls -lh dist/RunNote-macos-x64.dmg
+          ' 2>&1 | tee "$RUNNER_TEMP/step.log"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            python - <<'PY'
+          import os
+          p = os.path.join(os.environ.get("RUNNER_TEMP", "."), "step.log")
+          lines = [l.rstrip() for l in open(p, encoding="utf-8", errors="replace") if l.strip()] if os.path.isfile(p) else []
+          msg = "%0A".join(s.replace("%", "%25").replace("\r", "%0D") for s in lines[-25:]) or "self-test failed"
+          print(f"::error title=MACOS_DIAG::{msg}", flush=True)
+          PY
+            exit "$RC"
+          fi
 
       - name: Upload macOS x64 artifact
         uses: actions/upload-artifact@v4
