@@ -23,6 +23,7 @@ from runnote.sync_engine import (
     SYNCTOOL_SCHEMA,
     SyncEngine,
     _unseal_builtin_relay_uri,
+    detect_pair_input_purpose,
     encode_qr_matrix,
     extract_pair_input,
     extract_relay_uri,
@@ -177,6 +178,166 @@ class TestQRAndHelpers(unittest.TestCase):
         self.assertEqual(extract_pair_input(f"  '{pair_clean}'  "), pair_clean)
         self.assertEqual(extract_pair_input(f"pair accept \"{pair_clean}\""), pair_clean)
         self.assertEqual(extract_pair_input("  `7K3M-9P2Q` \n"), "7K3M-9P2Q")
+
+        oneshot_uri = "synctool://oneshot?r=7K3M9P2Q&m=1&v=1#s=secretToken123"
+        norm_os, purp_os = detect_pair_input_purpose(f"  '{oneshot_uri}' ")
+        self.assertEqual(purp_os, "oneshot")
+        self.assertTrue(norm_os.startswith("synctool://pair?"))
+        self.assertIn("p=oneshot", norm_os)
+
+        pair_p_os = "synctool://pair?r=7K3M9P2Q&m=1&p=oneshot&v=1#s=secretToken123"
+        self.assertEqual(detect_pair_input_purpose(pair_p_os), (pair_p_os, "oneshot"))
+
+        pair_p_pair = "synctool://pair?r=7K3M9P2Q&m=1&p=pair&v=1#s=secretToken123"
+        self.assertEqual(detect_pair_input_purpose(pair_p_pair), (pair_p_pair, "pair"))
+        self.assertEqual(detect_pair_input_purpose("7K3M-9P2Q"), ("7K3M-9P2Q", ""))
+
+    def test_qr_version11_234b_pair_uri_alignment_and_full_decode(self) -> None:
+        from runnote.sync_engine import _GF_EXP, _QR_ALIGN_COORDS, _QR_M_SPECS, _gf_mul
+
+        pair_uri_234 = (
+            "synctool://pair?r=9PX20WKQ&m=1&p=pair&v=1"
+            "&u=https%3A%2F%2F43.155.231.14%3A54843"
+            "&pin=f7757f3863cfd16d6f3c92c36d48d12fc500058f42a8946987056f6263335da8"
+            "&exp=1796108271"
+            "#s=0123456789abcdefghijkl"
+            "&k=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq"
+        )
+        self.assertEqual(len(pair_uri_234), 234)
+        grid = encode_qr_matrix(pair_uri_234)
+        n = len(grid)
+        version = (n - 17) // 4
+        self.assertEqual(version, 11)
+        self.assertEqual(n, 61)
+
+        # Verify ALL 6 non-finder alignment patterns (including (6, 30) and (30, 6) on timing lines!)
+        coords = _QR_ALIGN_COORDS[version]
+        for r0 in coords:
+            for c0 in coords:
+                if (r0 <= 8 and c0 <= 8) or (r0 <= 8 and c0 >= n - 9) or (r0 >= n - 9 and c0 <= 8):
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        want_dark = max(abs(dr), abs(dc)) != 1
+                        self.assertEqual(
+                            grid[r0 + dr][c0 + dc],
+                            want_dark,
+                            f"alignment pattern broken at center=({r0},{c0}) offset=({dr},{dc})",
+                        )
+
+        # Extract format bits from top-left around finder -> unmask -> verify RS syndromes & payload
+        fmt_bits = 0
+        positions = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+            (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ]
+        for i, (r, c) in enumerate(positions):
+            if grid[r][c]:
+                fmt_bits |= 1 << (14 - i)
+        unmasked_fmt = fmt_bits ^ 0x5412
+        mask_id = (unmasked_fmt >> 10) & 0x07
+
+        # Reconstruct function mask
+        is_func = [[False] * n for _ in range(n)]
+        for i in range(n):
+            is_func[6][i] = True
+            is_func[i][6] = True
+        for fr, fc in ((0, 0), (0, n - 7), (n - 7, 0)):
+            for dr in range(-1, 8):
+                for dc in range(-1, 8):
+                    if 0 <= fr + dr < n and 0 <= fc + dc < n:
+                        is_func[fr + dr][fc + dc] = True
+        for r0 in coords:
+            for c0 in coords:
+                if (r0 <= 8 and c0 <= 8) or (r0 <= 8 and c0 >= n - 9) or (r0 >= n - 9 and c0 <= 8):
+                    continue
+                for dr in range(-2, 3):
+                    for dc in range(-2, 3):
+                        is_func[r0 + dr][c0 + dc] = True
+        for i in range(9):
+            is_func[8][i] = True
+            is_func[i][8] = True
+        for i in range(8):
+            is_func[8][n - 1 - i] = True
+        for i in range(7):
+            is_func[n - 1 - i][8] = True
+        is_func[4 * version + 9][8] = True
+        for i in range(18):
+            a = n - 11 + (i % 3)
+            b = i // 3
+            is_func[a][b] = True
+            is_func[b][a] = True
+
+        def _mask_cond(m: int, r: int, c: int) -> bool:
+            return (
+                (r + c) % 2 == 0 if m == 0 else
+                r % 2 == 0 if m == 1 else
+                c % 3 == 0 if m == 2 else
+                (r + c) % 3 == 0 if m == 3 else
+                (r // 2 + c // 3) % 2 == 0 if m == 4 else
+                (r * c) % 2 + (r * c) % 3 == 0 if m == 5 else
+                ((r * c) % 2 + (r * c) % 3) % 2 == 0 if m == 6 else
+                ((r + c) % 2 + (r * c) % 3) % 2 == 0
+            )
+
+        raw_bits: list[int] = []
+        upward = True
+        col = n - 1
+        while col >= 1:
+            if col == 6:
+                col -= 1
+            rows = range(n - 1, -1, -1) if upward else range(n)
+            for row in rows:
+                for dc in (0, -1):
+                    c = col + dc
+                    if not is_func[row][c]:
+                        val = grid[row][c] ^ _mask_cond(mask_id, row, c)
+                        raw_bits.append(1 if val else 0)
+            upward = not upward
+            col -= 2
+
+        total_cw, ec_len, g1_b, g1_d, g2_b, g2_d = _QR_M_SPECS[version]
+        codewords = [
+            sum(raw_bits[i + k] << (7 - k) for k in range(8))
+            for i in range(0, total_cw * 8, 8)
+        ]
+
+        # De-interleave data & EC blocks and verify every RS block syndrome == 0
+        num_blocks = g1_b + g2_b
+        block_sizes = [g1_d] * g1_b + [g2_d] * g2_b
+        data_blocks: list[list[int]] = [[] for _ in range(num_blocks)]
+        idx = 0
+        for col_i in range(max(block_sizes)):
+            for b_i in range(num_blocks):
+                if col_i < block_sizes[b_i]:
+                    data_blocks[b_i].append(codewords[idx])
+                    idx += 1
+        ec_blocks: list[list[int]] = [[] for _ in range(num_blocks)]
+        for _ in range(ec_len):
+            for b_i in range(num_blocks):
+                ec_blocks[b_i].append(codewords[idx])
+                idx += 1
+
+        for b_i in range(num_blocks):
+            full_blk = data_blocks[b_i] + ec_blocks[b_i]
+            for root_idx in range(ec_len):
+                alpha = _GF_EXP[root_idx]
+                syn = 0
+                for byte_val in full_blk:
+                    syn = _gf_mul(syn, alpha) ^ byte_val
+                self.assertEqual(syn, 0, f"RS syndrome non-zero in block {b_i} root {root_idx}")
+
+        stream_bytes = [b for blk in data_blocks for b in blk]
+        stream_bits = [(b >> s) & 1 for b in stream_bytes for s in range(7, -1, -1)]
+        mode_ind = sum(stream_bits[i] << (3 - i) for i in range(4))
+        self.assertEqual(mode_ind, 0b0100)
+        char_len = sum(stream_bits[4 + i] << (15 - i) for i in range(16))
+        self.assertEqual(char_len, 234)
+        decoded_bytes = bytes(
+            sum(stream_bits[20 + i * 8 + k] << (7 - k) for k in range(8))
+            for i in range(char_len)
+        )
+        self.assertEqual(decoded_bytes.decode("utf-8"), pair_uri_234)
 
 
 class TestSyncEngineMocked(unittest.TestCase):
@@ -950,6 +1111,29 @@ class TestRealSynctoolBinary(unittest.TestCase):
             ping = engine.ping()
             self.assertFalse(ping["ok"])
             self.assertEqual(ping["error"], "未检测到同步组件")
+            engine.close()
+
+    def test_adaptive_pair_and_oneshot_routing(self) -> None:
+        engine = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
+        try:
+            with (
+                mock.patch.object(engine, "recv_oneshot", return_value={"ok": True, "kind": "recv"}) as m_recv,
+                mock.patch.object(engine, "pair_accept", wraps=engine.pair_accept),
+            ):
+                res1 = engine.pair_accept("synctool://oneshot?r=ABCD1234&m=1&v=1#s=0123456789abcdefghijkl")
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["kind"], "recv")
+                m_recv.assert_called_once()
+
+            with (
+                mock.patch.object(engine, "pair_accept", return_value={"ok": True, "kind": "pair_accept"}) as m_pair,
+                mock.patch.object(engine, "recv_oneshot", wraps=engine.recv_oneshot),
+            ):
+                res2 = engine.recv_oneshot("synctool://pair?r=ABCD1234&m=1&p=pair&v=1#s=0123456789abcdefghijkl")
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["kind"], "pair_accept")
+                m_pair.assert_called_once()
+        finally:
             engine.close()
 
 
