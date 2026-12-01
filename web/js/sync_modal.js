@@ -1,9 +1,14 @@
-/**
- * 润记 (RunNote) — 多端同步弹窗、分享感应舱、历史版本抽屉与快捷采集模块
- */
-
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
+
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+
+function isMobilePeer(d) {
+  const plat = String(d?.platform || '').toLowerCase();
+  if (plat === 'android' || plat === 'ios') return true;
+  return /android|ios|iphone|ipad|phone|pixel|xiaomi|huawei|oppo|vivo|samsung/i.test(d?.label || '');
+}
 
 let $ = (id) => document.getElementById(id);
 let state = null;
@@ -156,32 +161,29 @@ function detectSyncUriPurpose(raw) {
   return '';
 }
 
-/* ==========================================================================
-   v2 多端同步弹窗 (发送 / 接收 / 设备 + 中继配置)
-   ========================================================================== */
 async function openSyncModal(initialTab = 'send') {
   closePopovers();
   closeModals();
 
   let activeTab = initialTab;
-  let relayChoice = 'builtin'; // 'builtin' | 'custom'
+  let relayChoice = 'builtin';
   let customUriDraft = '';
-  let deviceLabelDraft = '润记 Windows';
+  let deviceLabelDraft = DEFAULT_DEVICE_LABEL;
   let syncStatus = {
     available: true,
     configured: true,
     relayMode: 'builtin',
     hasBuiltinRelay: true,
-    deviceLabel: '润记 Windows',
+    deviceLabel: DEFAULT_DEVICE_LABEL,
     statusText: '官方默认中继',
   };
   let pingText = '';
   let pingOk = null;
   let devices = [];
   let inboxItems = [];
-  let activeSession = null; // { sessionId, kind: 'oneshot'|'offer'|'accept'|'oneshot_recv', mode, uri, code, qrSvg, state, sas, role, peerLabel }
+  let activeSession = null;
   let pollTimer = null;
-  let pairSubMode = null; // null | 'qr' | 'sas' | 'accept'
+  let pairSubMode = null;
 
   const isDoneState = (st) => st === 'completed' || st === 'paired' || st === 'sent' || st === 'received';
   const isSasState = (st) => st === 'sas_required' || st === 'awaiting_sas';
@@ -227,7 +229,7 @@ async function openSyncModal(initialTab = 'send') {
     const st = await api.sync_get_status();
     if (st.ok) {
       syncStatus = st;
-      deviceLabelDraft = st.deviceLabel || deviceLabelDraft || '润记 Windows';
+      deviceLabelDraft = st.deviceLabel || deviceLabelDraft || DEFAULT_DEVICE_LABEL;
       if (syncChoice) {
         relayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
       }
@@ -403,23 +405,20 @@ async function openSyncModal(initialTab = 'send') {
       `;
     }
 
-    // 设备管理与配对
     const devHtml = devices.length
       ? devices
-          .map((d) => {
-            const isPhone = String(d.platform || '').toLowerCase() === 'android' || /android|phone|pixel|xiaomi|huawei|oppo|vivo|samsung/i.test(d.label || '');
-            return `
+          .map(
+            (d) => `
               <div class="sync-item-card">
                 <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-                  <span class="note-type-dot type-topology">${icons.ui(isPhone ? 'phone' : 'device', 14)}</span>
+                  <span class="note-type-dot type-topology">${icons.ui(isMobilePeer(d) ? 'phone' : 'device', 14)}</span>
                   <div class="sync-item-info">
                     <div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div>
                   </div>
                 </div>
                 <button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button>
-              </div>
-            `;
-          })
+              </div>`
+          )
           .join('')
       : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">暂无已配对设备</div>`;
 
@@ -465,7 +464,7 @@ async function openSyncModal(initialTab = 'send') {
       ? pingText
       : defaultStatusText;
     const isCustomSaved = syncStatus.relayMode === 'custom';
-    const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || '润记 Windows';
+    const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
 
     bodyEl.innerHTML = `
       <div class="relay-bar">
@@ -535,7 +534,7 @@ async function openSyncModal(initialTab = 'send') {
     $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
       relayChoice = 'builtin';
       if (syncStatus.relayMode === 'custom') {
-        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || '润记 Windows';
+        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
         const res = await api.sync_use_default_relay(label);
         if (!res.ok) return notify(res.error || '切换失败', 'error');
         pingText = '';
@@ -559,7 +558,7 @@ async function openSyncModal(initialTab = 'send') {
     });
 
     $('btn-sync-save-relay')?.addEventListener('click', async () => {
-      const label = $('sync-device-label')?.value.trim() || '润记 Windows';
+      const label = $('sync-device-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
       deviceLabelDraft = label;
       if (relayChoice === 'builtin') {
         const res = await api.sync_configure_relay('', label);
@@ -587,7 +586,7 @@ async function openSyncModal(initialTab = 'send') {
     });
 
     $('btn-sync-reset-default')?.addEventListener('click', async () => {
-      const label = $('sync-device-label')?.value.trim() || syncStatus.deviceLabel || '润记 Windows';
+      const label = $('sync-device-label')?.value.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
       deviceLabelDraft = label;
       const res = await api.sync_use_default_relay(label);
       if (!res.ok) return notify(res.error || '恢复失败', 'error');
@@ -844,9 +843,6 @@ async function openSyncModal(initialTab = 'send') {
   renderSyncBody();
 }
 
-/* ==========================================================================
-   v2 历史版本时间线抽屉
-   ========================================================================== */
 function toggleHistoryDrawer(force) {
   const next = typeof force === 'boolean' ? force : !state.historyOpen;
   state.historyOpen = next;
@@ -966,9 +962,6 @@ async function renderHistoryDrawer() {
   paint();
 }
 
-/* ==========================================================================
-   v2 全局速记浮窗 (Quick Capture)
-   ========================================================================== */
 function openQuickCaptureModal() {
   if (!state.status?.unlocked) {
     state.pendingQuickCapture = true;
@@ -995,7 +988,7 @@ function openQuickCaptureModal() {
         <input id="qc-tags" class="run-input" style="height:36px;" type="text" placeholder="#标签（可选，空格分隔）" autocomplete="off" />
         <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">
           <button id="qc-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
-          <button id="qc-save" class="btn btn-primary btn-sm" type="button">保存 (Ctrl+Enter)</button>
+          <button id="qc-save" class="btn btn-primary btn-sm" type="button">保存 (${IS_MAC ? '⌘Enter' : 'Ctrl+Enter'})</button>
         </div>
       </div>
     </div>
@@ -1096,9 +1089,6 @@ window.__runnoteFlushSave = () => {
   return flushPendingSave().then(() => true).catch(() => false);
 };
 
-/* ==========================================================================
-   v1.2 右侧「分享给其他设备」感应舱、先匹配后发送、来信角标与拖拽排位
-   ========================================================================== */
 function updateInboxBadge(count) {
   const n = Math.max(0, Number(count || 0));
   state.inboxCount = n;
@@ -1163,35 +1153,13 @@ function renderShareDock() {
   const devs = state.pairedDevices || [];
   const devCards = devs
     .map((d) => {
-      const isPhone = String(d.platform || '').toLowerCase() === 'android' || /android|phone|pixel|xiaomi|huawei|oppo|vivo|samsung/i.test(d.label || '');
-      return `
-        <div class="share-target-card" data-share-device="${escapeHtml(d.id)}" data-share-label="${escapeHtml(d.label || d.id)}">
-          <span class="share-target-icon">${icons.ui(isPhone ? 'phone' : 'device', 16)}</span>
-          <div class="share-target-text">
-            <div class="share-target-name">${escapeHtml(d.label || d.id)}</div>
-            <div class="share-target-sub" data-sub-default="${isPhone ? 'Android' : '已配对设备'}">${isPhone ? 'Android' : '已配对设备'}</div>
-          </div>
-        </div>
-      `;
+      const mobile = isMobilePeer(d);
+      const subTxt = mobile ? '移动设备' : '已配对设备';
+      return `<div class="share-target-card" data-share-device="${escapeHtml(d.id)}" data-share-label="${escapeHtml(d.label || d.id)}"><span class="share-target-icon">${icons.ui(mobile ? 'phone' : 'device', 16)}</span><div class="share-target-text"><div class="share-target-name">${escapeHtml(d.label || d.id)}</div><div class="share-target-sub" data-sub-default="${subTxt}">${subTxt}</div></div></div>`;
     })
     .join('');
 
-  els.shareDock.innerHTML = `
-    <div class="share-dock-head">
-      ${icons.ui('send', 15)}
-      <span>分享给其他设备</span>
-    </div>
-    <div class="share-dock-list">
-      ${devCards}
-      <div class="share-target-card is-match-new" data-share-device="" data-share-label="匹配新设备">
-        <span class="share-target-icon">${icons.ui('qr', 16)}</span>
-        <div class="share-target-text">
-          <div class="share-target-name">匹配新设备</div>
-          <div class="share-target-sub" data-sub-default="先匹配再发送">先匹配再发送</div>
-        </div>
-      </div>
-    </div>
-  `;
+  els.shareDock.innerHTML = `<div class="share-dock-head">${icons.ui('send', 15)}<span>分享给其他设备</span></div><div class="share-dock-list">${devCards}<div class="share-target-card is-match-new" data-share-device="" data-share-label="匹配新设备"><span class="share-target-icon">${icons.ui('qr', 16)}</span><div class="share-target-text"><div class="share-target-name">匹配新设备</div><div class="share-target-sub" data-sub-default="先匹配再发送">先匹配再发送</div></div></div></div>`;
 }
 
 function showShareDock() {
@@ -1218,7 +1186,7 @@ function openRelayInlineModal(noteTitle, onSaved) {
       </div>
       <div class="modal-body" style="gap:12px;">
         <span class="pending-note-pill">${icons.ui('send', 13)}<span>待发送：${escapeHtml(noteTitle || '无标题')}</span></span>
-        <input id="rly-label" class="run-input" type="text" placeholder="本机名称" value="润记 Windows" autocomplete="off" />
+        <input id="rly-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(DEFAULT_DEVICE_LABEL)}" autocomplete="off" />
         <input id="rly-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" autocomplete="off" />
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button id="rly-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
@@ -1240,7 +1208,7 @@ function openRelayInlineModal(noteTitle, onSaved) {
   });
   $('rly-save').addEventListener('click', async () => {
     const uri = $('rly-uri')?.value.trim() || '';
-    const label = $('rly-label')?.value.trim() || '润记 Windows';
+    const label = $('rly-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
     if (!uri) return notify('请粘贴 synctool://relay 中继链接', 'warn');
     if (!/synctool:\/\/relay/i.test(uri)) return notify('中继链接需包含 synctool://relay', 'warn');
     const res = await api.sync_configure_relay(uri, label);
