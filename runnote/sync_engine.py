@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import hashlib
 import hmac
 import html as html_lib
 import io
 import json
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -41,14 +43,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SYNCTOOL_VERSION = "v0.4.1"
+SYNCTOOL_VERSION = "v0.4.2"
+SYNCTOOL_FALLBACK_TAG = SYNCTOOL_VERSION
+
+
+def resolve_synctool_asset_name(plat: str | None = None, machine: str | None = None) -> str:
+    """Return the GitHub Release binary filename for `(plat, machine)`."""
+    eff_plat = plat or sys.platform
+    arch = (machine or platform.machine() or "").strip().lower()
+    if eff_plat == "win32":
+        return "synctool_windows_amd64.exe"
+    if eff_plat == "darwin":
+        return "synctool_darwin_arm64" if arch in ("arm64", "aarch64") else "synctool_darwin_amd64"
+    return "synctool_linux_arm64" if arch in ("arm64", "aarch64") else "synctool_linux_amd64"
+
+
+def default_device_label(plat: str | None = None) -> str:
+    return "润记 macOS" if (plat or sys.platform) == "darwin" else "润记 Windows"
+
+
 SYNCTOOL_RELEASE_URL = (
     f"https://github.com/yellowdking/synctool/releases/download/"
-    f"{SYNCTOOL_VERSION}/synctool_windows_amd64.exe"
+    f"{SYNCTOOL_VERSION}/{resolve_synctool_asset_name()}"
 )
 SYNCTOOL_APP_ID = "com.yellowdking.runnote"
 SYNCTOOL_SCHEMA = "runnote.note.v2"
-DEFAULT_DEVICE_LABEL = "润记 Windows"
+DEFAULT_DEVICE_LABEL = default_device_label()
 _SYNC_META_FILENAME = "runnote_sync_meta.json"
 _BUILTIN_RELAY_DOMAIN = b"runnote:builtin-relay:v1"
 _BUILTIN_RELAY_SEALED_HEX = (
@@ -135,36 +155,79 @@ def _app_root_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def find_synctool_binary(custom_path: str | Path | None = None) -> Path | None:
-    """Locate `synctool.exe` (or `synctool` on POSIX) across portable/dev/PATH locations."""
-    exe_name = "synctool.exe" if sys.platform == "win32" else "synctool"
+def _collect_macos_contents_dirs(exe_path: Path | None = None, meipass_path: Path | None = None) -> list[Path]:
+    found: list[Path] = []
+    for start in (exe_path, meipass_path):
+        if start is None:
+            continue
+        for parent in [start, *start.parents]:
+            if parent.name == "Contents" and parent not in found:
+                found.append(parent)
+            if parent.suffix == ".app":
+                cand = parent / "Contents"
+                if cand not in found:
+                    found.append(cand)
+    return found
+
+
+def find_synctool_binary(
+    custom_path: str | Path | None = None,
+    *,
+    plat: str | None = None,
+    machine: str | None = None,
+    root_dir: Path | None = None,
+    meipass_dir: str | Path | None = None,
+    executable_path: str | Path | None = None,
+) -> Path | None:
+    """Locate `synctool` across Windows portable, macOS `.app` bundle, `vendor/`, and `PATH`."""
+    eff_plat = plat or sys.platform
+    asset_name = resolve_synctool_asset_name(eff_plat, machine)
+    names = ["synctool.exe", asset_name] if eff_plat == "win32" else ["synctool", asset_name]
+    names = list(dict.fromkeys(names))
+
     candidates: list[Path] = []
     if custom_path:
         candidates.append(Path(custom_path))
     env_bin = os.environ.get("RUNNOTE_SYNCTOOL_BIN")
-    if env_bin:
+    if env_bin and custom_path is None and root_dir is None:
         candidates.append(Path(env_bin))
 
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / "bin" / exe_name)
+    mp = Path(meipass_dir) if meipass_dir else (Path(getattr(sys, "_MEIPASS")) if getattr(sys, "_MEIPASS", None) else None)
+    if mp is not None:
+        for nm in names:
+            candidates.append(mp / "bin" / nm)
+            candidates.append(mp / nm)
 
-    root = _app_root_dir()
-    candidates.extend(
-        [
-            root / "bin" / exe_name,
-            root / "_internal" / "bin" / exe_name,
-            root / "vendor" / exe_name,
-            root / exe_name,
-        ]
-    )
+    exe_p = Path(executable_path) if executable_path else (Path(sys.executable) if getattr(sys, "executable", None) else None)
+    for contents in _collect_macos_contents_dirs(exe_p, mp):
+        for sub in ("Frameworks", "Resources", "MacOS"):
+            for nm in names:
+                candidates.append(contents / sub / "bin" / nm)
+                candidates.append(contents / sub / nm)
+
+    root = root_dir if root_dir is not None else _app_root_dir()
+    for nm in names:
+        candidates.extend(
+            [
+                root / "bin" / nm,
+                root / "_internal" / "bin" / nm,
+                root / "vendor" / nm,
+                root / nm,
+            ]
+        )
+
     for cand in candidates:
         if cand.is_file():
+            if eff_plat != "win32" and not os.access(cand, os.X_OK):
+                with contextlib.suppress(OSError):
+                    os.chmod(cand, 0o755)
             return cand.resolve()
 
-    on_path = shutil.which(exe_name) or shutil.which("synctool")
-    if on_path:
-        return Path(on_path).resolve()
+    if root_dir is None:
+        for nm in names:
+            on_path = shutil.which(nm)
+            if on_path:
+                return Path(on_path).resolve()
     return None
 
 
@@ -188,24 +251,27 @@ def _check_binary_version(path: Path, expected: str = SYNCTOOL_VERSION) -> bool:
 
 
 def download_synctool_binary(dest_path: str | Path | None = None, timeout: float = 45.0, *, force: bool = False) -> Path:
-    """Download `synctool_windows_amd64.exe` from GitHub Release into `vendor/synctool.exe` (or `dest_path`)."""
-    target = Path(dest_path) if dest_path else (_app_root_dir() / "vendor" / "synctool.exe")
+    """Download platform `synctool` binary from GitHub Release into `vendor/` (or `dest_path`)."""
+    local_name = "synctool.exe" if sys.platform == "win32" else "synctool"
+    target = Path(dest_path) if dest_path else (_app_root_dir() / "vendor" / local_name)
     if not force and target.is_file() and target.stat().st_size > 100_000 and _check_binary_version(target, SYNCTOOL_VERSION):
         return target.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + f".{secrets.token_hex(4)}.tmp")
-    req = urllib.request.Request(SYNCTOOL_RELEASE_URL, headers={"User-Agent": "RunNote-Sync/1.0"})
+    dl_url = f"https://github.com/yellowdking/synctool/releases/download/{SYNCTOOL_VERSION}/{resolve_synctool_asset_name()}"
+    req = urllib.request.Request(dl_url, headers={"User-Agent": "RunNote-Sync/1.4"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
             shutil.copyfileobj(resp, out)
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o755)
         os.replace(tmp, target)
         return target.resolve()
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             if tmp.exists():
                 tmp.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -299,20 +365,30 @@ class SyncEngine:
             return cfg_dir
 
     @staticmethod
-    def _unpack_state_zip(blob: bytes, dest_dir: Path) -> None:
+    def _unpack_state_zip(blob: bytes, dest_dir: Path) -> bool:
         dest_resolved = dest_dir.resolve()
-        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = Path(info.filename)
-                if rel.is_absolute() or ".." in rel.parts:
-                    continue
-                target = (dest_dir / rel).resolve()
-                if dest_resolved not in target.parents and target != dest_resolved:
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(zf.read(info.filename))
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = Path(info.filename)
+                    if rel.is_absolute() or ".." in rel.parts:
+                        continue
+                    target = (dest_dir / rel).resolve()
+                    if dest_resolved not in target.parents and target != dest_resolved:
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(info.filename))
+            return True
+        except (zipfile.BadZipFile, OSError):
+            for child in list(dest_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        child.unlink()
+            return False
 
     def _persist_state(self) -> None:
         with self._lock:
@@ -1185,196 +1261,32 @@ class SyncEngine:
 
     def _stage_note_for_send(self, note_id: str) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
         """Decrypt note + referenced assets into a private temp dir for `synctool send` (runnote.note.v2)."""
-        from .vault import compute_note_content_hash, html_to_markdown
+        from .vault_codec import stage_parcel_files_for_send
 
         note = self._vault.get_note(note_id)
-        export_note = json.loads(json.dumps(note, ensure_ascii=False))
-        export_note["schemaVersion"] = 2
-
-        # Populate canonical markdown alongside HTML for Android Jetpack Compose interoperability
-        if export_note.get("type") == "text":
-            content = export_note.get("content") if isinstance(export_note.get("content"), dict) else {}
-            if content.get("html") and not content.get("markdown"):
-                content["markdown"] = html_to_markdown(str(content.get("html") or ""))
-            export_note["content"] = content
-
-        stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_send_{os.getpid()}_"))
-        try:
-            os.chmod(stage_dir, 0o700)
-        except OSError:
-            pass
-
-        note_file = stage_dir / "note.json"
-        note_file.write_text(json.dumps(export_note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-
-        file_specs: list[tuple[Path, str]] = [(note_file, "note")]
-        asset_metas: list[dict[str, str]] = []
-
-        for idx, aid in enumerate(self._collect_note_asset_ids(export_note)):
-            try:
-                data_url, mime = self._vault.get_asset(aid)
-            except Exception:
-                continue
-            b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
-            raw_bytes = base64.b64decode(b64_part)
-            ext = _MIME_TO_EXT.get((mime or "").lower(), ".bin")
-            fname = f"asset_{idx}_{aid[:12]}{ext}"
-            apath = stage_dir / fname
-            apath.write_bytes(raw_bytes)
-            file_specs.append((apath, "asset"))
-            asset_metas.append(
-                {
-                    "assetId": aid,
-                    "sha256": aid,
-                    "mime": mime or "application/octet-stream",
-                    "fileName": fname,
-                }
-            )
-
-        ocr_text = ""
-        if hasattr(self._vault, "get_note_ocr_text"):
-            try:
-                ocr_text = str(self._vault.get_note_ocr_text(note_id) or "")
-            except Exception:
-                ocr_text = ""
-        elif hasattr(self._vault, "_index") and isinstance(self._vault._index, dict):
-            ocr_text = str((self._vault._index.get(note_id) or {}).get("ocrText") or "")
-
-        sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-        local_hash = compute_note_content_hash(note)
-        content_hash = compute_note_content_hash(export_note)
-        rev = max(1, int(sync_meta.get("rev") or 1))
-        base_hash = str(sync_meta.get("baseHash") or "")
-        ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
-
         origin_device_id = ""
         if self._ephemeral_dir and self._ephemeral_dir.exists():
             ks = self._read_keystore_dict(self._ephemeral_dir)
             meta = self._read_sync_meta(self._ephemeral_dir)
             origin_device_id = str(meta.get("deviceId") or ks.get("device_id") or "")
-
-        inline_meta = {
-            "schemaVersion": 2,
-            "format": 2,
-            "noteId": str(note.get("id") or ""),
-            "title": str(note.get("title") or "未命名笔记")[:120],
-            "noteType": str(note.get("type") or "text"),
-            "rev": rev,
-            "contentHash": content_hash,
-            "localContentHash": local_hash,
-            "baseHash": base_hash,
-            "sortOrder": float(note.get("sortOrder", 0.0)),
-            "originDeviceId": origin_device_id,
-            "originPlatform": "windows",
-            "updatedAt": str(note.get("updatedAt") or ""),
-            "assetCount": len(asset_metas),
-            "assets": asset_metas,
-            "ocrText": ocr_text[:4000],
-            "ocrAssetIds": ocr_asset_ids,
-        }
-        meta_file = stage_dir / "meta.json"
-        meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        return stage_dir, meta_file, file_specs, inline_meta
+        return stage_parcel_files_for_send(
+            self._vault,
+            note_id,
+            asset_ids=self._collect_note_asset_ids(note),
+            mime_to_ext=_MIME_TO_EXT,
+            origin_device_id=origin_device_id,
+            origin_platform="macos" if sys.platform == "darwin" else "windows",
+        )
 
     def _import_pulled_parcel(self, manifest: Any, files: list[str]) -> list[dict[str, Any]]:
-        if not isinstance(manifest, dict):
-            return []
-        inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
-        blobs_meta = manifest.get("blobs") if isinstance(manifest.get("blobs"), list) else []
-        sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
+        from .vault_codec import import_pulled_parcel_into_vault
 
-        mime_by_name: dict[str, str] = {}
-        for am in inline.get("assets") or []:
-            if isinstance(am, dict) and am.get("fileName"):
-                mime_by_name[str(am["fileName"])] = str(am.get("mime") or "application/octet-stream")
-        for bm in blobs_meta:
-            if isinstance(bm, dict) and bm.get("name") and bm.get("mime"):
-                mime_by_name.setdefault(str(bm["name"]), str(bm["mime"]))
-
-        note_payload: dict[str, Any] | None = None
-        asset_files: list[Path] = []
-
-        for fstr in files or []:
-            fpath = Path(fstr)
-            if not fpath.is_file():
-                continue
-            fname = fpath.name
-            if note_payload is None and (fname == "note.json" or (fname.startswith("note_") and fname.endswith(".json"))):
-                try:
-                    parsed = json.loads(fpath.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict) and ("content" in parsed or "title" in parsed):
-                        note_payload = parsed
-                        continue
-                except Exception:
-                    pass
-            asset_files.append(fpath)
-
-        for af in asset_files:
-            raw = af.read_bytes()
-            mime = mime_by_name.get(af.name) or _EXT_TO_MIME.get(af.suffix.lower(), "application/octet-stream")
-            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-            self._vault.save_asset(data_url, mime=mime)
-
-        if note_payload is None:
-            if isinstance(inline.get("note"), dict):
-                note_payload = inline["note"]
-            elif isinstance(inline.get("text"), str):
-                text_body = inline["text"]
-                first_line = next((ln.strip() for ln in text_body.splitlines() if ln.strip()), "")
-                title = str(inline.get("title") or first_line[:36] or "同步笔记")
-                escaped_body = html_lib.escape(text_body).replace("\r\n", "\n").replace("\n", "<br>")
-                note_payload = {
-                    "type": "text",
-                    "title": title,
-                    "content": {"html": f"<p>{escaped_body}</p>", "markdown": text_body, "embeds": []},
-                }
-            else:
-                return []
-
-        sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
-        sender_label = str(sender.get("label") or "已配对设备").strip()
-        sender_platform = str(sender.get("platform") or inline.get("originPlatform") or "").strip()
-
-        if hasattr(self._vault, "apply_incoming_sync_note"):
-            merge_res = self._vault.apply_incoming_sync_note(
-                note_payload,
-                sender_id=sender_id,
-                sender_label=sender_label,
-                sender_platform=sender_platform,
-                incoming_meta=inline,
-                snapshot_cb=getattr(self._vault, "create_note_snapshot", None),
-            )
-            summary = merge_res["summary"]
-            item: dict[str, Any] = {
-                "id": summary["id"],
-                "title": summary["title"],
-                "type": summary["type"],
-                "action": merge_res.get("action", "updated"),
-                "summary": summary,
-            }
-            if merge_res.get("conflictCopy"):
-                item["conflictCopy"] = merge_res["conflictCopy"]
-            return [item]
-
-        # Legacy fallback for custom mock vaults without apply_incoming_sync_note
-        note_id = str(note_payload.get("id") or "").strip()
-        if note_id:
-            try:
-                self._vault.get_note(note_id)
-                if hasattr(self._vault, "create_note_snapshot"):
-                    self._vault.create_note_snapshot(note_id, label="同步前")
-            except Exception:
-                pass
-            _, summary = self._vault.save_note(note_payload)
-        else:
-            _, summary = self._vault.create_note(note_payload)
-        imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
-        if imported_ocr and hasattr(self._vault, "update_note_ocr_text"):
-            try:
-                self._vault.update_note_ocr_text(summary["id"], imported_ocr, append=False)
-            except Exception:
-                pass
-        return [{"id": summary["id"], "title": summary["title"], "type": summary["type"], "action": "updated"}]
+        return import_pulled_parcel_into_vault(
+            self._vault,
+            manifest,
+            files,
+            ext_to_mime=_EXT_TO_MIME,
+        )
 
     # ---- Send, Share & Receive ----
 
