@@ -1036,7 +1036,7 @@ class TestSyncEngineMocked(unittest.TestCase):
 
 
 class TestRealSynctoolBinary(unittest.TestCase):
-    """Real binary verification against vendor/synctool.exe (v0.3.1)."""
+    """Real binary verification against vendor/synctool.exe (v0.4.1)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1048,11 +1048,14 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_real_synctool_version_status_ping_and_redaction(self) -> None:
+        from runnote.sync_engine import SYNCTOOL_VERSION
+
+        self.assertEqual(SYNCTOOL_VERSION, "v0.4.1")
         binary = find_synctool_binary()
         if binary is None:
             self.skipTest("synctool binary not present")
 
-        # 1. Verify --json version
+        # 1. Verify --json version matches v0.4.1
         proc = subprocess.run(
             [str(binary), "--json", "version"],
             capture_output=True,
@@ -1063,7 +1066,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         _, ver_data, err = parse_ndjson_output(proc.stdout)
         self.assertIsNone(err)
-        self.assertTrue(str(ver_data.get("version", "")).startswith("v"))
+        self.assertEqual(str(ver_data.get("version", "")), "v0.4.1")
 
         # 2. Verify SyncEngine built-in status + unconfigured fallback error handling (minimalist copy)
         engine = SyncEngine(self.vault, bin_path=binary)
@@ -1135,6 +1138,76 @@ class TestRealSynctoolBinary(unittest.TestCase):
                 m_pair.assert_called_once()
         finally:
             engine.close()
+
+    def test_v041_error_map_deploy_cmd_and_stale_binary_refresh(self) -> None:
+        import hashlib
+        from runnote.qr_codec import _ERROR_CODE_MAP, _map_sync_error
+        from scripts import build_portable
+
+        # 1. All 8 newly added v0.4.1 error codes map to clean minimalist Chinese without technical jargon
+        new_codes = (
+            "ERR_REPLAY_DETECTED",
+            "ERR_DOWNLOAD_LIMIT_EXCEEDED",
+            "ERR_INVALID_STATE",
+            "ERR_CONFLICT",
+            "ERR_CHUNK_TOO_LARGE",
+            "ERR_STREAM_TRUNCATED",
+            "ERR_UNSUPPORTED_VERSION",
+            "ERR_INTERRUPTED_RESUMABLE",
+        )
+        for code in new_codes:
+            self.assertIn(code, _ERROR_CODE_MAP)
+            msg = _map_sync_error({"code": code})
+            self.assertTrue(msg and msg != "同步操作失败")
+            for forbidden in ("ERR_", "AES", "X25519", "Ed25519", "HMAC"):
+                self.assertNotIn(forbidden, msg)
+
+        # 2. RELAY_DEPLOY_CMD in web/js/sync_modal.js includes SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true
+        sync_modal_js = (ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
+        self.assertIn("SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true", sync_modal_js)
+
+        # 3. build_portable.ensure_synctool_binary replaces stale v0.3.1 binary and keeps matching v0.4.1 binary
+        self.assertEqual(build_portable.SYNCTOOL_FALLBACK_TAG, "v0.4.1")
+        fake_vendor = Path(self._tmp.name) / "vendor_test"
+        fake_vendor.mkdir(parents=True, exist_ok=True)
+        stale_exe = fake_vendor / "synctool.exe"
+        stale_exe.write_bytes(b"X" * 150_000)
+
+        new_payload = b"NEW_V041_BIN_" + (b"Z" * 150_000)
+        new_sha = hashlib.sha256(new_payload).hexdigest()
+
+        def fake_http_get(url: str, timeout: int = 30) -> bytes:
+            if url.endswith("/releases/latest"):
+                return json.dumps(
+                    {
+                        "assets": [
+                            {"name": "synctool_windows_amd64.exe", "browser_download_url": "https://example.test/synctool.exe"},
+                            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/SHA256SUMS.txt"},
+                        ]
+                    }
+                ).encode("utf-8")
+            if url.endswith("SHA256SUMS.txt"):
+                return f"{new_sha}  synctool_windows_amd64.exe\n".encode("utf-8")
+            return new_payload
+
+        with (
+            mock.patch.object(build_portable, "VENDOR_DIR", fake_vendor),
+            mock.patch.object(build_portable, "_binary_matches_version", return_value=False),
+            mock.patch.object(build_portable, "_http_get_bytes", side_effect=fake_http_get) as m_get,
+        ):
+            refreshed = build_portable.ensure_synctool_binary("v0.4.1")
+            self.assertEqual(refreshed, stale_exe)
+            self.assertEqual(stale_exe.read_bytes(), new_payload)
+            self.assertGreaterEqual(m_get.call_count, 2)
+
+        with (
+            mock.patch.object(build_portable, "VENDOR_DIR", fake_vendor),
+            mock.patch.object(build_portable, "_binary_matches_version", return_value=True),
+            mock.patch.object(build_portable, "_http_get_bytes") as m_get_cached,
+        ):
+            kept = build_portable.ensure_synctool_binary("v0.4.1")
+            self.assertEqual(kept, stale_exe)
+            m_get_cached.assert_not_called()
 
 
 if __name__ == "__main__":
