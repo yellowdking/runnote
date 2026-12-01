@@ -9,6 +9,7 @@ Uses envelope encryption:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -39,6 +40,13 @@ DEFAULT_KDF_PARAMS = {
     "memory_cost": 65536,  # 64 MiB
     "iterations": 3,
     "lanes": 4,
+    "key_len": 32,
+}
+
+DEFAULT_PBKDF2_ITERATIONS = 210_000
+DEFAULT_PBKDF2_PARAMS = {
+    "algorithm": "pbkdf2_sha256",
+    "iterations": DEFAULT_PBKDF2_ITERATIONS,
     "key_len": 32,
 }
 
@@ -75,19 +83,56 @@ def derive_kek(
     password: str,
     salt: bytes,
     *,
+    algorithm: str = "argon2id",
     memory_cost: int = DEFAULT_KDF_PARAMS["memory_cost"],
     iterations: int = DEFAULT_KDF_PARAMS["iterations"],
     lanes: int = DEFAULT_KDF_PARAMS["lanes"],
     key_len: int = DEFAULT_KDF_PARAMS["key_len"],
 ) -> bytes:
-    kdf = Argon2id(
-        salt=salt,
-        length=key_len,
-        iterations=iterations,
-        lanes=lanes,
-        memory_cost=memory_cost,
-    )
-    return kdf.derive(password.encode("utf-8"))
+    alg = (algorithm or "argon2id").strip().lower()
+    pwd_bytes = password.encode("utf-8")
+    dk_len = max(16, int(key_len))
+    if alg in ("pbkdf2_sha256", "pbkdf2-sha256", "pbkdf2"):
+        return hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt, max(1, int(iterations)), dklen=dk_len)
+    if alg == "argon2id":
+        kdf = Argon2id(
+            salt=salt,
+            length=dk_len,
+            iterations=max(1, int(iterations)),
+            lanes=max(1, int(lanes)),
+            memory_cost=max(8, int(memory_cost)),
+        )
+        return kdf.derive(pwd_bytes)
+    raise VaultCorruptionError(f"不支持的密钥派生算法: {algorithm}")
+
+
+def derive_kek_from_params(password: str, kdf: dict[str, Any]) -> bytes:
+    """Derive 256-bit KEK from a manifest `kdf` dict (`argon2id` or `pbkdf2_sha256`, `key_len` or `keyLen`)."""
+    if not isinstance(kdf, dict) or "salt" not in kdf:
+        raise VaultCorruptionError("清单密钥参数无效")
+    alg = str(kdf.get("algorithm") or "argon2id").strip().lower()
+    salt = b64d(str(kdf["salt"]))
+    raw_klen = kdf.get("key_len") if kdf.get("key_len") is not None else kdf.get("keyLen")
+    key_len = int(raw_klen) if raw_klen is not None else 32
+    if alg in ("pbkdf2_sha256", "pbkdf2-sha256", "pbkdf2"):
+        iters = int(kdf.get("iterations") or DEFAULT_PBKDF2_ITERATIONS)
+        return derive_kek(password, salt, algorithm="pbkdf2_sha256", iterations=iters, key_len=key_len)
+    if alg == "argon2id":
+        raw_mem = kdf.get("memory_cost") if kdf.get("memory_cost") is not None else kdf.get("memoryCost")
+        raw_lanes = kdf.get("lanes") if kdf.get("lanes") is not None else kdf.get("parallelism")
+        mem = int(raw_mem) if raw_mem is not None else DEFAULT_KDF_PARAMS["memory_cost"]
+        iters = int(kdf.get("iterations") or DEFAULT_KDF_PARAMS["iterations"])
+        lanes = int(raw_lanes) if raw_lanes is not None else DEFAULT_KDF_PARAMS["lanes"]
+        return derive_kek(
+            password,
+            salt,
+            algorithm="argon2id",
+            memory_cost=mem,
+            iterations=iters,
+            lanes=lanes,
+            key_len=key_len,
+        )
+    raise VaultCorruptionError(f"不支持的密钥派生算法: {alg}")
 
 
 def _wrap_aad(vault_id: str, auth_mode: str, version: int) -> bytes:
