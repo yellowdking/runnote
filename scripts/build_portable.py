@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 BUILD_DIR = ROOT / "build"
 DIST_DIR = ROOT / "dist"
 VENDOR_DIR = ROOT / "vendor"
@@ -423,6 +426,8 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         str(BUILD_DIR / "pyinstaller"),
         "--specpath",
         str(BUILD_DIR),
+        "--paths",
+        str(ROOT),
         "--add-data",
         f"{web_dir}:web",
         "--add-data",
@@ -482,6 +487,12 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
 
     # Strip extended attributes & apply mandatory ad-hoc signature for Apple Silicon / Gatekeeper
     subprocess.run(["xattr", "-cr", str(app_bundle)], check=False)
+    for dirpath, _dirnames, filenames in os.walk(app_bundle / "Contents"):
+        for fn in filenames:
+            if fn == "synctool":
+                p = Path(dirpath) / fn
+                if not p.is_symlink():
+                    subprocess.run(["codesign", "--force", "--sign", "-", str(p)], check=True)
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_bundle)], check=True)
 
@@ -598,6 +609,8 @@ def build() -> int:
         str(BUILD_DIR / "pyinstaller"),
         "--specpath",
         str(BUILD_DIR),
+        "--paths",
+        str(ROOT),
         "--add-data",
         f"{web_dir}{sep}web",
         "--add-data",
@@ -632,7 +645,7 @@ def build() -> int:
 
     for stray in (DIST_DIR / "RunNoteConfig", DIST_DIR / "RunNoteData"):
         if stray.exists():
-            shutil.rmtree(str(stray), ignore_errors=True)
+            shutil.rmtree(stray, ignore_errors=True)
 
     exe_path = DIST_DIR / "RunNote.exe"
     if not exe_path.is_file():
