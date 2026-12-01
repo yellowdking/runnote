@@ -1,4 +1,4 @@
-"""Desktop launcher for 润记 (RunNote) using Edge WebView2 via pywebview + Win32 tray."""
+"""Desktop launcher for 润记 (RunNote) across Windows (Edge WebView2) and macOS (Cocoa WKWebView)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import atexit
 import ctypes
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +16,13 @@ from pathlib import Path
 
 from . import __app_name__
 from .api import RunNoteApi
+from .mac_window import (
+    activate_macos_window,
+    apply_macos_window_theme,
+    call_on_main_thread,
+    ensure_macos_edit_menu,
+    install_macos_dock_reopen_handler,
+)
 from .vault import VaultManager, resolve_app_dir
 from .win_dwm import apply_window_theme, get_webview_hwnd
 
@@ -22,32 +30,41 @@ TEMP_PREFIX = "RunNote_wv2_"
 
 
 def resolve_web_dir() -> Path:
-    """Resolve bundled `web/` folder for both PyInstaller onefile/onedir builds and dev runs."""
+    """Resolve bundled `web/` folder for PyInstaller onefile/onedir/.app builds and dev runs."""
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         candidate = Path(meipass) / "web"
         if candidate.is_dir():
             return candidate
-    candidate = resolve_app_dir() / "web"
-    if candidate.is_dir():
-        return candidate
+    app_dir = resolve_app_dir()
+    for candidate in (
+        app_dir / "web",
+        app_dir.parent / "Resources" / "web",
+        app_dir.parent / "Frameworks" / "web",
+    ):
+        if candidate.is_dir():
+            return candidate
     return Path(__file__).resolve().parent.parent / "web"
 
 
 def resolve_icon_path() -> Path | None:
-    """Locate bundled runnote.ico for the Windows system tray."""
-    candidates = []
+    """Locate bundled tray icon (`runnote.ico` on Windows, `runnote_tray.png` on macOS)."""
+    names = ("runnote_tray.png", "runnote.icns") if sys.platform == "darwin" else ("runnote.ico",)
+    candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / "runnote.ico")
     app_dir = resolve_app_dir()
-    candidates.extend(
-        [
-            app_dir / "runnote.ico",
-            app_dir / "_internal" / "runnote.ico",
-            app_dir / "build" / "runnote.ico",
-        ]
-    )
+    for name in names:
+        if meipass:
+            candidates.append(Path(meipass) / name)
+        candidates.extend(
+            [
+                app_dir / name,
+                app_dir / "_internal" / name,
+                app_dir.parent / "Resources" / name,
+                app_dir.parent / "Frameworks" / name,
+                app_dir / "build" / name,
+            ]
+        )
     for c in candidates:
         if c.is_file():
             return c
@@ -73,12 +90,14 @@ def _pid_is_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
     except OSError:
         return False
 
 
 def sweep_stale_webview_temps() -> None:
-    """Remove leftover %TEMP%\\RunNote_wv2_<pid> folders from prior crashed runs."""
+    """Remove leftover temp `RunNote_wv2_<pid>` folders from prior crashed runs."""
     temp_root = Path(tempfile.gettempdir())
     my_pid = os.getpid()
     for item in temp_root.glob(f"{TEMP_PREFIX}*"):
@@ -102,7 +121,21 @@ def create_ephemeral_webview_dir() -> Path:
     return path
 
 
+def _ui_call(fn) -> None:
+    """Dispatch window mutations onto Cocoa main thread on macOS; call directly elsewhere."""
+    if sys.platform == "darwin":
+        call_on_main_thread(fn)
+    else:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
 def _bring_window_to_front(window) -> None:
+    if sys.platform == "darwin":
+        activate_macos_window(window)
+        return
     try:
         window.restore()
     except Exception:
@@ -122,17 +155,82 @@ def _bring_window_to_front(window) -> None:
                 pass
 
 
+def run_self_test() -> int:
+    """Headless startup & packaging self-test (imports, vault crypto roundtrip, synctool probe)."""
+    import cryptography  # noqa: F401
+    import webview  # noqa: F401
+
+    from . import lan_scan, ocr_client, qr_codec, tray  # noqa: F401
+    from .sync_engine import SyncEngine
+
+    if sys.platform == "darwin":
+        import AppKit  # type: ignore[import-not-found]  # noqa: F401
+        import WebKit  # type: ignore[import-not-found]  # noqa: F401
+        from PyObjCTools import AppHelper  # type: ignore[import-not-found]  # noqa: F401
+
+    web_dir = resolve_web_dir()
+    if not (web_dir / "index.html").is_file():
+        raise RuntimeError(f"Missing bundled frontend index.html in {web_dir}")
+
+    fast_kdf = {
+        "algorithm": "argon2id",
+        "memory_cost": 8192,
+        "iterations": 1,
+        "lanes": 1,
+        "key_len": 32,
+    }
+    with tempfile.TemporaryDirectory(prefix="RunNote_selftest_") as tmp:
+        vm = VaultManager(data_dir=Path(tmp) / "vault", kdf_params=fast_kdf)
+        vm.init_vault(mode="local", password="")
+        note, _ = vm.create_note({"type": "text", "title": "SelfTest", "content": {"html": "<p>ok</p>"}})
+        loaded = vm.get_note(note["id"])
+        if loaded.get("title") != "SelfTest":
+            raise RuntimeError("Vault note roundtrip mismatch")
+        vm.set_or_change_password("", "pass1234")
+        vm.lock()
+        vm.unlock("pass1234")
+        bak_path = Path(tmp) / "test.rnbak"
+        if vm.export_backup(bak_path) < 1 or not bak_path.is_file():
+            raise RuntimeError("Backup export failed")
+
+        engine = SyncEngine(vm)
+        bin_path = engine.bin_path
+        if getattr(sys, "frozen", False) and bin_path is None:
+            raise RuntimeError("Bundled synctool binary missing in frozen package")
+        if bin_path is not None:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+            proc = subprocess.run(
+                [str(bin_path), "version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=creationflags,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"synctool version check failed: rc={proc.returncode}")
+        engine.close()
+        vm.force_clear_memory()
+
+    print("SELF_TEST_OK", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="润记 (RunNote)")
-    parser.add_argument("--data-dir", type=str, default=None, help="Override sibling RunNoteConfig directory")
-    parser.add_argument("--debug", action="store_true", help="Enable WebView2 developer tools")
-    parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray & global hotkey")
+    parser.add_argument("--data-dir", type=str, default=None, help="Override data directory")
+    parser.add_argument("--debug", action="store_true", help="Enable WebView developer tools")
+    parser.add_argument("--no-tray", action="store_true", help="Disable system tray & global hotkey")
+    parser.add_argument("--self-test", action="store_true", help="Run headless self-test and exit")
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
 
     sweep_stale_webview_temps()
     ephemeral_dir = create_ephemeral_webview_dir()
 
-    # VaultManager.__init__ immediately creates sibling RunNoteConfig/ (and migrates legacy RunNoteData/)
     vault = VaultManager(data_dir=args.data_dir)
     api = RunNoteApi(vault)
     tray_state: dict = {
@@ -140,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         "quitting": False,
         "closing_flushed": False,
         "tray": None,
+        "tray_started": False,
         "last_size": (1280, 820),
     }
     cleaned = threading.Event()
@@ -181,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     api.attach_window(window)
 
     def _flush_frontend_save(timeout: float = 0.6) -> None:
-        """Run frontend flush off the WinForms STA thread with a strict timeout."""
+        """Run frontend flush off the UI thread with a strict timeout."""
         done = threading.Event()
 
         def _invoke():
@@ -195,7 +294,6 @@ def main(argv: list[str] | None = None) -> int:
         t = threading.Thread(target=_invoke, daemon=True)
         t.start()
         done.wait(timeout=timeout)
-        # Brief grace period for any in-flight save_note IPC call to finish
         time.sleep(0.05)
 
     def _capture_and_persist_window_size() -> None:
@@ -217,10 +315,7 @@ def main(argv: list[str] | None = None) -> int:
                 tray.stop()
             except Exception:
                 pass
-        try:
-            window.destroy()
-        except Exception:
-            pass
+        _ui_call(window.destroy)
 
     def _on_tray_show():
         _bring_window_to_front(window)
@@ -263,15 +358,11 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     def _on_closing():
-        # Never call window.evaluate_js() synchronously on the WinForms STA UI thread!
         with close_lock:
             if tray_state["closing_flushed"]:
                 return True
             if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
-                try:
-                    window.hide()
-                except Exception:
-                    pass
+                _ui_call(window.hide)
                 threading.Thread(
                     target=lambda: (_flush_frontend_save(timeout=0.6), _capture_and_persist_window_size()),
                     daemon=True,
@@ -285,18 +376,51 @@ def main(argv: list[str] | None = None) -> int:
     window.events.resized += _on_resized
     window.events.closing += _on_closing
 
+    def _start_macos_tray_once() -> None:
+        if sys.platform != "darwin" or args.no_tray or tray_state["tray_started"]:
+            return
+        tray_state["tray_started"] = True
+        try:
+            from .tray import RunNoteTray
+
+            init_hk = "Ctrl+Alt+N"
+            if vault.is_unlocked:
+                try:
+                    cfg = vault.get_config()
+                    tray_state["minimize_to_tray"] = bool(cfg.get("minimizeToTray", False))
+                    init_hk = str(cfg.get("quickCaptureHotkey") or "Ctrl+Alt+N")
+                except Exception:
+                    pass
+            tray_state["tray"] = RunNoteTray(
+                icon_path=resolve_icon_path(),
+                on_show=_on_tray_show,
+                on_quick_capture=_on_tray_quick_capture,
+                on_lock=_on_tray_lock,
+                on_quit=_on_tray_quit,
+                hotkey=init_hk,
+                auto_start=True,
+            )
+        except Exception:
+            tray_state["tray"] = None
+
     def _on_shown_or_loaded():
-        hwnd = get_webview_hwnd(window)
-        if hwnd:
-            apply_window_theme(hwnd, api._current_theme)
-        # Apply saved window size once unlocked if available
+        if sys.platform == "win32":
+            hwnd = get_webview_hwnd(window)
+            if hwnd:
+                apply_window_theme(hwnd, api._current_theme)
+        elif sys.platform == "darwin":
+            apply_macos_window_theme(window, api._current_theme)
+            ensure_macos_edit_menu()
+            install_macos_dock_reopen_handler(lambda: _bring_window_to_front(window))
+            _start_macos_tray_once()
+
         if vault.is_unlocked:
             try:
                 cfg = vault.get_config()
                 sw = int(cfg.get("windowWidth") or 1280)
                 sh = int(cfg.get("windowHeight") or 820)
                 if 960 <= sw <= 2560 and 640 <= sh <= 1600 and (sw != 1280 or sh != 820):
-                    window.resize(sw, sh)
+                    _ui_call(lambda: window.resize(sw, sh))
             except Exception:
                 pass
 
@@ -319,9 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             tray_state["tray"] = None
 
+    gui_backend = "edgechromium" if sys.platform == "win32" else ("cocoa" if sys.platform == "darwin" else None)
+
     try:
         webview.start(
-            gui="edgechromium",
+            gui=gui_backend,
             http_server=True,
             debug=args.debug,
             private_mode=True,
