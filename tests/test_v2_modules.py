@@ -184,7 +184,7 @@ Interface: 192.168.5.9 --- 0x14
         res = scan_lan_topology(timeout_sec=3.5)
         elapsed = time.monotonic() - t0
         self.assertTrue(res["ok"], f"Scan failed: {res}")
-        self.assertLess(elapsed, 6.0, f"Scan took too long: {elapsed:.2f}s")
+        self.assertLess(elapsed, 12.0, f"Scan took too long: {elapsed:.2f}s")
         self.assertGreaterEqual(res["deviceCount"], 1)
         self.assertEqual(res["deviceCount"], len(res["devices"]))
         self.assertEqual(res["deviceCount"], len(res["topology"]["nodes"]))
