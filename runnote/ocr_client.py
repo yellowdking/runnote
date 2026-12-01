@@ -30,26 +30,101 @@ from typing import Any, NamedTuple
 
 __all__ = [
     "DEFAULT_OCR_PORT",
+    "OCR_DEPLOY_CMD",
     "OHP_PROTOCOL_KEY",
     "OHP_VERSION",
     "ParsedOcrEndpoint",
     "build_hmac_headers",
+    "clear_session_cache",
     "compute_handshake_proof",
     "decode_data_url",
     "derive_session_key",
+    "has_builtin_ocr",
+    "is_builtin_ocr_host",
     "make_tiny_png",
     "ocr_ping",
     "ocr_recognize_bytes",
     "ocr_recognize_data_url",
     "parse_ocr_endpoint",
+    "redact_builtin_ocr",
 ]
 
 DEFAULT_OCR_PORT = 18620
+OCR_DEPLOY_CMD = (
+    "# 1. 启动文字识别服务（放行 TCP 18620）\n"
+    "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n"
+    "# 2. 验证服务状态\n"
+    "curl http://127.0.0.1:18620/health"
+)
 OHP_VERSION = "OHP-v1"
 OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
 _CLIENT_ID = "runnote/1.2"
-_USER_AGENT = "RunNote/1.2"
+_USER_AGENT = "RunNote/1.3"
 _TICKET_REFRESH_MARGIN_S = 60.0
+
+_BUILTIN_OCR_APP_ID = b"com.yellowdking.runnote"
+_BUILTIN_OCR_DOMAIN = b"runnote:builtin-ocr:v1"
+_BUILTIN_OCR_SEALED_HEX = "3ad98c232d070dc6f1166478614fb609d2ddd4"
+
+
+def _unseal_builtin_ocr_endpoint() -> tuple[str, int]:
+    """Unseal the built-in official OCR host and port strictly in memory."""
+    sealed_hex = (_BUILTIN_OCR_SEALED_HEX or "").strip()
+    if not sealed_hex:
+        return "", DEFAULT_OCR_PORT
+    try:
+        raw = bytes.fromhex(sealed_hex)
+        stream = bytearray()
+        ctr = 0
+        while len(stream) < len(raw):
+            stream.extend(
+                hmac.new(_BUILTIN_OCR_APP_ID, _BUILTIN_OCR_DOMAIN + ctr.to_bytes(4, "big"), hashlib.sha256).digest()
+            )
+            ctr += 1
+        unsealed = bytes(a ^ b for a, b in zip(raw, stream[: len(raw)])).decode("utf-8").strip()
+        host, sep, port_str = unsealed.rpartition(":")
+        if not sep or not host:
+            return "", DEFAULT_OCR_PORT
+        return host.strip(), int(port_str)
+    except Exception:
+        return "", DEFAULT_OCR_PORT
+
+
+def has_builtin_ocr() -> bool:
+    """Return True when the built-in official OCR endpoint is available."""
+    host, _ = _unseal_builtin_ocr_endpoint()
+    return bool(host)
+
+
+def is_builtin_ocr_host(host: str) -> bool:
+    """Return True if `host` matches the sealed built-in official OCR host."""
+    cand = (host or "").strip().lower()
+    if not cand:
+        return False
+    with contextlib.suppress(ValueError):
+        cand = parse_ocr_endpoint(cand, DEFAULT_OCR_PORT).host.lower()
+    b_host, _ = _unseal_builtin_ocr_endpoint()
+    return bool(b_host and cand == b_host.lower())
+
+
+def redact_builtin_ocr(text: str) -> str:
+    """Strip any accidental built-in official OCR host/URL from diagnostic strings."""
+    out = str(text or "")
+    if not out:
+        return ""
+    b_host, b_port = _unseal_builtin_ocr_endpoint()
+    if not b_host:
+        return out
+    for token in (
+        f"https://{b_host}:{b_port}",
+        f"http://{b_host}:{b_port}",
+        f"https://{b_host}",
+        f"http://{b_host}",
+        f"{b_host}:{b_port}",
+        b_host,
+    ):
+        out = out.replace(token, "[已隐藏]")
+    return out
 
 _KNOWN_ENDPOINT_SUFFIXES: tuple[str, ...] = (
     "/v1/ocr/batch",
@@ -315,7 +390,7 @@ def _open_url(req: urllib.request.Request, timeout: float):
 
 def _map_http_error(code: int) -> dict[str, Any]:
     if code == 401:
-        return {"ok": False, "error": "服务握手失败", "code": "AUTH_FAILED"}
+        return {"ok": False, "error": "服务校验失败", "code": "AUTH_FAILED"}
     if code == 403:
         return {"ok": False, "error": "访问被拒绝", "code": "FORBIDDEN"}
     if code == 404:
@@ -483,16 +558,22 @@ def _execute_ohp_request(
 
 
 def ocr_ping(
-    host: str,
+    host: str = "",
     port: int | str = DEFAULT_OCR_PORT,
     timeout: float = 8.0,
+    *,
+    mode: str = "",
 ) -> dict[str, Any]:
-    """Test live `OHP-v1` handshake + signed `/v1/models` connectivity using ONLY `host` & `port`.
+    """Test live connectivity using `(host, port)` or `mode='builtin'`.
 
     Returns `{"ok": True, "latencyMs": int, "statusText": "已连通 118ms"}` or minimalist error.
     """
+    eff_host, eff_port = host, port
+    if str(mode or "").strip().lower() == "builtin":
+        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
+
     try:
-        ep = parse_ocr_endpoint(host, port)
+        ep = parse_ocr_endpoint(eff_host, eff_port)
     except ValueError:
         return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
 
@@ -517,23 +598,41 @@ def ocr_ping(
         code = exc.code
         with contextlib.suppress(Exception):
             exc.close()
+        if code == 404:
+            with contextlib.suppress(Exception):
+                req = urllib.request.Request(
+                    f"{ep.base_url}/health",
+                    headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+                    method="GET",
+                )
+                with _open_url(req, timeout=eff_timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        ms = max(1, round((time.perf_counter() - t0) * 1000))
+                        return {"ok": True, "latencyMs": ms, "statusText": f"已连通 {ms}ms"}
         return _map_http_error(code)
     except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
         return _map_network_error(exc)
+    except Exception:
+        return {"ok": False, "error": "无法连接识别服务", "code": "CONNECTION_ERROR"}
 
 
 def ocr_recognize_bytes(
     image_bytes: bytes,
     mime: str = "image/png",
     *,
-    host: str,
+    host: str = "",
     port: int | str = DEFAULT_OCR_PORT,
+    mode: str = "",
     fmt: str = "text",
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Recognize text from image/PDF bytes via `OHP-v1` using ONLY `host` & `port`."""
+    """Recognize text from image/PDF bytes using `(host, port)` or `mode='builtin'`."""
+    eff_host, eff_port = host, port
+    if str(mode or "").strip().lower() == "builtin":
+        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
+
     try:
-        ep = parse_ocr_endpoint(host, port)
+        ep = parse_ocr_endpoint(eff_host, eff_port)
     except ValueError:
         return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
 
@@ -570,6 +669,8 @@ def ocr_recognize_bytes(
         return _map_http_error(code)
     except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
         return _map_network_error(exc)
+    except Exception:
+        return {"ok": False, "error": "识别请求失败", "code": "OCR_ERROR"}
 
     elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
     decoded_text = resp_bytes.decode("utf-8", errors="replace")
@@ -599,12 +700,13 @@ def ocr_recognize_bytes(
 def ocr_recognize_data_url(
     data_url: str,
     *,
-    host: str,
+    host: str = "",
     port: int | str = DEFAULT_OCR_PORT,
+    mode: str = "",
     fmt: str = "text",
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Decode a Base64 data URL and run `OHP-v1` OCR using ONLY `host` & `port`."""
+    """Decode a Base64 data URL and run OCR using `(host, port)` or `mode='builtin'`."""
     try:
         img_bytes, mime = decode_data_url(data_url)
     except ValueError:
@@ -615,6 +717,7 @@ def ocr_recognize_data_url(
         mime=mime,
         host=host,
         port=port,
+        mode=mode,
         fmt=fmt,
         timeout=timeout,
     )
