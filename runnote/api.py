@@ -195,9 +195,9 @@ class RunNoteApi:
     def get_vault_status(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.status()})
 
-    def init_vault(self, mode: str = "password", password: str = "") -> dict[str, Any]:
+    def init_vault(self, mode: str = "local", password: str = "") -> dict[str, Any]:
         def _run():
-            data = self._vault.init_vault(mode=mode, password=password or "")
+            data = self._vault.init_vault(mode=mode or "local", password=password or "")
             self._apply_tray_from_config(data.get("config", {}))
             return {"ok": True, **data}
 
@@ -231,6 +231,14 @@ class RunNoteApi:
             lambda: {
                 "ok": True,
                 "status": self._vault.set_or_change_password(current_password or "", new_password or ""),
+            }
+        )
+
+    def remove_password(self, current_password: str = "") -> dict[str, Any]:
+        return self._safe_call(
+            lambda: {
+                "ok": True,
+                **self._vault.remove_password(current_password or ""),
             }
         )
 
@@ -351,7 +359,7 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
-    # ---- v1.2: Zero-Config Built-In OCR Service (IP + Port only, lock-free network I/O) ----
+    # ---- OCR Service (Built-in Official Relay + Custom Relay, lock-free network I/O) ----
 
     def ocr_get_config(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.get_ocr_public_config()})
@@ -361,6 +369,7 @@ class RunNoteApi:
         host: str = "",
         port: int | str = DEFAULT_OCR_PORT,
         auto_index: bool = True,
+        mode: str = "",
     ) -> dict[str, Any]:
         return self._safe_call(
             lambda: {
@@ -369,34 +378,69 @@ class RunNoteApi:
                     host=host or "",
                     port=port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT,
                     auto_index=bool(auto_index),
+                    mode=mode or "",
                 ),
             }
         )
 
-    def _resolve_ocr_target(self, host: str = "", port: int | str = 0) -> tuple[str, int]:
+    def _resolve_ocr_target(self, host: str = "", port: int | str = 0, mode: str = "") -> tuple[str, int, str]:
         with self._lock:
             saved = (
                 self._vault.get_ocr_public_config()
                 if self._vault.is_unlocked
-                else {"host": "", "port": DEFAULT_OCR_PORT}
+                else {"mode": "builtin", "host": "", "port": DEFAULT_OCR_PORT}
             )
+        req_mode = str(mode or "").strip().lower()
         raw_host = str(host or "").strip()
         raw_port = port if port not in (None, "", 0, "0") else None
+
+        if req_mode == "builtin":
+            from .ocr_client import _unseal_builtin_ocr_endpoint
+
+            b_host, b_port = _unseal_builtin_ocr_endpoint()
+            return b_host, b_port, "builtin"
+
+        from .vault import normalize_ocr_host_port
+
+        if req_mode == "custom":
+            cand_host = raw_host or str(saved.get("host") or "").strip()
+            if not cand_host:
+                return "", int(raw_port if raw_port is not None else saved["port"]), "custom"
+            clean_host, clean_port = normalize_ocr_host_port(
+                cand_host, raw_port if raw_port is not None else saved["port"]
+            )
+            return str(clean_host), int(clean_port), "custom"
+
         if raw_host:
-            from .vault import normalize_ocr_host_port
+            clean_host, clean_port = normalize_ocr_host_port(
+                raw_host, raw_port if raw_port is not None else saved["port"]
+            )
+            return str(clean_host), int(clean_port), "custom"
 
-            return normalize_ocr_host_port(raw_host, raw_port if raw_port is not None else saved["port"])
-        return str(saved["host"]), int(raw_port if raw_port is not None else saved["port"])
+        saved_mode = str(saved.get("mode") or "builtin")
+        if saved_mode == "builtin":
+            from .ocr_client import _unseal_builtin_ocr_endpoint
 
-    def ocr_ping(self, host: str = "", port: int | str = 0) -> dict[str, Any]:
+            b_host, b_port = _unseal_builtin_ocr_endpoint()
+            return b_host, b_port, "builtin"
+
+        saved_host = str(saved.get("host") or "").strip()
+        if not saved_host:
+            return "", int(raw_port if raw_port is not None else saved["port"]), "custom"
+        clean_host, clean_port = normalize_ocr_host_port(
+            saved_host, raw_port if raw_port is not None else saved["port"]
+        )
+        return str(clean_host), int(clean_port), "custom"
+
+    def ocr_ping(self, host: str = "", port: int | str = 0, mode: str = "") -> dict[str, Any]:
         try:
-            target_host, target_port = self._resolve_ocr_target(host, port)
+            target_host, target_port, _ = self._resolve_ocr_target(host, port, mode)
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
-        except Exception as exc:
-            return _err(f"读取配置失败：{exc}", code="OCR_CONFIG_ERROR")
+        except Exception:
+            return _err("读取配置失败", code="OCR_CONFIG_ERROR")
         if not target_host:
-            return _err("请先填写 IP 地址", code="OCR_NOT_CONFIGURED")
+            return _err("请输入服务地址", code="OCR_NOT_CONFIGURED")
 
         # Network I/O strictly outside self._lock
         try:
@@ -404,10 +448,12 @@ class RunNoteApi:
 
             res = ocr_client.ocr_ping(target_host, target_port)
             if isinstance(res, dict):
+                if "error" in res:
+                    res = {**res, "error": ocr_client.redact_builtin_ocr(str(res["error"]))}
                 return res
-            return _err("连接测试失败", code="OCR_ERROR")
-        except Exception as exc:
-            return _err(f"连接失败：{exc}", code="OCR_ERROR")
+            return _err("无法连接识别服务", code="OCR_ERROR")
+        except Exception:
+            return _err("无法连接识别服务", code="OCR_ERROR")
 
     def _ocr_recognize_bytes_and_index(
         self,
@@ -419,9 +465,14 @@ class RunNoteApi:
         update_index: bool = False,
         append: bool = True,
     ) -> dict[str, Any]:
-        target_host, target_port = self._resolve_ocr_target()
+        try:
+            target_host, target_port, _ = self._resolve_ocr_target()
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_ENDPOINT")
+        except Exception:
+            return _err("读取配置失败", code="OCR_CONFIG_ERROR")
         if not target_host:
-            return _err("未配置文字识别服务", code="OCR_NOT_CONFIGURED")
+            return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
         # Network I/O strictly outside self._lock
         try:
@@ -433,14 +484,14 @@ class RunNoteApi:
                 host=target_host,
                 port=target_port,
             )
-        except Exception as exc:
-            return _err(f"识别失败：{exc}", code="OCR_ERROR")
+        except Exception:
+            return _err("识别请求失败", code="OCR_ERROR")
 
         if not isinstance(res, dict) or not res.get("ok"):
-            return _err(
-                (res or {}).get("error") or "识别失败",
-                code=(res or {}).get("code") or "OCR_ERROR",
-            )
+            from .ocr_client import redact_builtin_ocr
+
+            err_msg = redact_builtin_ocr(str((res or {}).get("error") or "识别失败"))
+            return _err(err_msg, code=(res or {}).get("code") or "OCR_ERROR")
 
         text = str(res.get("text") or "").strip()
         updated = False
@@ -681,12 +732,30 @@ class RunNoteApi:
 
     # ---- Encrypted Assets ----
 
-    def save_asset(self, data_url: str, mime: str = "image/png") -> dict[str, Any]:
+    def save_asset(
+        self,
+        data_url: str,
+        mime: str = "image/png",
+        note_id: str | None = None,
+    ) -> dict[str, Any]:
+        should_auto_ocr = False
+
         def _run():
+            nonlocal should_auto_ocr
             asset_id, detected_mime = self._vault.save_asset(data_url, mime=mime or "image/png")
+            if note_id and detected_mime.lower().startswith("image/"):
+                ocr_pub = self._vault.get_ocr_public_config()
+                should_auto_ocr = bool(ocr_pub.get("autoIndex") and ocr_pub.get("configured"))
             return {"ok": True, "assetId": asset_id, "mime": detected_mime}
 
-        return self._safe_call(_run)
+        res = self._safe_call(_run)
+        if res.get("ok") and should_auto_ocr and note_id:
+            aid = str(res["assetId"])
+            threading.Thread(
+                target=lambda: self.ocr_recognize_asset(aid, note_id, True),
+                daemon=True,
+            ).start()
+        return res
 
     def get_asset(self, asset_id: str) -> dict[str, Any]:
         def _run():
@@ -770,7 +839,7 @@ class RunNoteApi:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             chosen = self._pick_save_path(
                 f"RunNote_Backup_{ts}.rnbak",
-                ("润记加密备份 (*.rnbak)", "所有文件 (*.*)"),
+                ("润记备份 (*.rnbak)", "所有文件 (*.*)"),
             )
             if not chosen:
                 return _err("已取消备份", code="CANCELLED", cancelled=True)
@@ -781,7 +850,7 @@ class RunNoteApi:
 
     def restore_backup(self) -> dict[str, Any]:
         def _run():
-            chosen = self._pick_open_path(("润记加密备份 (*.rnbak)", "所有文件 (*.*)"))
+            chosen = self._pick_open_path(("润记备份 (*.rnbak)", "所有文件 (*.*)"))
             if not chosen:
                 return _err("已取消恢复", code="CANCELLED", cancelled=True)
             # Validate & restore first; only tear down sync/timers once restore succeeds

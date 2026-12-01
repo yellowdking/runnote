@@ -281,6 +281,8 @@ def build() -> int:
         "--hidden-import",
         "runnote.qr_codec",
         "--hidden-import",
+        "runnote.vault_codec",
+        "--hidden-import",
         "runnote.ocr_client",
         str(entry_script),
     ]
