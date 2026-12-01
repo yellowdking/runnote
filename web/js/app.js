@@ -27,6 +27,9 @@ import {
   updateInboxBadge,
 } from './sync_modal.js';
 
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+
 const EDITOR_MODULES = {
   text: './editors/text-editor.js',
   sketch: './editors/sketch-editor.js',
@@ -343,7 +346,7 @@ function updateVaultStatusUI() {
   els.vaultDot.className = `vault-dot ${isProtected ? 'protected' : 'local'}`;
   els.vaultStatusLabel.textContent = isProtected ? '已设密码' : '密码关闭';
   els.btnQuickLock.innerHTML = icons.ui(isProtected ? 'lock' : 'unlock', 16);
-  els.btnQuickLock.title = isProtected ? '锁屏 (Ctrl+L)' : '密码设置';
+  els.btnQuickLock.title = isProtected ? (IS_MAC ? '锁屏 (⌘L)' : '锁屏 (Ctrl+L)') : '密码设置';
 }
 
 async function refreshNoteList() {
@@ -1076,7 +1079,7 @@ function openSettingsModal(focusPassword = false) {
             </select>
           </div>
           <div class="setting-row">
-            <span>关闭时最小化到托盘</span>
+            <span>${IS_MAC ? '关闭窗口时隐藏到菜单栏' : '关闭时最小化到托盘'}</span>
             <label class="run-switch">
               <input id="set-tray-min" type="checkbox" />
               <span class="run-switch-track"></span>
@@ -1085,9 +1088,10 @@ function openSettingsModal(focusPassword = false) {
           <div class="setting-row">
             <span>速记快捷键</span>
             <select id="set-tray-hotkey" class="run-select">
-              <option value="Ctrl+Alt+N">Ctrl+Alt+N</option>
-              <option value="Alt+Shift+N">Alt+Shift+N</option>
-              <option value="Ctrl+Shift+Space">Ctrl+Shift+Space</option>
+              <option value="Ctrl+Alt+N">${IS_MAC ? '⌃⌥N' : 'Ctrl+Alt+N'}</option>
+              <option value="Alt+Shift+N">${IS_MAC ? '⌥⇧N' : 'Alt+Shift+N'}</option>
+              <option value="Ctrl+Shift+Space">${IS_MAC ? '⌃⇧Space' : 'Ctrl+Shift+Space'}</option>
+              ${IS_MAC ? '<option value="Cmd+Shift+Space">⌘⇧Space</option>' : ''}
             </select>
           </div>
         </div>
@@ -1142,14 +1146,14 @@ function openSettingsModal(focusPassword = false) {
     configured: true,
     relayMode: 'builtin',
     hasBuiltinRelay: true,
-    deviceLabel: '润记 Windows',
+    deviceLabel: DEFAULT_DEVICE_LABEL,
     statusText: '官方默认中继',
   };
   let setRelayChoice = 'builtin';
   let setRelayPingText = '';
   let setRelayPingOk = null;
   let setRelayUriDraft = '';
-  let setRelayLabelDraft = '润记 Windows';
+  let setRelayLabelDraft = DEFAULT_DEVICE_LABEL;
 
   const renderSetRelayBox = () => {
     if (!setRelayBox) return;
@@ -1185,7 +1189,7 @@ function openSettingsModal(focusPassword = false) {
         setRelayChoice === 'custom'
           ? `
             <div class="relay-custom-panel">
-              <input id="set-relay-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(setRelayLabelDraft || setRelayStatus.deviceLabel || '润记 Windows')}" autocomplete="off" />
+              <input id="set-relay-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(setRelayLabelDraft || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL)}" autocomplete="off" />
               <input id="set-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(setRelayUriDraft)}" autocomplete="off" />
               <div style="display:flex;gap:8px;justify-content:flex-end;">
                 ${isCustomSaved ? `<button id="btn-set-relay-reset" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}
@@ -1211,7 +1215,7 @@ function openSettingsModal(focusPassword = false) {
     $('btn-set-relay-builtin')?.addEventListener('click', async () => {
       setRelayChoice = 'builtin';
       if (setRelayStatus.relayMode === 'custom') {
-        const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || '润记 Windows';
+        const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
         const res = await api.sync_use_default_relay(lbl);
         if (!res.ok) return notify(res.error || '切换失败', 'error');
         setRelayPingText = '';
@@ -1247,7 +1251,7 @@ function openSettingsModal(focusPassword = false) {
     });
 
     $('btn-set-relay-reset')?.addEventListener('click', async () => {
-      const lbl = $('set-relay-label')?.value.trim() || setRelayStatus.deviceLabel || '润记 Windows';
+      const lbl = $('set-relay-label')?.value.trim() || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
       const res = await api.sync_use_default_relay(lbl);
       if (!res.ok) return notify(res.error || '恢复失败', 'error');
       setRelayPingText = '';
@@ -1264,7 +1268,7 @@ function openSettingsModal(focusPassword = false) {
 
     $('btn-set-relay-save')?.addEventListener('click', async () => {
       const uri = $('set-relay-uri')?.value.trim() || '';
-      const lbl = $('set-relay-label')?.value.trim() || '润记 Windows';
+      const lbl = $('set-relay-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
       if (!uri && setRelayStatus.relayMode !== 'custom') {
         return notify('请粘贴 synctool://relay 中继链接', 'warn');
       }
@@ -1292,7 +1296,7 @@ function openSettingsModal(focusPassword = false) {
     if (!st?.ok) return;
     setRelayStatus = st;
     setRelayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
-    setRelayLabelDraft = st.deviceLabel || '润记 Windows';
+    setRelayLabelDraft = st.deviceLabel || DEFAULT_DEVICE_LABEL;
     renderSetRelayBox();
   });
 
@@ -1489,6 +1493,13 @@ function startIdleMonitor() {
    静态图标注入与全局事件绑定
    ========================================================================== */
 function initStaticUI() {
+  if (IS_MAC) {
+    document.documentElement.setAttribute('data-platform', 'macos');
+    const searchKbd = $('search-kbd-chip');
+    if (searchKbd) searchKbd.textContent = '⌘K';
+    if (els.btnOpenSearch) els.btnOpenSearch.title = '搜索 (⌘K)';
+    if (els.btnQuickLock) els.btnQuickLock.title = '锁屏 (⌘L)';
+  }
   els.brandMark.innerHTML = icons.ui('logo', 16);
   els.btnToggleSidebar.innerHTML = icons.ui('sidebar', 16);
   els.iconSyncSlot.innerHTML = icons.ui('sync', 16);
