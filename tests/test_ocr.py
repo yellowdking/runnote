@@ -13,20 +13,28 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
 from runnote.ocr_client import (
     DEFAULT_OCR_PORT,
+    OCR_DEPLOY_CMD,
     OHP_PROTOCOL_KEY,
     OHP_VERSION,
+    _map_http_error,
+    _unseal_builtin_ocr_endpoint,
     build_hmac_headers,
     clear_session_cache,
     compute_handshake_proof,
     decode_data_url,
     derive_session_key,
+    has_builtin_ocr,
+    is_builtin_ocr_host,
     make_tiny_png,
     ocr_ping,
     ocr_recognize_bytes,
     ocr_recognize_data_url,
     parse_ocr_endpoint,
+    redact_builtin_ocr,
 )
 
 
@@ -309,6 +317,60 @@ class TestOhpOcrClient(unittest.TestCase):
         r_down = ocr_ping("127.0.0.1", 1, timeout=1.0)
         self.assertFalse(r_down["ok"])
         self.assertIn(r_down["code"], ("CONNECTION_ERROR", "TIMEOUT"))
+
+    def test_builtin_ocr_sealed_zero_plaintext_and_deploy_cmd(self) -> None:
+        self.assertTrue(has_builtin_ocr())
+        b_host, b_port = _unseal_builtin_ocr_endpoint()
+        self.assertTrue(b_host)
+        self.assertEqual(b_port, DEFAULT_OCR_PORT)
+        self.assertTrue(is_builtin_ocr_host(b_host))
+        self.assertTrue(is_builtin_ocr_host(f"http://{b_host}:{b_port}/v1/ocr"))
+        self.assertFalse(is_builtin_ocr_host("127.0.0.1"))
+
+        redacted = redact_builtin_ocr(f"connect failed: http://{b_host}:{b_port}/v1/models")
+        self.assertNotIn(b_host, redacted)
+
+        self.assertIn("bbplin/ocr-hub:latest", OCR_DEPLOY_CMD)
+        self.assertIn("-v ocr-models:/opt/ocr-hub/models", OCR_DEPLOY_CMD)
+        self.assertIn("curl http://127.0.0.1:18620/health", OCR_DEPLOY_CMD)
+
+        for code in (400, 401, 403, 404, 413, 429, 500, 502):
+            msg = _map_http_error(code)["error"]
+            self.assertNotIn("OHP", msg)
+            self.assertNotIn(b_host, msg)
+
+        # Ensure official builtin OCR IP never appears in plaintext anywhere across repo code & tests
+        repo_root = Path(__file__).resolve().parent.parent
+        for folder in ("runnote", "web", "scripts", "tests"):
+            base = repo_root / folder
+            if not base.is_dir():
+                continue
+            for fpath in base.rglob("*"):
+                if fpath.is_file() and fpath.suffix in (".py", ".js", ".html", ".css"):
+                    src = fpath.read_text(encoding="utf-8", errors="ignore")
+                    self.assertNotIn(b_host, src, f"Official OCR host leaked in {fpath}")
+
+    def test_builtin_mode_routing_and_optional_live_ping(self) -> None:
+        from unittest import mock
+
+        b_host, _ = _unseal_builtin_ocr_endpoint()
+        with mock.patch(
+            "runnote.ocr_client._unseal_builtin_ocr_endpoint",
+            return_value=("127.0.0.1", self.port),
+        ):
+            ping_res = ocr_ping(mode="builtin", timeout=5.0)
+            self.assertTrue(ping_res.get("ok"), f"Mocked builtin OCR ping failed: {ping_res}")
+            self.assertGreaterEqual(int(ping_res.get("latencyMs", 0)), 1)
+            self.assertTrue(str(ping_res.get("statusText", "")).startswith("已连通 "))
+
+            rec_res = ocr_recognize_bytes(make_tiny_png(8, 8), mode="builtin", timeout=5.0)
+            self.assertTrue(rec_res.get("ok"), f"Mocked builtin OCR recognize failed: {rec_res}")
+            self.assertIn("免密识别成功", rec_res["text"])
+
+        if os.environ.get("RUNNOTE_LIVE_OCR", "").strip() == "1":
+            live_res = ocr_ping(mode="builtin", timeout=10.0)
+            self.assertTrue(live_res.get("ok"), f"Live builtin OCR ping failed: {live_res}")
+            self.assertNotIn(b_host, json.dumps(live_res, ensure_ascii=False))
 
     def test_optional_live_vps_if_env_set(self) -> None:
         live_host = os.environ.get("RUNNOTE_LIVE_OCR_HOST", "").strip()
