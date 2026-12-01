@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SYNCTOOL_VERSION = "v0.3.1"
+SYNCTOOL_VERSION = "v0.4.1"
 SYNCTOOL_RELEASE_URL = (
     f"https://github.com/yellowdking/synctool/releases/download/"
     f"{SYNCTOOL_VERSION}/synctool_windows_amd64.exe"
@@ -168,9 +168,30 @@ def find_synctool_binary(custom_path: str | Path | None = None) -> Path | None:
     return None
 
 
-def download_synctool_binary(dest_path: str | Path | None = None, timeout: float = 45.0) -> Path:
+def _check_binary_version(path: Path, expected: str = SYNCTOOL_VERSION) -> bool:
+    want = (expected or "").strip().lstrip("v")
+    if not want or not path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [str(path), "version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return proc.returncode == 0 and want in f"{proc.stdout or ''} {proc.stderr or ''}"
+    except Exception:
+        return False
+
+
+def download_synctool_binary(dest_path: str | Path | None = None, timeout: float = 45.0, *, force: bool = False) -> Path:
     """Download `synctool_windows_amd64.exe` from GitHub Release into `vendor/synctool.exe` (or `dest_path`)."""
     target = Path(dest_path) if dest_path else (_app_root_dir() / "vendor" / "synctool.exe")
+    if not force and target.is_file() and target.stat().st_size > 100_000 and _check_binary_version(target, SYNCTOOL_VERSION):
+        return target.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + f".{secrets.token_hex(4)}.tmp")
     req = urllib.request.Request(SYNCTOOL_RELEASE_URL, headers={"User-Agent": "RunNote-Sync/1.0"})
