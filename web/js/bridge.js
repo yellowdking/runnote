@@ -69,11 +69,11 @@ const _fb = {
   password: '',
   config: {
     theme: 'light',
-    idleLockMin: 15,
+    idleLockMin: 0,
     sidebarCollapsed: false,
     minimizeToTray: false,
     quickCaptureHotkey: 'Ctrl+Alt+N',
-    ocr: { host: '', port: 18620, autoIndex: true },
+    ocr: { mode: 'builtin', host: '', port: 18620, autoIndex: true },
     notebooks: [
       { id: 'nb-default', name: '默认笔记本', color: 'jade' },
       { id: 'nb-network', name: '网络架构', color: 'blue' },
@@ -125,7 +125,7 @@ function browserFallback(method, ...args) {
         isPortable: true,
       };
     case 'init_vault': {
-      const [mode, password = ''] = args;
+      const [mode = 'local', password = ''] = args;
       _fb.exists = true;
       _fb.unlocked = true;
       _fb.authMode = mode === 'password' ? 'password' : 'local';
@@ -144,7 +144,7 @@ function browserFallback(method, ...args) {
           createdAt: now,
           updatedAt: now,
           content: {
-            html: '<h1>欢迎使用润记 · RunNote</h1><p>一款温润圆角、本地加密的 Windows 灵感与架构笔记本。</p><blockquote>所有笔记与图片均加密保存在程序同目录的 RunNoteData 文件夹中。</blockquote>',
+            html: '<h1>欢迎使用润记 · RunNote</h1><p>温润简洁的灵感与架构笔记本。</p>',
             embeds: [],
           },
         },
@@ -186,6 +186,20 @@ function browserFallback(method, ...args) {
       _fb.authMode = 'password';
       _fb.password = next;
       return { ok: true, status: browserFallback('get_vault_status') };
+    }
+    case 'remove_password': {
+      const [cur = ''] = args;
+      if (_fb.authMode === 'password' && cur !== _fb.password) {
+        return { ok: false, code: 'WRONG_PASSWORD', error: '当前密码不正确' };
+      }
+      _fb.authMode = 'local';
+      _fb.password = '';
+      _fb.config.idleLockMin = 0;
+      return {
+        ok: true,
+        status: browserFallback('get_vault_status'),
+        config: _fb.config,
+      };
     }
     case 'get_config':
       return { ok: true, config: _fb.config };
@@ -353,16 +367,58 @@ function browserFallback(method, ...args) {
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
     case 'ocr_get_config': {
-      const o = _fb.config.ocr || { host: '', port: 18620, autoIndex: true };
-      return { ok: true, host: o.host || '', port: Number(o.port || 18620), autoIndex: Boolean(o.autoIndex), configured: Boolean(o.host) };
+      const o = _fb.config.ocr || { mode: 'builtin', host: '', port: 18620, autoIndex: true };
+      const mode = o.mode === 'custom' ? 'custom' : 'builtin';
+      const host = String(o.host || '').trim();
+      const port = Number(o.port || 18620);
+      const autoIndex = o.autoIndex !== false;
+      const configured = mode === 'builtin' ? true : Boolean(host);
+      const statusText =
+        mode === 'builtin'
+          ? '官方中继'
+          : host
+          ? '自定义中继'
+          : '未配置自定义中继';
+      return {
+        ok: true,
+        mode,
+        hasBuiltinOcr: true,
+        host,
+        port,
+        autoIndex,
+        configured,
+        statusText,
+      };
     }
     case 'ocr_save_config': {
-      const [host = '', port = 18620, autoIdx = true] = args;
-      _fb.config.ocr = { host: String(host || '').trim(), port: Number(port) || 18620, autoIndex: Boolean(autoIdx) };
+      const [host = '', port = 18620, autoIdx = true, rawMode = ''] = args;
+      const prev = _fb.config.ocr || { mode: 'builtin', host: '', port: 18620, autoIndex: true };
+      const cleanHost = String(host || '').trim();
+      const cleanPort = Number(port) || 18620;
+      const effMode = rawMode
+        ? (rawMode === 'custom' ? 'custom' : 'builtin')
+        : (cleanHost ? 'custom' : 'builtin');
+      if (effMode === 'custom' && !cleanHost) {
+        return { ok: false, error: '请输入服务地址' };
+      }
+      _fb.config.ocr = {
+        mode: effMode,
+        host: effMode === 'builtin' ? (cleanHost || prev.host || '') : cleanHost,
+        port: cleanPort,
+        autoIndex: Boolean(autoIdx),
+      };
       return browserFallback('ocr_get_config');
     }
-    case 'ocr_ping':
-      return { ok: false, error: '未配置识别服务' };
+    case 'ocr_ping': {
+      const [host = '', , rawMode = ''] = args;
+      const curMode = rawMode || _fb.config.ocr?.mode || 'builtin';
+      if (curMode === 'builtin') {
+        return { ok: true, latencyMs: 95, statusText: '已连通 95ms' };
+      }
+      const targetHost = String(host || _fb.config.ocr?.host || '').trim();
+      if (!targetHost) return { ok: false, error: '请输入服务地址' };
+      return { ok: true, latencyMs: 42, statusText: '已连通 42ms' };
+    }
     case 'ocr_recognize_asset':
     case 'ocr_recognize_data_url':
       return { ok: false, error: '未配置识别服务' };
@@ -407,11 +463,12 @@ export const api = {
   isDesktop: hasDesktopBridge,
 
   get_vault_status: () => callPy('get_vault_status'),
-  init_vault: (mode, password = '') => callPy('init_vault', mode, password),
+  init_vault: (mode = 'local', password = '') => callPy('init_vault', mode, password),
   unlock_vault: (password = '') => callPy('unlock_vault', password),
   lock_vault: () => callPy('lock_vault'),
   set_or_change_password: (currentPassword, newPassword) =>
     callPy('set_or_change_password', currentPassword, newPassword),
+  remove_password: (currentPassword = '') => callPy('remove_password', currentPassword),
 
   get_config: () => callPy('get_config'),
   save_config: (cfg) => callPy('save_config', cfg),
@@ -506,11 +563,11 @@ export const api = {
     callPy('sync_set_note_autopush', noteId, enabled),
   sync_check_inbox: () => callPy('sync_check_inbox'),
 
-  /* ---------- v1.2 极简文字识别 (仅 IP + 端口) ---------- */
+  /* ---------- 文字识别 ---------- */
   ocr_get_config: () => callPy('ocr_get_config'),
-  ocr_save_config: (host = '', port = 18620, autoIndex = true) =>
-    callPy('ocr_save_config', host, port, autoIndex),
-  ocr_ping: (host = '', port = 0) => callPy('ocr_ping', host, port),
+  ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '') =>
+    callPy('ocr_save_config', host, port, autoIndex, mode),
+  ocr_ping: (host = '', port = 0, mode = '') => callPy('ocr_ping', host, port, mode),
   ocr_recognize_asset: (assetId, noteId = null, updateIndex = true) =>
     callPy('ocr_recognize_asset', assetId, noteId, updateIndex),
   ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false) =>
