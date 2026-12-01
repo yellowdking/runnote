@@ -1036,7 +1036,7 @@ class TestSyncEngineMocked(unittest.TestCase):
 
 
 class TestRealSynctoolBinary(unittest.TestCase):
-    """Real binary verification against vendor/synctool.exe (v0.4.1)."""
+    """Real binary verification against vendor/synctool (v0.4.2)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1048,14 +1048,15 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_real_synctool_version_status_ping_and_redaction(self) -> None:
-        from runnote.sync_engine import SYNCTOOL_VERSION
+        from runnote.sync_engine import SYNCTOOL_FALLBACK_TAG, SYNCTOOL_VERSION
 
-        self.assertEqual(SYNCTOOL_VERSION, "v0.4.1")
+        self.assertEqual(SYNCTOOL_VERSION, "v0.4.2")
+        self.assertEqual(SYNCTOOL_FALLBACK_TAG, "v0.4.2")
         binary = find_synctool_binary()
         if binary is None:
             self.skipTest("synctool binary not present")
 
-        # 1. Verify --json version matches v0.4.1
+        # 1. Verify --json version matches v0.4.2
         proc = subprocess.run(
             [str(binary), "--json", "version"],
             capture_output=True,
@@ -1066,7 +1067,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         _, ver_data, err = parse_ndjson_output(proc.stdout)
         self.assertIsNone(err)
-        self.assertEqual(str(ver_data.get("version", "")), "v0.4.1")
+        self.assertEqual(str(ver_data.get("version", "")), "v0.4.2")
 
         # 2. Verify SyncEngine built-in status + unconfigured fallback error handling (minimalist copy)
         engine = SyncEngine(self.vault, bin_path=binary)
@@ -1166,14 +1167,15 @@ class TestRealSynctoolBinary(unittest.TestCase):
         sync_modal_js = (ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
         self.assertIn("SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true", sync_modal_js)
 
-        # 3. build_portable.ensure_synctool_binary replaces stale v0.3.1 binary and keeps matching v0.4.1 binary
-        self.assertEqual(build_portable.SYNCTOOL_FALLBACK_TAG, "v0.4.1")
+        # 3. build_portable.ensure_synctool_binary replaces stale binary and keeps matching v0.4.2 binary across OSes
+        asset_name, local_name, _ = build_portable.resolve_synctool_target()
+        self.assertEqual(build_portable.SYNCTOOL_FALLBACK_TAG, "v0.4.2")
         fake_vendor = Path(self._tmp.name) / "vendor_test"
         fake_vendor.mkdir(parents=True, exist_ok=True)
-        stale_exe = fake_vendor / "synctool.exe"
+        stale_exe = fake_vendor / local_name
         stale_exe.write_bytes(b"X" * 150_000)
 
-        new_payload = b"NEW_V041_BIN_" + (b"Z" * 150_000)
+        new_payload = b"NEW_V042_BIN_" + (b"Z" * 150_000)
         new_sha = hashlib.sha256(new_payload).hexdigest()
 
         def fake_http_get(url: str, timeout: int = 30) -> bytes:
@@ -1181,13 +1183,13 @@ class TestRealSynctoolBinary(unittest.TestCase):
                 return json.dumps(
                     {
                         "assets": [
-                            {"name": "synctool_windows_amd64.exe", "browser_download_url": "https://example.test/synctool.exe"},
+                            {"name": asset_name, "browser_download_url": f"https://example.test/{asset_name}"},
                             {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/SHA256SUMS.txt"},
                         ]
                     }
                 ).encode("utf-8")
             if url.endswith("SHA256SUMS.txt"):
-                return f"{new_sha}  synctool_windows_amd64.exe\n".encode("utf-8")
+                return f"{new_sha}  {asset_name}\n".encode("utf-8")
             return new_payload
 
         with (
@@ -1195,7 +1197,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             mock.patch.object(build_portable, "_binary_matches_version", return_value=False),
             mock.patch.object(build_portable, "_http_get_bytes", side_effect=fake_http_get) as m_get,
         ):
-            refreshed = build_portable.ensure_synctool_binary("v0.4.1")
+            refreshed = build_portable.ensure_synctool_binary("v0.4.2")
             self.assertEqual(refreshed, stale_exe)
             self.assertEqual(stale_exe.read_bytes(), new_payload)
             self.assertGreaterEqual(m_get.call_count, 2)
@@ -1205,9 +1207,44 @@ class TestRealSynctoolBinary(unittest.TestCase):
             mock.patch.object(build_portable, "_binary_matches_version", return_value=True),
             mock.patch.object(build_portable, "_http_get_bytes") as m_get_cached,
         ):
-            kept = build_portable.ensure_synctool_binary("v0.4.1")
+            kept = build_portable.ensure_synctool_binary("v0.4.2")
             self.assertEqual(kept, stale_exe)
             m_get_cached.assert_not_called()
+
+    def test_v140_bad_zip_graceful_recovery_and_darwin_bundle_discovery(self) -> None:
+        from runnote.sync_engine import default_device_label, resolve_synctool_asset_name
+
+        # 1. Non-ZIP sync_state.enc (e.g. Android JSON) degrades cleanly without raising BadZipFile
+        self.vault_raw.save_sync_state(b'{"deviceId":"android-json-not-a-zip"}')
+        engine = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync")
+        try:
+            cfg_dir = engine._ensure_hydrated()
+            self.assertTrue(cfg_dir.is_dir())
+            self.assertEqual(list(cfg_dir.iterdir()), [])
+        finally:
+            engine.close()
+
+        # 2. Platform + CPU asset resolution & macOS device label
+        self.assertEqual(resolve_synctool_asset_name("win32", "AMD64"), "synctool_windows_amd64.exe")
+        self.assertEqual(resolve_synctool_asset_name("darwin", "arm64"), "synctool_darwin_arm64")
+        self.assertEqual(resolve_synctool_asset_name("darwin", "x86_64"), "synctool_darwin_amd64")
+        self.assertEqual(default_device_label("darwin"), "润记 macOS")
+        self.assertEqual(default_device_label("win32"), "润记 Windows")
+
+        # 3. macOS .app Contents/{Frameworks,Resources,MacOS} bundle discovery
+        app_contents = Path(self._tmp.name) / "RunNote.app" / "Contents"
+        fw_bin = app_contents / "Frameworks" / "bin" / "synctool"
+        fw_bin.parent.mkdir(parents=True, exist_ok=True)
+        fw_bin.write_bytes(b"#!/bin/sh\necho v0.4.2\n")
+        fake_launcher = app_contents / "MacOS" / "RunNote"
+        fake_launcher.parent.mkdir(parents=True, exist_ok=True)
+        found = find_synctool_binary(
+            plat="darwin",
+            machine="arm64",
+            root_dir=Path(self._tmp.name) / "empty_root",
+            executable_path=fake_launcher,
+        )
+        self.assertEqual(found, fw_bin.resolve())
 
 
 if __name__ == "__main__":
