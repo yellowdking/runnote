@@ -595,8 +595,8 @@ class RunNoteApi:
     def sync_set_note_autopush(self, note_id: str = "", enabled: bool = True) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.set_note_autopush(note_id or "", bool(enabled))})
 
-    def sync_send_oneshot(self, note_id: str = "") -> dict[str, Any]:
-        return self._run_sync(lambda e: e.send_oneshot(note_id or ""))
+    def sync_send_oneshot(self, note_id: str = "", mode: str = "qr") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.send_oneshot(note_id or "", mode=mode or "qr"))
 
     def sync_recv_oneshot(self, uri_or_code: str = "") -> dict[str, Any]:
         return self._run_sync(lambda e: e.recv_oneshot(uri_or_code or ""))
