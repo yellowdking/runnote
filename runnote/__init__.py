@@ -1,4 +1,4 @@
-"""润记 (RunNote) — Portable encrypted Windows notepad & visual workspace."""
+"""润记 (RunNote) — Portable Desktop Note, Sketch, MindMap & Network Topology Suite."""
 
-__app_name__ = "润记 RunNote"
-__version__ = "1.2.5"
+__version__ = "1.3.0"
+__app_name__ = "润记"
