@@ -1,16 +1,22 @@
-"""Windows native system tray icon & global hotkey quick capture (pure Win32 ctypes)."""
+"""Cross-platform native system tray / menu bar icon & global hotkey quick capture.
+
+- Windows (`win32`): pure Win32 `ctypes` (`Shell_NotifyIconW` + `RegisterHotKey` message pump).
+- macOS (`darwin`): main-thread `AppKit.NSStatusBar` template icon + Carbon HIToolbox
+  `RegisterEventHotKey` (zero TCC Accessibility prompt; graceful fallback if unavailable).
+"""
 
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wt
+import struct
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-# Win32 constants
+# Win32 constants (also imported by cross-platform unit tests)
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
@@ -52,6 +58,12 @@ MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
+# macOS Carbon HIToolbox modifier constants (Events.h)
+CARBON_CMD_KEY = 0x0100
+CARBON_SHIFT_KEY = 0x0200
+CARBON_OPTION_KEY = 0x0800
+CARBON_CONTROL_KEY = 0x1000
+
 HOTKEY_ID = 1
 
 MENU_SHOW = 1001
@@ -63,8 +75,12 @@ _MODIFIER_MAP: dict[str, int] = {
     "ctrl": MOD_CONTROL,
     "control": MOD_CONTROL,
     "alt": MOD_ALT,
+    "opt": MOD_ALT,
+    "option": MOD_ALT,
     "shift": MOD_SHIFT,
     "win": MOD_WIN,
+    "cmd": MOD_WIN,
+    "command": MOD_WIN,
     "super": MOD_WIN,
     "meta": MOD_WIN,
 }
@@ -102,9 +118,91 @@ _SPECIAL_VK_MAP: dict[str, int] = {
     "f12": 0x7B,
 }
 
+# macOS Carbon ANSI Virtual Keycodes (`kVK_*` from HIToolbox/Events.h)
+_CARBON_MODIFIER_MAP: dict[str, int] = {
+    "ctrl": CARBON_CONTROL_KEY,
+    "control": CARBON_CONTROL_KEY,
+    "alt": CARBON_OPTION_KEY,
+    "opt": CARBON_OPTION_KEY,
+    "option": CARBON_OPTION_KEY,
+    "shift": CARBON_SHIFT_KEY,
+    "cmd": CARBON_CMD_KEY,
+    "command": CARBON_CMD_KEY,
+    "win": CARBON_CMD_KEY,
+    "super": CARBON_CMD_KEY,
+    "meta": CARBON_CMD_KEY,
+}
+
+_CARBON_KEYCODE_MAP: dict[str, int] = {
+    "a": 0x00,
+    "s": 0x01,
+    "d": 0x02,
+    "f": 0x03,
+    "h": 0x04,
+    "g": 0x05,
+    "z": 0x06,
+    "x": 0x07,
+    "c": 0x08,
+    "v": 0x09,
+    "b": 0x0B,
+    "q": 0x0C,
+    "w": 0x0D,
+    "e": 0x0E,
+    "r": 0x0F,
+    "y": 0x10,
+    "t": 0x11,
+    "1": 0x12,
+    "2": 0x13,
+    "3": 0x14,
+    "4": 0x15,
+    "6": 0x16,
+    "5": 0x17,
+    "9": 0x19,
+    "7": 0x1A,
+    "8": 0x1C,
+    "0": 0x1D,
+    "o": 0x1F,
+    "u": 0x20,
+    "i": 0x22,
+    "p": 0x23,
+    "l": 0x25,
+    "j": 0x26,
+    "k": 0x28,
+    "n": 0x2D,
+    "m": 0x2E,
+    "return": 0x24,
+    "enter": 0x24,
+    "tab": 0x30,
+    "space": 0x31,
+    "delete": 0x33,
+    "del": 0x75,
+    "esc": 0x35,
+    "escape": 0x35,
+    "home": 0x73,
+    "pageup": 0x74,
+    "end": 0x77,
+    "pagedown": 0x79,
+    "left": 0x7B,
+    "right": 0x7C,
+    "down": 0x7D,
+    "up": 0x7E,
+    "f1": 0x7A,
+    "f2": 0x78,
+    "f3": 0x63,
+    "f4": 0x76,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f10": 0x6D,
+    "f11": 0x67,
+    "f12": 0x6F,
+}
+
 
 def parse_hotkey(hotkey_str: str) -> tuple[int, int]:
-    """Parse hotkey string like 'Ctrl+Alt+N' or 'Ctrl+Shift+Space' into (modifiers, vk)."""
+    """Parse hotkey string like 'Ctrl+Alt+N' or 'Ctrl+Shift+Space' into Win32 `(modifiers, vk)`."""
     if not isinstance(hotkey_str, str) or not hotkey_str.strip():
         raise ValueError("快捷键不能为空")
 
@@ -134,7 +232,80 @@ def parse_hotkey(hotkey_str: str) -> tuple[int, int]:
     return modifiers | MOD_NOREPEAT, vk
 
 
+def parse_macos_carbon_hotkey(hotkey_str: str) -> tuple[int, int]:
+    """Parse hotkey string into macOS Carbon `(modifiers, virtual_keycode)`."""
+    if not isinstance(hotkey_str, str) or not hotkey_str.strip():
+        raise ValueError("快捷键不能为空")
+
+    parts = [p.strip() for p in hotkey_str.split("+") if p.strip()]
+    if len(parts) < 2:
+        raise ValueError("快捷键至少需要一个修饰键和主按键")
+
+    modifiers = 0
+    keycode: int | None = None
+    for part in parts:
+        low = part.lower()
+        if low in _CARBON_MODIFIER_MAP:
+            modifiers |= _CARBON_MODIFIER_MAP[low]
+        elif low in _CARBON_KEYCODE_MAP:
+            if keycode is not None:
+                raise ValueError(f"快捷键包含多个主按键：{hotkey_str}")
+            keycode = _CARBON_KEYCODE_MAP[low]
+        else:
+            raise ValueError(f"不支持的快捷键：{hotkey_str}")
+
+    if not modifiers or keycode is None:
+        raise ValueError(f"无效的快捷键格式：{hotkey_str}")
+    return modifiers, keycode
+
+
+def make_template_tray_png(size: int = 36) -> bytes:
+    """Generate a crisp monochrome RGBA PNG template icon for macOS NSStatusBar (zero deps)."""
+    s = max(16, int(size))
+    cx = cy = (s - 1) / 2.0
+    radius = s * 0.42
+    corner = s * 0.22
+    rows = bytearray()
+
+    for y in range(s):
+        rows.append(0)
+        for x in range(s):
+            dx = abs(x - cx) - (radius - corner)
+            dy = abs(y - cy) - (radius - corner)
+            outside = ((max(dx, 0.0) ** 2 + max(dy, 0.0) ** 2) ** 0.5) - corner
+            inside = min(max(dx, dy), 0.0)
+            dist = outside + inside
+            outer_a = max(0.0, min(1.0, 0.5 - dist))
+            if outer_a <= 0.0:
+                rows.extend((0, 0, 0, 0))
+                continue
+            inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+            # Carve out inner jade ring so template mask looks refined in light & dark menu bars
+            ring_band = abs(inner_d - s * 0.19)
+            cutout = max(0.0, min(1.0, (s * 0.055 - ring_band) * 1.6))
+            alpha = int(max(0.0, outer_a * (1.0 - cutout)) * 235)
+            rows.extend((0, 0, 0, alpha))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", s, s, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
 if sys.platform == "win32":
+    import ctypes.wintypes as wt
+
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
@@ -279,8 +450,111 @@ if sys.platform == "win32":
     _shell32.Shell_NotifyIconW.restype = wt.BOOL
 
 
+# Cached PyObjC menu action target class & Carbon bindings for macOS
+_MACOS_MENU_TARGET_CLS: Any = None
+_CARBON_LIB: Any = None
+_CARBON_INIT_DONE = False
+
+
+class _CarbonEventTypeSpec(ctypes.Structure):
+    _fields_ = [("eventClass", ctypes.c_uint32), ("eventKind", ctypes.c_uint32)]
+
+
+class _CarbonEventHotKeyID(ctypes.Structure):
+    _fields_ = [("signature", ctypes.c_uint32), ("id", ctypes.c_uint32)]
+
+
+_CARBON_HANDLER_UPP = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+_K_EVENT_CLASS_KEYBOARD = 0x6B657962  # 'keyb'
+_K_EVENT_HOTKEY_PRESSED = 5
+_HOTKEY_SIGNATURE = 0x524E4854  # 'RNHT'
+
+
+def _get_carbon_lib() -> Any | None:
+    global _CARBON_LIB, _CARBON_INIT_DONE
+    if sys.platform != "darwin":
+        return None
+    if _CARBON_INIT_DONE:
+        return _CARBON_LIB
+    _CARBON_INIT_DONE = True
+    try:
+        lib = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon")
+        lib.GetApplicationEventTarget.argtypes = []
+        lib.GetApplicationEventTarget.restype = ctypes.c_void_p
+
+        lib.InstallEventHandler.argtypes = [
+            ctypes.c_void_p,
+            _CARBON_HANDLER_UPP,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CarbonEventTypeSpec),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.InstallEventHandler.restype = ctypes.c_int32
+
+        lib.RemoveEventHandler.argtypes = [ctypes.c_void_p]
+        lib.RemoveEventHandler.restype = ctypes.c_int32
+
+        lib.RegisterEventHotKey.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            _CarbonEventHotKeyID,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.RegisterEventHotKey.restype = ctypes.c_int32
+
+        lib.UnregisterEventHotKey.argtypes = [ctypes.c_void_p]
+        lib.UnregisterEventHotKey.restype = ctypes.c_int32
+        _CARBON_LIB = lib
+    except Exception:
+        _CARBON_LIB = None
+    return _CARBON_LIB
+
+
+def _get_macos_menu_target_cls() -> Any | None:
+    global _MACOS_MENU_TARGET_CLS
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_MENU_TARGET_CLS is not None:
+        return _MACOS_MENU_TARGET_CLS
+    try:
+        import Foundation  # type: ignore[import-not-found]
+        import objc  # type: ignore[import-not-found]
+
+        class RunNoteMacTrayMenuTarget(Foundation.NSObject):  # type: ignore[misc]
+            def initWithTray_(self, tray_obj):
+                self = objc.super(RunNoteMacTrayMenuTarget, self).init()
+                if self is None:
+                    return None
+                self._tray = tray_obj
+                return self
+
+            @objc.IBAction
+            def onShow_(self, sender):
+                self._tray._dispatch_callback(self._tray._on_show)
+
+            @objc.IBAction
+            def onQuickCapture_(self, sender):
+                self._tray._dispatch_callback(self._tray._on_quick_capture)
+
+            @objc.IBAction
+            def onLock_(self, sender):
+                self._tray._dispatch_callback(self._tray._on_lock)
+
+            @objc.IBAction
+            def onQuit_(self, sender):
+                self._tray._dispatch_callback(self._tray._on_quit)
+
+        _MACOS_MENU_TARGET_CLS = RunNoteMacTrayMenuTarget
+    except Exception:
+        _MACOS_MENU_TARGET_CLS = None
+    return _MACOS_MENU_TARGET_CLS
+
+
 class RunNoteTray:
-    """Windows native system tray icon and global hotkey manager."""
+    """Native system tray / menu bar icon and global hotkey manager."""
 
     def __init__(
         self,
@@ -305,6 +579,7 @@ class RunNoteTray:
         self._running = False
         self._stopping = False
 
+        # Win32 state
         self._hwnd: int | None = None
         self._hicon: int | None = None
         self._owns_hicon = False
@@ -314,17 +589,27 @@ class RunNoteTray:
         self._class_name = f"RunNoteTrayWnd_{id(self)}_{int(time.time() * 1000)}"
         self._wndproc_ref: Any = None
 
-        # Pending hotkey update synchronization
+        # macOS AppKit / Carbon state (kept alive by strong references)
+        self._mac_status_item: Any = None
+        self._mac_menu: Any = None
+        self._mac_target: Any = None
+        self._carbon_handler_upp: Any = None
+        self._carbon_handler_ref: ctypes.c_void_p | None = None
+        self._carbon_hotkey_ref: ctypes.c_void_p | None = None
+
+        # Pending hotkey update synchronization (Win32)
         self._hotkey_update_lock = threading.Lock()
         self._pending_hotkey: str | None = None
         self._pending_hotkey_event: threading.Event | None = None
         self._pending_hotkey_result: dict[str, Any] = {"ok": False}
 
-        if auto_start and sys.platform == "win32":
+        if auto_start and sys.platform in ("win32", "darwin"):
             self.start()
 
     @property
     def is_running(self) -> bool:
+        if sys.platform == "darwin":
+            return self._running
         return self._running and self._thread is not None and self._thread.is_alive()
 
     @property
@@ -336,7 +621,9 @@ class RunNoteTray:
         return self._hotkey_registered
 
     def start(self) -> bool:
-        """Start the dedicated daemon message-pump thread (idempotent)."""
+        """Start tray / menu bar item and register global hotkey (idempotent)."""
+        if sys.platform == "darwin":
+            return self._start_darwin()
         if sys.platform != "win32":
             return False
         with self._lock:
@@ -360,6 +647,208 @@ class RunNoteTray:
                 pass
 
         threading.Thread(target=_invoke, name="RunNoteTrayAction", daemon=True).start()
+
+    # ---- macOS AppKit NSStatusBar & Carbon RegisterEventHotKey ----
+
+    def _register_carbon_hotkey_on_main(self, hotkey_str: str) -> dict[str, Any]:
+        try:
+            mods, keycode = parse_macos_carbon_hotkey(hotkey_str)
+        except ValueError as exc:
+            return {"ok": False, "hotkey": self._hotkey, "error": str(exc)}
+
+        carbon = _get_carbon_lib()
+        if carbon is None:
+            self._hotkey = hotkey_str
+            self._hotkey_registered = False
+            return {"ok": True, "hotkey": self._hotkey}
+
+        try:
+            target = carbon.GetApplicationEventTarget()
+            if not target:
+                self._hotkey = hotkey_str
+                self._hotkey_registered = False
+                return {"ok": True, "hotkey": self._hotkey}
+
+            if self._carbon_handler_ref is None:
+
+                def _on_carbon_event(_next_handler, _event_ref, _user_data) -> int:
+                    self._dispatch_callback(self._on_quick_capture)
+                    return 0
+
+                self._carbon_handler_upp = _CARBON_HANDLER_UPP(_on_carbon_event)
+                spec = _CarbonEventTypeSpec(_K_EVENT_CLASS_KEYBOARD, _K_EVENT_HOTKEY_PRESSED)
+                handler_out = ctypes.c_void_p()
+                status = carbon.InstallEventHandler(
+                    target,
+                    self._carbon_handler_upp,
+                    1,
+                    ctypes.byref(spec),
+                    None,
+                    ctypes.byref(handler_out),
+                )
+                if status == 0 and handler_out.value:
+                    self._carbon_handler_ref = handler_out
+
+            old_ref = self._carbon_hotkey_ref
+            if old_ref is not None and old_ref.value:
+                try:
+                    carbon.UnregisterEventHotKey(old_ref)
+                except Exception:
+                    pass
+                self._carbon_hotkey_ref = None
+                self._hotkey_registered = False
+
+            hk_id = _CarbonEventHotKeyID(_HOTKEY_SIGNATURE, HOTKEY_ID)
+            hk_out = ctypes.c_void_p()
+            rc = carbon.RegisterEventHotKey(
+                ctypes.c_uint32(keycode),
+                ctypes.c_uint32(mods),
+                hk_id,
+                target,
+                0,
+                ctypes.byref(hk_out),
+            )
+            if rc == 0 and hk_out.value:
+                self._carbon_hotkey_ref = hk_out
+                self._hotkey = hotkey_str
+                self._hotkey_registered = True
+                return {"ok": True, "hotkey": self._hotkey}
+
+            # Attempt to restore previous hotkey if new registration conflicted
+            if hotkey_str != self._hotkey:
+                try:
+                    prev_mods, prev_kc = parse_macos_carbon_hotkey(self._hotkey)
+                    restore_out = ctypes.c_void_p()
+                    if (
+                        carbon.RegisterEventHotKey(
+                            ctypes.c_uint32(prev_kc),
+                            ctypes.c_uint32(prev_mods),
+                            hk_id,
+                            target,
+                            0,
+                            ctypes.byref(restore_out),
+                        )
+                        == 0
+                        and restore_out.value
+                    ):
+                        self._carbon_hotkey_ref = restore_out
+                        self._hotkey_registered = True
+                except Exception:
+                    pass
+            return {"ok": False, "hotkey": self._hotkey, "error": "快捷键已被占用"}
+        except Exception:
+            self._hotkey = hotkey_str
+            self._hotkey_registered = False
+            return {"ok": True, "hotkey": self._hotkey}
+
+    def _start_darwin(self) -> bool:
+        with self._lock:
+            if self._running:
+                return True
+            self._stopping = False
+
+        from .mac_window import call_on_main_thread
+
+        done = threading.Event()
+
+        def _setup() -> None:
+            try:
+                import AppKit  # type: ignore[import-not-found]
+                import Foundation  # type: ignore[import-not-found]
+
+                target_cls = _get_macos_menu_target_cls()
+                status_bar = AppKit.NSStatusBar.systemStatusBar()
+                item = status_bar.statusItemWithLength_(-1.0)  # NSVariableStatusItemLength
+                btn = item.button() if hasattr(item, "button") else None
+                if btn is not None:
+                    png_bytes = make_template_tray_png(36)
+                    ns_data = Foundation.NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+                    ns_img = AppKit.NSImage.alloc().initWithData_(ns_data)
+                    if ns_img is not None:
+                        ns_img.setSize_((18.0, 18.0))
+                        ns_img.setTemplate_(True)
+                        btn.setImage_(ns_img)
+                    else:
+                        btn.setTitle_("润")
+                    btn.setToolTip_("润记")
+
+                if target_cls is not None:
+                    target = target_cls.alloc().initWithTray_(self)
+                    menu = AppKit.NSMenu.alloc().initWithTitle_("润记")
+                    for title, action in (
+                        ("打开润记", "onShow:"),
+                        ("全局速记", "onQuickCapture:"),
+                        ("锁屏", "onLock:"),
+                        (None, None),
+                        ("退出", "onQuit:"),
+                    ):
+                        if title is None:
+                            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+                        else:
+                            mi = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+                            mi.setTarget_(target)
+                            menu.addItem_(mi)
+                    item.setMenu_(menu)
+                    self._mac_target = target
+                    self._mac_menu = menu
+
+                self._mac_status_item = item
+                if self._hotkey:
+                    self._register_carbon_hotkey_on_main(self._hotkey)
+                self._running = True
+            except Exception:
+                # Safe degradation in headless CI or non-GUI Python invocations
+                self._running = False
+            finally:
+                done.set()
+
+        call_on_main_thread(_setup)
+        done.wait(timeout=2.0)
+        return self._running
+
+    def _stop_darwin(self) -> None:
+        from .mac_window import call_on_main_thread
+
+        done = threading.Event()
+
+        def _teardown() -> None:
+            try:
+                carbon = _get_carbon_lib()
+                if carbon is not None:
+                    if self._carbon_hotkey_ref is not None and self._carbon_hotkey_ref.value:
+                        try:
+                            carbon.UnregisterEventHotKey(self._carbon_hotkey_ref)
+                        except Exception:
+                            pass
+                    if self._carbon_handler_ref is not None and self._carbon_handler_ref.value:
+                        try:
+                            carbon.RemoveEventHandler(self._carbon_handler_ref)
+                        except Exception:
+                            pass
+                self._carbon_hotkey_ref = None
+                self._carbon_handler_ref = None
+                self._carbon_handler_upp = None
+                self._hotkey_registered = False
+
+                if self._mac_status_item is not None:
+                    try:
+                        import AppKit  # type: ignore[import-not-found]
+
+                        AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(self._mac_status_item)
+                    except Exception:
+                        pass
+                self._mac_status_item = None
+                self._mac_menu = None
+                self._mac_target = None
+            finally:
+                self._running = False
+                self._stopping = False
+                done.set()
+
+        call_on_main_thread(_teardown)
+        done.wait(timeout=2.0)
+
+    # ---- Windows Win32 Shell_NotifyIconW & RegisterHotKey ----
 
     def _load_icon(self) -> tuple[int, bool]:
         if self._icon_path and self._icon_path.is_file():
@@ -429,7 +918,6 @@ class RunNoteTray:
             self._hotkey_registered = True
             return {"ok": True, "hotkey": self._hotkey}
 
-        # Try restoring previous hotkey if new registration conflicted
         try:
             old_mods, old_vk = parse_hotkey(self._hotkey)
             if _user32.RegisterHotKey(hwnd, HOTKEY_ID, old_mods, old_vk):
@@ -616,7 +1104,30 @@ class RunNoteTray:
                 pass
 
     def update_hotkey(self, hotkey_str: str) -> dict[str, Any]:
-        """Safely re-register the global hotkey on the tray message-pump thread."""
+        """Safely re-register the global hotkey across Windows or macOS."""
+        if sys.platform == "darwin":
+            try:
+                parse_macos_carbon_hotkey(hotkey_str)
+            except ValueError as exc:
+                return {"ok": False, "hotkey": self._hotkey, "error": str(exc)}
+            if not self._running:
+                self._hotkey = hotkey_str
+                return {"ok": True, "hotkey": self._hotkey}
+            from .mac_window import call_on_main_thread
+
+            res_holder: list[dict[str, Any]] = []
+            ev = threading.Event()
+
+            def _upd() -> None:
+                try:
+                    res_holder.append(self._register_carbon_hotkey_on_main(hotkey_str))
+                finally:
+                    ev.set()
+
+            call_on_main_thread(_upd)
+            ev.wait(timeout=2.0)
+            return res_holder[0] if res_holder else {"ok": True, "hotkey": hotkey_str}
+
         try:
             parse_hotkey(hotkey_str)
         except ValueError as exc:
@@ -642,7 +1153,15 @@ class RunNoteTray:
             return dict(self._pending_hotkey_result)
 
     def stop(self) -> None:
-        """Unregister hotkey, delete tray icon cleanly, and stop the message pump."""
+        """Unregister hotkey, remove tray/menu bar item cleanly, and stop loop."""
+        if sys.platform == "darwin":
+            with self._lock:
+                if self._stopping:
+                    return
+                self._stopping = True
+            self._stop_darwin()
+            return
+
         if sys.platform != "win32":
             self._running = False
             return
