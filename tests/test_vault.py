@@ -711,6 +711,157 @@ class TestPortableVault(unittest.TestCase):
         self.assertEqual(r3["action"], "conflict")
         self.assertIn("conflictCopy", r3)
 
+    def test_v130_default_passwordless_remove_password_and_ocr_relay_modes(self):
+        import json
+        from unittest import mock
+        from runnote.ocr_client import _unseal_builtin_ocr_endpoint
+
+        b_host, b_port = _unseal_builtin_ocr_endpoint()
+
+        # 1. Default init_vault() -> passwordless "local" + idleLockMin == 0 + builtin OCR ready
+        vm = self._new_vault()
+        api = RunNoteApi(vm)
+        init_res = api.init_vault()
+        self.assertTrue(init_res["ok"])
+        self.assertEqual(init_res["status"]["authMode"], "local")
+        self.assertTrue(init_res["status"]["unlocked"])
+        self.assertEqual(init_res["config"]["idleLockMin"], 0)
+
+        ocr_pub = api.ocr_get_config()
+        self.assertTrue(ocr_pub["ok"])
+        self.assertEqual(ocr_pub["mode"], "builtin")
+        self.assertTrue(ocr_pub["hasBuiltinOcr"])
+        self.assertEqual(ocr_pub["host"], "")
+        self.assertEqual(ocr_pub["port"], 18620)
+        self.assertTrue(ocr_pub["autoIndex"])
+        self.assertTrue(ocr_pub["configured"])
+        self.assertEqual(ocr_pub["statusText"], "官方中继")
+        self.assertNotIn(b_host, json.dumps(ocr_pub, ensure_ascii=False))
+        self.assertNotIn(b_host, json.dumps(api.get_config(), ensure_ascii=False))
+
+        # Removing password when already local returns NO_PASSWORD_SET
+        no_pwd = api.remove_password("any")
+        self.assertFalse(no_pwd["ok"])
+        self.assertEqual(no_pwd["code"], "NO_PASSWORD_SET")
+
+        # 2. Enable password -> change password -> remove_password full roundtrip
+        created = api.create_note(
+            {
+                "type": "text",
+                "title": "免密往返测试",
+                "content": {"html": "<p>ROUNDTRIP_KEEP_ME_130</p>", "embeds": []},
+            }
+        )
+        note_id = created["note"]["id"]
+        self.assertTrue(api.set_or_change_password("", "Pass130!")["ok"])
+        self.assertTrue(api.save_config({"idleLockMin": 15})["ok"])
+        self.assertEqual(api.get_config()["config"]["idleLockMin"], 15)
+        self.assertTrue(api.set_or_change_password("Pass130!", "Pass130New!")["ok"])
+        self.assertTrue(list((self.data_dir / "backups").glob("vault_*.json.bak")))
+
+        # Wrong / empty current password rejected
+        bad_rem = api.remove_password("WrongPass")
+        self.assertFalse(bad_rem["ok"])
+        self.assertEqual(bad_rem["code"], "WRONG_PASSWORD")
+        empty_rem = api.remove_password("")
+        self.assertFalse(empty_rem["ok"])
+        self.assertEqual(empty_rem["code"], "WRONG_PASSWORD")
+
+        # Valid remove_password switches back to local, resets idleLockMin=0, cleans backup manifests
+        ok_rem = api.remove_password("Pass130New!")
+        self.assertTrue(ok_rem["ok"])
+        self.assertEqual(ok_rem["status"]["authMode"], "local")
+        self.assertEqual(ok_rem["config"]["idleLockMin"], 0)
+        self.assertEqual(list((self.data_dir / "backups").glob("vault_*.json.bak")), [])
+
+        # Re-open fresh VaultManager & unlock("") without password -> data 100% preserved
+        vm2 = self._new_vault()
+        api2 = RunNoteApi(vm2)
+        unl = api2.unlock_vault("")
+        self.assertTrue(unl["ok"])
+        self.assertEqual(unl["status"]["authMode"], "local")
+        self.assertEqual(unl["config"]["idleLockMin"], 0)
+        self.assertIn("ROUNDTRIP_KEEP_ME_130", api2.get_note(note_id)["note"]["content"]["html"])
+
+        # 3. Legacy OCR config migration (missing "mode" field)
+        vm2._config["ocr"] = {"host": "", "port": 18620, "autoIndex": True}
+        vm2._persist_config()
+        vm3 = self._new_vault()
+        vm3.unlock("")
+        self.assertEqual(vm3.get_ocr_public_config()["mode"], "builtin")
+        self.assertEqual(vm3.get_ocr_public_config()["statusText"], "官方中继")
+
+        vm3._config["ocr"] = {"host": "10.0.0.9", "port": 18620, "autoIndex": False}
+        vm3._persist_config()
+        vm4 = self._new_vault()
+        vm4.unlock("")
+        api4 = RunNoteApi(vm4)
+        migrated_custom = api4.ocr_get_config()
+        self.assertEqual(migrated_custom["mode"], "custom")
+        self.assertEqual(migrated_custom["host"], "10.0.0.9")
+        self.assertFalse(migrated_custom["autoIndex"])
+        self.assertEqual(migrated_custom["statusText"], "自定义中继")
+
+        # 4. OCR custom <-> builtin switching, empty custom validation, and zero IP leak
+        empty_custom = api4.ocr_save_config("", 18620, True, "custom")
+        self.assertFalse(empty_custom["ok"])
+        self.assertEqual(empty_custom["error"], "请输入服务地址")
+
+        saved_custom = api4.ocr_save_config("192.168.50.8:19800", 18620, True, "custom")
+        self.assertTrue(saved_custom["ok"])
+        self.assertEqual(saved_custom["mode"], "custom")
+        self.assertEqual(saved_custom["host"], "192.168.50.8")
+        self.assertEqual(saved_custom["port"], 19800)
+        self.assertEqual(saved_custom["statusText"], "自定义中继")
+
+        back_builtin = api4.ocr_save_config("", 19800, False, "builtin")
+        self.assertTrue(back_builtin["ok"])
+        self.assertEqual(back_builtin["mode"], "builtin")
+        self.assertTrue(back_builtin["configured"])
+        self.assertEqual(back_builtin["statusText"], "官方中继")
+        self.assertEqual(back_builtin["host"], "192.168.50.8")
+        self.assertEqual(back_builtin["port"], 19800)
+        self.assertFalse(back_builtin["autoIndex"])
+
+        # Even if official IP is passed to save_ocr_config, it is scrubbed and never echoed
+        scrubbed = api4.ocr_save_config(b_host, b_port, True, "custom")
+        self.assertTrue(scrubbed["ok"])
+        self.assertEqual(scrubbed["mode"], "builtin")
+        self.assertEqual(scrubbed["host"], "")
+        self.assertNotIn(b_host, json.dumps(api4.get_config(), ensure_ascii=False))
+        self.assertNotIn(b_host, json.dumps(api4.ocr_get_config(), ensure_ascii=False))
+
+        # Builtin mode routes ocr_recognize_data_url directly to sealed builtin endpoint
+        tiny_b64 = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()
+        with mock.patch(
+            "runnote.ocr_client.ocr_recognize_bytes",
+            return_value={"ok": True, "text": "官方默认识图成功", "elapsedMs": 60},
+        ) as m_rec:
+            rec_builtin = api4.ocr_recognize_data_url(tiny_b64, note_id, True)
+            self.assertTrue(rec_builtin["ok"])
+            self.assertEqual(rec_builtin["text"], "官方默认识图成功")
+            self.assertEqual(m_rec.call_args.kwargs["host"], b_host)
+            self.assertEqual(m_rec.call_args.kwargs["port"], b_port)
+
+        # Deterministic api.ocr_ping(mode="builtin") unsealing + error redaction
+        with mock.patch(
+            "runnote.ocr_client.ocr_ping",
+            return_value={"ok": True, "latencyMs": 55, "statusText": "已连通 55ms"},
+        ) as m_bping:
+            ok_ping = api4.ocr_ping("", 0, "builtin")
+            self.assertTrue(ok_ping.get("ok"))
+            self.assertEqual(ok_ping["statusText"], "已连通 55ms")
+            m_bping.assert_called_once_with(b_host, b_port)
+            self.assertNotIn(b_host, json.dumps(ok_ping, ensure_ascii=False))
+
+        with mock.patch(
+            "runnote.ocr_client.ocr_ping",
+            return_value={"ok": False, "error": f"连接异常 http://{b_host}:{b_port}/v1/models", "code": "CONNECTION_ERROR"},
+        ):
+            err_ping = api4.ocr_ping("", 0, "builtin")
+            self.assertFalse(err_ping["ok"])
+            self.assertNotIn(b_host, json.dumps(err_ping, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()
