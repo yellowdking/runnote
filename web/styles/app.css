@@ -1013,7 +1013,7 @@ body {
 }
 
 .vault-dot.protected { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.vault-dot.local { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+.vault-dot.local { background: var(--text-muted); opacity: 0.55; box-shadow: none; }
 
 /* 右侧主画布纸面容器 */
 .editor-stage {
