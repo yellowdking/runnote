@@ -23,6 +23,7 @@ from runnote.sync_engine import (
     SYNCTOOL_SCHEMA,
     SyncEngine,
     _unseal_builtin_relay_uri,
+    default_device_label,
     detect_pair_input_purpose,
     encode_qr_matrix,
     extract_pair_input,
@@ -396,7 +397,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertTrue(st["configured"])
             self.assertEqual(st["relayMode"], "builtin")
             self.assertTrue(st["hasBuiltinRelay"])
-            self.assertEqual(st["deviceLabel"], "润记 Windows")
+            self.assertEqual(st["deviceLabel"], default_device_label())
             self.assertEqual(st["statusText"], "官方默认中继")
             self.assertEqual(st["relayHost"], "")
 
@@ -412,7 +413,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             seen_calls.append((list(cmd), input))
             cfg_dir = Path(env["SYNCTOOL_CONFIG"])
             if "init" in cmd:
-                lbl = cmd[cmd.index("--label") + 1] if "--label" in cmd else "润记 Windows"
+                lbl = cmd[cmd.index("--label") + 1] if "--label" in cmd else default_device_label()
                 ep = "https://custom.example:8443" if (input and "custom.example" in input) else "https://builtin.example:54843"
                 (cfg_dir / "keystore.json").write_text(
                     json.dumps(
