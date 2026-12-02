@@ -54,7 +54,7 @@ def read_app_version() -> str:
         val = ver_file.read_text(encoding="utf-8").strip().lstrip("v")
         if val:
             return val
-    return "1.4.0"
+    return "1.4.1"
 
 
 def resolve_synctool_target(
