@@ -49,23 +49,7 @@ function openNewNotebookModal() {
   closeModals();
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal-card" style="max-width:380px;">
-      <div class="modal-header">
-        <h2 class="modal-title">新建笔记本</h2>
-        <button class="icon-btn" id="nb-close">${icons.ui('close', 16)}</button>
-      </div>
-      <div class="modal-body">
-        <form id="nb-create-form" style="display:flex;flex-direction:column;gap:12px;">
-          <input id="nb-name-input" class="run-input" type="text" placeholder="输入笔记本名称（如：机房拓扑、日常灵感）" maxlength="32" autocomplete="off" />
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button type="button" class="btn btn-soft btn-sm" id="nb-cancel">取消</button>
-            <button type="submit" class="btn btn-primary btn-sm">创建</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  `;
+  backdrop.innerHTML = `<div class="modal-card" style="max-width:380px;"><div class="modal-header"><h2 class="modal-title">新建笔记本</h2><button class="icon-btn" id="nb-close">${icons.ui('close', 16)}</button></div><div class="modal-body"><form id="nb-create-form" style="display:flex;flex-direction:column;gap:12px;"><input id="nb-name-input" class="run-input" type="text" placeholder="输入笔记本名称（如：机房拓扑、日常灵感）" maxlength="32" autocomplete="off" /><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" class="btn btn-soft btn-sm" id="nb-cancel">取消</button><button type="submit" class="btn btn-primary btn-sm">创建</button></div></form></div></div>`;
   els.modalRoot.appendChild(backdrop);
 
   const inp = $('nb-name-input');
@@ -877,27 +861,13 @@ async function renderHistoryDrawer() {
     const listHtml = versions.length
       ? `<div class="timeline-list">${versions
           .map(
-            (v) => `
-              <button class="timeline-item${selectedId === v.versionId ? ' active' : ''}" data-ver="${escapeHtml(v.versionId)}" type="button">
-                <span class="timeline-dot"></span>
-                <div class="timeline-time">
-                  <span>${formatTime(v.createdAt)}</span>
-                  <span class="timeline-label">${escapeHtml(v.label || (v.auto ? '自动' : '手动'))}</span>
-                </div>
-                <div class="timeline-snippet">${escapeHtml(v.excerpt || v.title || '版本快照')}</div>
-              </button>
-            `
+            (v) => `<button class="timeline-item${selectedId === v.versionId ? ' active' : ''}" data-ver="${escapeHtml(v.versionId)}" type="button"><span class="timeline-dot"></span><div class="timeline-time"><span>${formatTime(v.createdAt)}</span><span class="timeline-label">${escapeHtml(v.label || (v.auto ? '自动' : '手动'))}</span></div><div class="timeline-snippet">${escapeHtml(v.excerpt || v.title || '版本快照')}</div></button>`
           )
           .join('')}</div>`
       : `<div style="padding:28px 10px;text-align:center;color:var(--text-muted);font-size:12.5px;">暂无历史版本</div>`;
 
     const previewHtml = selectedId
-      ? `
-          <div class="history-preview-box">
-            <div class="history-preview-text">${escapeHtml(previewText || '（无文本预览）')}</div>
-            <button id="hist-restore-btn" class="btn btn-primary btn-sm" style="width:100%;" type="button">恢复此版本</button>
-          </div>
-        `
+      ? `<div class="history-preview-box"><div class="history-preview-text">${escapeHtml(previewText || '（无文本预览）')}</div><button id="hist-restore-btn" class="btn btn-primary btn-sm" style="width:100%;" type="button">恢复此版本</button></div>`
       : '';
 
     els.historyDrawer.innerHTML = `
@@ -1034,10 +1004,16 @@ function openQuickCaptureModal() {
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
-      if (item.type && item.type.startsWith('image/')) {
+      const f = item.kind === 'file' ? item.getAsFile() : null;
+      const isPdf = Boolean(f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')));
+      if ((item.type && item.type.startsWith('image/')) || isPdf) {
         e.preventDefault();
-        const file = item.getAsFile();
+        const file = f || item.getAsFile();
         if (!file) return;
+        if (file.size > 15 * 1024 * 1024) {
+          notify('文件体积过大', 'error');
+          return;
+        }
         const ocrPill = $('qc-ocr-pill');
         ocrPill?.classList.remove('hidden');
         try {
@@ -1047,7 +1023,7 @@ function openQuickCaptureModal() {
             reader.onerror = reject;
             reader.readAsDataURL(file);
           });
-          const res = await api.ocr_recognize_data_url(dataUrl, null, false);
+          const res = await api.ocr_recognize_data_url(dataUrl, null, false, isPdf ? 'markdown' : 'text');
           if (res.ok && res.text) {
             const start = textEl.selectionStart ?? textEl.value.length;
             const end = textEl.selectionEnd ?? textEl.value.length;
