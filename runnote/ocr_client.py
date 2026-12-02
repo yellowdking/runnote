@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 
 __all__ = [
     "DEFAULT_OCR_PORT",
+    "MAX_OCR_UPLOAD_BYTES",
     "OCR_DEPLOY_CMD",
     "OHP_PROTOCOL_KEY",
     "OHP_VERSION",
@@ -41,15 +42,18 @@ __all__ = [
     "derive_session_key",
     "has_builtin_ocr",
     "is_builtin_ocr_host",
+    "is_long_screenshot_bytes",
     "make_tiny_png",
     "ocr_ping",
     "ocr_recognize_bytes",
     "ocr_recognize_data_url",
+    "parse_image_dimensions",
     "parse_ocr_endpoint",
     "redact_builtin_ocr",
 ]
 
 DEFAULT_OCR_PORT = 18620
+MAX_OCR_UPLOAD_BYTES = 15 * 1024 * 1024
 OCR_DEPLOY_CMD = (
     "# 1. 启动文字识别服务（放行 TCP 18620）\n"
     "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n"
@@ -331,6 +335,118 @@ def make_tiny_png(width: int = 8, height: int = 8) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
+def _parse_jpeg_exif_orientation(app1_payload: bytes) -> int | None:
+    if not app1_payload.startswith(b"Exif\x00\x00") or len(app1_payload) < 14:
+        return None
+    tiff = app1_payload[6:]
+    bo = tiff[:2]
+    endian = "<" if bo == b"II" else (">" if bo == b"MM" else "")
+    if not endian or struct.unpack(endian + "H", tiff[2:4])[0] != 42:
+        return None
+    ifd0_off = struct.unpack(endian + "I", tiff[4:8])[0]
+    if ifd0_off + 2 > len(tiff):
+        return None
+    num_entries = struct.unpack(endian + "H", tiff[ifd0_off : ifd0_off + 2])[0]
+    for i in range(min(num_entries, 64)):
+        ent_off = ifd0_off + 2 + i * 12
+        if ent_off + 12 > len(tiff):
+            break
+        tag, typ, cnt = struct.unpack(endian + "HHI", tiff[ent_off : ent_off + 8])
+        if tag == 0x0112 and typ == 3 and cnt >= 1:
+            return int(struct.unpack(endian + "H", tiff[ent_off + 8 : ent_off + 10])[0])
+    return None
+
+
+def parse_image_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
+    """Extract `(width, height)` from PNG/JPEG(+EXIF)/GIF/BMP/WebP headers in stdlib."""
+    if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+        return None
+    data = bytes(image_bytes)
+    n = len(data)
+    if n < 10:
+        return None
+
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and n >= 24 and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (int(w), int(h)) if w > 0 and h > 0 else None
+
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (int(w), int(h)) if w > 0 and h > 0 else None
+
+    if data[:2] == b"BM" and n >= 26:
+        w, h = struct.unpack("<ii", data[18:26])
+        h = abs(int(h))
+        return (int(w), h) if w > 0 and h > 0 else None
+
+    if data[:4] == b"RIFF" and n >= 30 and data[8:12] == b"WEBP":
+        fourcc = data[12:16]
+        if fourcc == b"VP8X":
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if fourcc == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return (int(w), int(h)) if w > 0 and h > 0 else None
+        if fourcc == b"VP8L" and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (int(w), int(h)) if w > 0 and h > 0 else None
+
+    if data[:2] == b"\xff\xd8":
+        idx = 2
+        sof_wh: tuple[int, int] | None = None
+        orient: int | None = None
+        sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+        while idx < n:
+            while idx < n and data[idx] != 0xFF:
+                idx += 1
+            while idx < n and data[idx] == 0xFF:
+                idx += 1
+            if idx >= n:
+                break
+            marker = data[idx]
+            idx += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                continue
+            if idx + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[idx : idx + 2])[0]
+            if seg_len < 2 or idx + seg_len > n:
+                break
+            if marker == 0xE1 and orient is None:
+                orient = _parse_jpeg_exif_orientation(data[idx + 2 : idx + seg_len])
+            elif marker in sof_markers and seg_len >= 7 and sof_wh is None:
+                h, w = struct.unpack(">HH", data[idx + 3 : idx + 7])
+                if w > 0 and h > 0:
+                    sof_wh = (int(w), int(h))
+            if sof_wh is not None and orient is not None:
+                break
+            idx += seg_len
+        if sof_wh is not None:
+            w, h = sof_wh
+            return (h, w) if orient in (5, 6, 7, 8) else (w, h)
+
+    return None
+
+
+def is_long_screenshot_bytes(image_bytes: bytes) -> bool:
+    """Return True when `max(w, h) > 2560` and aspect ratio `max(w, h) / min(w, h) >= 2.8`."""
+    dims = parse_image_dimensions(image_bytes)
+    if not dims:
+        return False
+    w, h = dims
+    short_edge = min(w, h)
+    long_edge = max(w, h)
+    if short_edge <= 0:
+        return False
+    return long_edge > 2560 and (long_edge / short_edge) >= 2.8
+
+
 def decode_data_url(data_url: str) -> tuple[bytes, str]:
     """Decode `data:image/...;base64,...` or raw Base64 string into `(bytes, mime)`."""
     raw = (data_url or "").strip()
@@ -396,7 +512,7 @@ def _map_http_error(code: int) -> dict[str, Any]:
     if code == 404:
         return {"ok": False, "error": "识别接口不存在", "code": "NOT_FOUND"}
     if code == 413:
-        return {"ok": False, "error": "图片体积过大", "code": "PAYLOAD_TOO_LARGE"}
+        return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
     if code == 429:
         return {"ok": False, "error": "请求过于频繁", "code": "RATE_LIMITED"}
     if code in (400, 415, 422):
@@ -516,14 +632,19 @@ def _execute_ohp_request(
     timeout: float = 15.0,
     force_handshake: bool = False,
 ) -> tuple[bytes, str]:
-    """Send an `OHP-v1` authenticated HTTP request with transparent 401 ticket refresh."""
+    """Send an `OHP-v1` authenticated HTTP request with transparent 401 refresh & single 429 retry."""
     full_url = f"{base_url}{path_with_query}"
-    for attempt in range(2):
+    need_refresh = force_handshake
+    refreshed_401 = False
+    retried_429 = False
+
+    for _ in range(3):
         session = _get_or_create_session(
             base_url,
             timeout=min(timeout, 8.0),
-            force_refresh=(force_handshake if attempt == 0 else True),
+            force_refresh=need_refresh,
         )
+        need_refresh = False
         ts = int(time.time() + session.clock_offset_s)
         req_headers: dict[str, str] = {"User-Agent": _USER_AGENT}
         if headers:
@@ -542,15 +663,28 @@ def _execute_ohp_request(
         req = urllib.request.Request(full_url, data=data_arg, headers=req_headers, method=method.upper())
         try:
             with _open_url(req, timeout=timeout) as resp:
-                resp_bytes = resp.read(4 * 1024 * 1024)
+                resp_bytes = resp.read(8 * 1024 * 1024)
                 resp_ct = (resp.headers.get("Content-Type") or "").lower()
                 return resp_bytes, resp_ct
         except urllib.error.HTTPError as exc:
             code = exc.code
+            ra_raw = exc.headers.get("Retry-After") if exc.headers else None
             with contextlib.suppress(Exception):
                 exc.close()
-            if code == 401 and attempt == 0:
+            if code == 401 and not refreshed_401:
                 _invalidate_session(base_url)
+                refreshed_401 = True
+                need_refresh = True
+                continue
+            if code == 429 and not retried_429:
+                retried_429 = True
+                delay = 1.5
+                if ra_raw is not None:
+                    with contextlib.suppress(ValueError, TypeError):
+                        parsed_ra = float(str(ra_raw).strip())
+                        if 0.0 < parsed_ra <= 5.0:
+                            delay = parsed_ra
+                time.sleep(delay)
                 continue
             raise urllib.error.HTTPError(full_url, code, "OCR Error", {}, None) from None
 
@@ -624,7 +758,7 @@ def ocr_recognize_bytes(
     port: int | str = DEFAULT_OCR_PORT,
     mode: str = "",
     fmt: str = "text",
-    timeout: float = 30.0,
+    timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Recognize text from image/PDF bytes using `(host, port)` or `mode='builtin'`."""
     eff_host, eff_port = host, port
@@ -643,6 +777,9 @@ def ocr_recognize_bytes(
         return {"ok": False, "error": "图片数据无效", "code": "INVALID_IMAGE"}
 
     raw_body = bytes(image_bytes)
+    if len(raw_body) > MAX_OCR_UPLOAD_BYTES:
+        return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
+
     fmt_clean = (fmt or "text").strip().lower()
     if fmt_clean not in ("text", "json", "markdown"):
         fmt_clean = "text"
@@ -704,7 +841,7 @@ def ocr_recognize_data_url(
     port: int | str = DEFAULT_OCR_PORT,
     mode: str = "",
     fmt: str = "text",
-    timeout: float = 30.0,
+    timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Decode a Base64 data URL and run OCR using `(host, port)` or `mode='builtin'`."""
     try:
