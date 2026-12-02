@@ -5,15 +5,26 @@
  */
 
 const ASSET_CACHE_MAX = 80;
+const ASSET_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const assetCache = new Map();
+let assetCacheBytes = 0;
 
 function putAssetCache(assetId, dataUrl, mime = 'image/png') {
-  if (!assetId || !dataUrl) return;
-  if (assetCache.has(assetId)) assetCache.delete(assetId);
-  assetCache.set(assetId, { dataUrl, mime: mime || 'image/png' });
-  while (assetCache.size > ASSET_CACHE_MAX) {
+  if (!assetId || typeof dataUrl !== 'string' || !dataUrl) return;
+  const entryBytes = dataUrl.length * 2;
+  if (assetCache.has(assetId)) {
+    const prev = assetCache.get(assetId);
+    assetCacheBytes = Math.max(0, assetCacheBytes - (prev?.bytes || 0));
+    assetCache.delete(assetId);
+  }
+  if (entryBytes > ASSET_CACHE_MAX_BYTES) return;
+  assetCache.set(assetId, { dataUrl, mime: mime || 'image/png', bytes: entryBytes });
+  assetCacheBytes += entryBytes;
+  while (assetCache.size > ASSET_CACHE_MAX || assetCacheBytes > ASSET_CACHE_MAX_BYTES) {
     const oldestKey = assetCache.keys().next().value;
     if (oldestKey === undefined) break;
+    const evicted = assetCache.get(oldestKey);
+    assetCacheBytes = Math.max(0, assetCacheBytes - (evicted?.bytes || 0));
     assetCache.delete(oldestKey);
   }
 }
@@ -24,6 +35,7 @@ function hasDesktopBridge() {
 
 export function clearAssetCache() {
   assetCache.clear();
+  assetCacheBytes = 0;
 }
 
 export function waitForBridge(timeoutMs = 2500) {
@@ -419,6 +431,8 @@ function browserFallback(method, ...args) {
       if (!targetHost) return { ok: false, error: '请输入服务地址' };
       return { ok: true, latencyMs: 42, statusText: '已连通 42ms' };
     }
+    case 'ocr_enqueue_auto_index':
+      return { ok: true, queued: false };
     case 'ocr_recognize_asset':
     case 'ocr_recognize_data_url':
       return { ok: false, error: '未配置识别服务' };
@@ -568,10 +582,11 @@ export const api = {
   ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '') =>
     callPy('ocr_save_config', host, port, autoIndex, mode),
   ocr_ping: (host = '', port = 0, mode = '') => callPy('ocr_ping', host, port, mode),
-  ocr_recognize_asset: (assetId, noteId = null, updateIndex = true) =>
-    callPy('ocr_recognize_asset', assetId, noteId, updateIndex),
-  ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false) =>
-    callPy('ocr_recognize_data_url', dataUrl, noteId, updateIndex),
+  ocr_enqueue_auto_index: (assetId, noteId) => callPy('ocr_enqueue_auto_index', assetId, noteId),
+  ocr_recognize_asset: (assetId, noteId = null, updateIndex = true, fmt = 'text') =>
+    callPy('ocr_recognize_asset', assetId, noteId, updateIndex, fmt),
+  ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false, fmt = 'text') =>
+    callPy('ocr_recognize_data_url', dataUrl, noteId, updateIndex, fmt),
 };
 
 export default api;
