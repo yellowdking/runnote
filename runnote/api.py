@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import html as html_lib
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -14,6 +16,7 @@ from typing import Any, Callable
 
 from .crypto import VaultAuthError, VaultCorruptionError
 from .mac_window import apply_macos_window_theme
+from .ocr_client import MAX_OCR_UPLOAD_BYTES
 from .templates import get_template_list
 from .vault import DEFAULT_OCR_PORT, VaultLockedError, VaultManager
 from .win_dwm import apply_window_theme, get_webview_hwnd
@@ -91,6 +94,9 @@ class RunNoteApi:
         self._on_tray_settings = on_tray_settings
         self._sync_engine: Any = None
         self._autopush_timers: dict[str, threading.Timer] = {}
+        self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
+        self._auto_ocr_epoch: int = 0
+        self._auto_ocr_worker: threading.Thread | None = None
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -138,8 +144,43 @@ class RunNoteApi:
             self._autopush_timers[note_id] = t
             t.start()
 
+    def _clear_auto_ocr_queue(self, *, stop_worker: bool = False) -> None:
+        with self._lock:
+            self._auto_ocr_epoch += 1
+            while True:
+                try:
+                    self._auto_ocr_queue.get_nowait()
+                    self._auto_ocr_queue.task_done()
+                except queue.Empty:
+                    break
+            if stop_worker and self._auto_ocr_worker is not None and self._auto_ocr_worker.is_alive():
+                self._auto_ocr_queue.put(None)
+
+    def _ensure_auto_ocr_worker(self) -> None:
+        with self._lock:
+            if self._auto_ocr_worker is None or not self._auto_ocr_worker.is_alive():
+                t = threading.Thread(target=self._auto_ocr_loop, name="runnote-auto-ocr", daemon=True)
+                self._auto_ocr_worker = t
+                t.start()
+
+    def _auto_ocr_loop(self) -> None:
+        while True:
+            item = self._auto_ocr_queue.get()
+            try:
+                if item is None:
+                    return
+                epoch, asset_id, note_id = item
+                with self._lock:
+                    if epoch != self._auto_ocr_epoch or not self._vault.is_unlocked:
+                        continue
+                with contextlib.suppress(Exception):
+                    self.ocr_recognize_asset(asset_id, note_id, True, fmt="text")
+            finally:
+                self._auto_ocr_queue.task_done()
+
     def shutdown(self) -> None:
         self._cancel_all_autopush_timers()
+        self._clear_auto_ocr_queue(stop_worker=True)
         if self._sync_engine is not None:
             try:
                 self._sync_engine.close()
@@ -220,6 +261,7 @@ class RunNoteApi:
     def lock_vault(self) -> dict[str, Any]:
         def _run():
             self._cancel_all_autopush_timers()
+            self._clear_auto_ocr_queue()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
@@ -467,7 +509,13 @@ class RunNoteApi:
         asset_id: str | None = None,
         update_index: bool = False,
         append: bool = True,
+        fmt: str = "text",
     ) -> dict[str, Any]:
+        if not isinstance(raw_bytes, (bytes, bytearray, memoryview)) or len(raw_bytes) == 0:
+            return _err("图片数据无效", code="INVALID_IMAGE")
+        if len(raw_bytes) > MAX_OCR_UPLOAD_BYTES:
+            return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
+
         try:
             target_host, target_port, _ = self._resolve_ocr_target()
         except ValueError as exc:
@@ -477,15 +525,25 @@ class RunNoteApi:
         if not target_host:
             return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
+        clean_fmt = (fmt or "text").strip().lower()
+        if clean_fmt not in ("text", "markdown", "json"):
+            clean_fmt = "text"
+
         # Network I/O strictly outside self._lock
         try:
             from . import ocr_client
+
+            eff_fmt = clean_fmt
+            is_pdf = "pdf" in (mime or "").lower() or bytes(raw_bytes[:5]) == b"%PDF-"
+            if eff_fmt == "markdown" and not is_pdf and ocr_client.is_long_screenshot_bytes(raw_bytes):
+                eff_fmt = "text"
 
             res = ocr_client.ocr_recognize_bytes(
                 raw_bytes,
                 mime=mime,
                 host=target_host,
                 port=target_port,
+                fmt=eff_fmt,
             )
         except Exception:
             return _err("识别请求失败", code="OCR_ERROR")
@@ -509,15 +567,33 @@ class RunNoteApi:
         return {
             "ok": True,
             "text": text,
+            "format": eff_fmt,
             "elapsedMs": int(res.get("elapsedMs") or 0),
             "updated": updated,
         }
+
+    def ocr_enqueue_auto_index(self, asset_id: str, note_id: str) -> dict[str, Any]:
+        aid = str(asset_id or "").strip()
+        nid = str(note_id or "").strip()
+        if not aid or not nid:
+            return _err("参数无效", code="INVALID_ARGUMENT")
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            ocr_pub = self._vault.get_ocr_public_config()
+            if not (ocr_pub.get("autoIndex") and ocr_pub.get("configured")):
+                return {"ok": True, "queued": False}
+            epoch = self._auto_ocr_epoch
+            self._ensure_auto_ocr_worker()
+            self._auto_ocr_queue.put((epoch, aid, nid))
+        return {"ok": True, "queued": True}
 
     def ocr_recognize_asset(
         self,
         asset_id: str,
         note_id: str | None = None,
         update_index: bool = True,
+        fmt: str = "text",
     ) -> dict[str, Any]:
         with self._lock:
             if not self._vault.is_unlocked:
@@ -538,6 +614,7 @@ class RunNoteApi:
             asset_id=asset_id,
             update_index=bool(update_index),
             append=True,
+            fmt=fmt,
         )
 
     def ocr_recognize_data_url(
@@ -545,11 +622,15 @@ class RunNoteApi:
         data_url: str,
         note_id: str | None = None,
         update_index: bool = False,
+        fmt: str = "text",
     ) -> dict[str, Any]:
         with self._lock:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
             note_type = (self._vault._index.get(note_id) or {}).get("type", "text") if note_id else "text"
+
+        if isinstance(data_url, str) and len(data_url) > (MAX_OCR_UPLOAD_BYTES * 4 // 3) + 65536:
+            return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
 
         try:
             raw_bytes, mime = _decode_data_url(data_url)
@@ -562,6 +643,7 @@ class RunNoteApi:
             note_id=note_id,
             update_index=bool(update_index),
             append=(note_type == "text"),
+            fmt=fmt,
         )
 
     # ---- LAN Discovery (lock-free network I/O) ----
@@ -754,11 +836,7 @@ class RunNoteApi:
 
         res = self._safe_call(_run)
         if res.get("ok") and should_auto_ocr and note_id:
-            aid = str(res["assetId"])
-            threading.Thread(
-                target=lambda: self.ocr_recognize_asset(aid, note_id, True),
-                daemon=True,
-            ).start()
+            self.ocr_enqueue_auto_index(str(res["assetId"]), str(note_id))
         return res
 
     def get_asset(self, asset_id: str) -> dict[str, Any]:
@@ -860,6 +938,7 @@ class RunNoteApi:
             # Validate & restore first; only tear down sync/timers once restore succeeds
             res = self._vault.restore_backup(chosen)
             self._cancel_all_autopush_timers()
+            self._clear_auto_ocr_queue()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
