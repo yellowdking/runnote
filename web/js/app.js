@@ -601,17 +601,23 @@ function buildEditorContext(noteId) {
     ocrAutoIndex() {
       return Boolean(state.ocrConfig?.configured && state.ocrConfig?.autoIndex);
     },
-    async onCreateTextFromOcr(title, text) {
-      const paras = String(text || '')
-        .split(/\r?\n/)
-        .map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`)
-        .join('');
-      const res = await api.create_note({
-        type: 'text',
-        title: title || '识字笔记',
-        notebookId: state.activeNote?.notebookId || state.config.notebooks[0]?.id || 'nb-default',
-        content: { html: paras || '<p><br></p>', embeds: [] },
-      });
+    async onCreateTextFromOcr(title, text, fmt = 'text') {
+      const nbId = state.activeNote?.notebookId || state.config.notebooks[0]?.id || 'nb-default';
+      let res;
+      if (fmt === 'markdown') {
+        res = await api.import_markdown_note(title || '识字笔记', String(text || ''), nbId);
+      } else {
+        const paras = String(text || '')
+          .split(/\r?\n/)
+          .map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`)
+          .join('');
+        res = await api.create_note({
+          type: 'text',
+          title: title || '识字笔记',
+          notebookId: nbId,
+          content: { html: paras || '<p><br></p>', embeds: [] },
+        });
+      }
       if (res.ok && res.note) {
         await refreshNoteList();
         await openNoteById(res.note.id);
