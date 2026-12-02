@@ -12,7 +12,52 @@ function escapeHtml(str = '') {
     .replace(/"/g, '&quot;');
 }
 
-/** 轻量 Markdown -> 安全 HTML（兼容后端模板纯 Markdown 或已有 HTML） */
+function splitGfmRow(rawLine = '') {
+  let s = String(rawLine || '').trim();
+  if (!s.includes('|')) return null;
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let bs = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) s = s.slice(0, -1);
+  }
+  const cells = [];
+  let buf = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+      buf += '|';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  cells.push(buf.trim());
+  return cells;
+}
+
+function parseGfmDelimiter(rawLine = '') {
+  const s = String(rawLine || '').trim();
+  if (!s.includes('|') || !s.includes('-') || s.includes('\\|')) return null;
+  const parts = splitGfmRow(s);
+  if (!parts || !parts.length) return null;
+  const aligns = [];
+  for (const part of parts) {
+    const c = part.trim();
+    if (!/^:?-+:?$/.test(c)) return null;
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    aligns.push(left && right ? 'center' : left ? 'left' : right ? 'right' : null);
+  }
+  return aligns;
+}
+
+/** 轻量 Markdown -> 安全 HTML（兼容后端模板纯 Markdown、GFM 管道表格与已有 HTML） */
 function markdownToHtml(md = '') {
   if (!md || typeof md !== 'string') return '';
   const lines = md.replace(/\r\n/g, '\n').split('\n');
@@ -37,7 +82,8 @@ function markdownToHtml(md = '') {
     return s;
   };
 
-  for (const raw of lines) {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx];
     if (raw.trim().startsWith('```')) {
       flushUl();
       if (!inCode) {
@@ -55,6 +101,51 @@ function markdownToHtml(md = '') {
     }
 
     const line = raw;
+    const stripped = line.trim();
+    if (stripped.includes('|') && idx + 1 < lines.length) {
+      const aligns = parseGfmDelimiter(lines[idx + 1]);
+      const hdrCells = aligns ? splitGfmRow(line) : null;
+      if (aligns && hdrCells && hdrCells.length === aligns.length && hdrCells.length >= 1) {
+        flushUl();
+        const colCount = hdrCells.length;
+        idx += 2;
+        const bodyRows = [];
+        while (idx < lines.length) {
+          const bRaw = lines[idx];
+          const bStrip = bRaw.trim();
+          if (!bStrip || bStrip.startsWith('```') || !bStrip.includes('|')) break;
+          if (!bStrip.startsWith('|') && /^(#{1,3}\s+|>\s*|[-*+]\s+|\d+\.\s+)/.test(bStrip)) break;
+          const rCells = splitGfmRow(bRaw);
+          if (!rCells) break;
+          const norm = rCells.length < colCount
+            ? [...rCells, ...Array(colCount - rCells.length).fill('')]
+            : rCells.slice(0, colCount);
+          bodyRows.push(norm);
+          idx++;
+        }
+        idx--;
+        const thHtml = hdrCells
+          .map((val, cIdx) => {
+            const al = aligns[cIdx];
+            return `<th${al ? ` align="${al}"` : ''}>${inlineFormat(val)}</th>`;
+          })
+          .join('');
+        const tbHtml = bodyRows
+          .map((row) => {
+            const tds = row
+              .map((val, cIdx) => {
+                const al = aligns[cIdx];
+                return `<td${al ? ` align="${al}"` : ''}>${inlineFormat(val)}</td>`;
+              })
+              .join('');
+            return `<tr>${tds}</tr>`;
+          })
+          .join('');
+        out.push(`<table><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table>`);
+        continue;
+      }
+    }
+
     const todoMatch = line.match(/^\s*-\s+\[([ xX])\]\s+(.*)$/);
     if (todoMatch) {
       flushUl();
@@ -87,10 +178,10 @@ function markdownToHtml(md = '') {
       out.push(`<h1>${inlineFormat(line.replace(/^#\s+/, ''))}</h1>`);
     } else if (/^>\s?/.test(line)) {
       out.push(`<blockquote>${inlineFormat(line.replace(/^>\s?/, ''))}</blockquote>`);
-    } else if (/^---+$/.test(line.trim())) {
+    } else if (/^---+$/.test(stripped)) {
       out.push('<hr />');
     } else {
-      const assetImgMatch = line.trim().match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
+      const assetImgMatch = stripped.match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
       if (assetImgMatch) {
         const altText = escapeHtml(assetImgMatch[1] || '图片');
         const assetId = assetImgMatch[2].toLowerCase();
@@ -99,7 +190,7 @@ function markdownToHtml(md = '') {
             `<img data-asset-id="${assetId}" alt="${altText}" />` +
             `</figure>`
         );
-      } else if (line.trim() === '') {
+      } else if (stripped === '') {
         out.push('<p><br></p>');
       } else {
         out.push(`<p>${inlineFormat(line)}</p>`);
@@ -117,6 +208,7 @@ const SANITIZE_ALLOWED_TAGS = new Set([
   'p', 'br', 'h1', 'h2', 'h3', 'ul', 'ol', 'li',
   'blockquote', 'pre', 'code', 'strong', 'b', 'em', 'i', 'u', 's', 'mark', 'hr',
   'figure', 'figcaption', 'img', 'div', 'span', 'label', 'input',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
 ]);
 const SANITIZE_DROP_TAGS = new Set([
   'script', 'iframe', 'object', 'embed', 'style', 'base', 'link', 'meta',
@@ -188,6 +280,8 @@ function sanitizeHtml(html = '') {
       } else if (tag === 'input') {
         allowedAttrs.add('type');
         allowedAttrs.add('checked');
+      } else if (tag === 'th' || tag === 'td') {
+        allowedAttrs.add('align');
       }
 
       for (const attr of [...node.attributes]) {
@@ -213,6 +307,13 @@ function sanitizeHtml(html = '') {
           }
         } else if (name === 'contenteditable') {
           if (val !== 'false') node.removeAttribute('contenteditable');
+        } else if (name === 'align') {
+          const cleanAlign = val.trim().toLowerCase();
+          if (['left', 'center', 'right'].includes(cleanAlign)) {
+            node.setAttribute('align', cleanAlign);
+          } else {
+            node.removeAttribute('align');
+          }
         }
       }
 
@@ -284,6 +385,41 @@ function domToMarkdown(rootEl, embeds = []) {
       for (const li of child.querySelectorAll(':scope > li')) {
         const prefix = tag === 'ol' ? `${idx++}. ` : '- ';
         lines.push(prefix + serializeInline(li).trim());
+      }
+    } else if (tag === 'table') {
+      const trs = [...child.querySelectorAll('tr')];
+      const rows = [];
+      const aligns = [];
+      for (const tr of trs) {
+        const cells = [...tr.querySelectorAll(':scope > th, :scope > td')];
+        if (!cells.length) continue;
+        rows.push(
+          cells.map((cell) =>
+            serializeInline(cell)
+              .replace(/\r?\n+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .replace(/\|/g, '\\|')
+          )
+        );
+        aligns.push(cells.map((cell) => (cell.getAttribute('align') || '').trim().toLowerCase() || null));
+      }
+      if (rows.length) {
+        const colCount = Math.max(...rows.map((r) => r.length));
+        if (colCount > 0) {
+          const pad = (arr, fill = '') =>
+            arr.length < colCount ? [...arr, ...Array(colCount - arr.length).fill(fill)] : arr.slice(0, colCount);
+          const hdr = pad(rows[0], '');
+          const hdrAl = pad(aligns[0] || [], null);
+          const delims = hdrAl.map((al) =>
+            al === 'left' ? ':---' : al === 'center' ? ':---:' : al === 'right' ? '---:' : '---'
+          );
+          const tblLines = [`| ${hdr.join(' | ')} |`, `| ${delims.join(' | ')} |`];
+          for (let r = 1; r < rows.length; r++) {
+            tblLines.push(`| ${pad(rows[r], '').join(' | ')} |`);
+          }
+          lines.push(tblLines.join('\n'));
+        }
       }
     } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
@@ -359,7 +495,7 @@ export function createEditor(container, note, ctx) {
 
   const ocrFileInput = document.createElement('input');
   ocrFileInput.type = 'file';
-  ocrFileInput.accept = 'image/*';
+  ocrFileInput.accept = 'image/*,application/pdf,.pdf';
   ocrFileInput.style.display = 'none';
   wrap.appendChild(ocrFileInput);
 
@@ -446,6 +582,9 @@ export function createEditor(container, note, ctx) {
     activeLightbox = lb;
   }
 
+  const MAX_OCR_FILE_BYTES = 15 * 1024 * 1024;
+  const isPdfFile = (f) => Boolean(f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')));
+
   function insertPlainTextParagraphsAfter(targetEl, text) {
     const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim() !== '');
     if (!lines.length) return;
@@ -467,16 +606,53 @@ export function createEditor(container, note, ctx) {
     emitChange();
   }
 
-  function showOcrResultCard(anchorRect, { title = '识图结果', text = '', loading = false, targetFigure = null } = {}) {
+  function insertMarkdownAfter(targetEl, mdText) {
+    const clean = sanitizeHtml(markdownToHtml(String(mdText || '')));
+    if (!clean) return;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = clean;
+    let cursor = targetEl;
+    for (const node of [...tpl.content.childNodes]) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        cursor.after(node);
+        cursor = node;
+      }
+    }
+    emitChange();
+  }
+
+  function insertMarkdownAtCursor(mdText) {
+    const clean = sanitizeHtml(markdownToHtml(String(mdText || '')));
+    if (!clean) return;
+    editable.focus();
+    document.execCommand('insertHTML', false, clean);
+    emitChange();
+  }
+
+  function showOcrResultCard(
+    anchorRect,
+    { title = '识图结果', defaultFmt = 'text', targetFigure = null, runFormat = null } = {}
+  ) {
     closeOcrCard();
+    let activeFmt = defaultFmt === 'markdown' ? 'markdown' : 'text';
+    const cache = {};
+    let inFlight = false;
+    let reqSeq = 0;
+
     const card = document.createElement('div');
     card.className = 'ocr-result-card';
     card.innerHTML = `
       <div class="ocr-result-head">
-        <span data-ocr-title>${escapeHtml(loading ? '识别中…' : title)}</span>
-        <button type="button" class="icon-btn" style="width:24px;height:24px;" data-ocr-act="close">${icons.ui('close', 14)}</button>
+        <span data-ocr-title>${escapeHtml(runFormat ? '识别中…' : title)}</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <div class="ocr-fmt-tabs">
+            <button type="button" class="ocr-fmt-btn${activeFmt === 'text' ? ' active' : ''}" data-ocr-fmt="text">文本</button>
+            <button type="button" class="ocr-fmt-btn${activeFmt === 'markdown' ? ' active' : ''}" data-ocr-fmt="markdown">表格</button>
+          </div>
+          <button type="button" class="icon-btn" style="width:24px;height:24px;" data-ocr-act="close">${icons.ui('close', 14)}</button>
+        </div>
       </div>
-      <textarea class="ocr-result-textarea" data-ocr-text placeholder="${loading ? '识别中…' : ''}">${escapeHtml(text)}</textarea>
+      <textarea class="ocr-result-textarea" data-ocr-text placeholder="识别中…"></textarea>
       <div class="ocr-result-footer">
         <button type="button" class="btn btn-soft btn-sm" data-ocr-act="copy">复制</button>
         <button type="button" class="btn btn-primary btn-sm" data-ocr-act="insert">${targetFigure ? '插入下方' : '插入'}</button>
@@ -492,10 +668,76 @@ export function createEditor(container, note, ctx) {
     card.style.left = `${left}px`;
     card.style.top = `${top}px`;
 
+    const titleEl = card.querySelector('[data-ocr-title]');
+    const ta = card.querySelector('[data-ocr-text]');
+    const fmtBtns = [...card.querySelectorAll('[data-ocr-fmt]')];
+
+    const syncFmtUi = () => {
+      for (const b of fmtBtns) {
+        b.classList.toggle('active', b.dataset.ocrFmt === activeFmt);
+        b.disabled = inFlight;
+      }
+    };
+
+    const loadFmt = async (fmt) => {
+      activeFmt = fmt === 'markdown' ? 'markdown' : 'text';
+      syncFmtUi();
+      if (Object.prototype.hasOwnProperty.call(cache, activeFmt)) {
+        titleEl.textContent = title;
+        ta.value = cache[activeFmt];
+        return;
+      }
+      if (typeof runFormat !== 'function') return;
+      const seq = ++reqSeq;
+      inFlight = true;
+      syncFmtUi();
+      titleEl.textContent = '识别中…';
+      ta.value = '';
+      try {
+        const res = await runFormat(activeFmt);
+        if (!activeOcrCard || activeOcrCard !== card || seq !== reqSeq) return;
+        if (!res?.ok) {
+          titleEl.textContent = '识别失败';
+          ta.value = res?.error || '识别失败';
+          ctx.onNotify?.(res?.error || '识别失败', 'error');
+        } else {
+          const txt = res.text || '';
+          cache[activeFmt] = txt;
+          if (activeFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(cache, 'text')) {
+            cache.text = txt;
+          }
+          titleEl.textContent = title;
+          ta.value = txt;
+          if (!txt) ctx.onNotify?.('未识别到文字', 'warn');
+        }
+      } catch {
+        if (activeOcrCard === card && seq === reqSeq) {
+          titleEl.textContent = '识别失败';
+          ctx.onNotify?.('识别失败', 'error');
+        }
+      } finally {
+        if (activeOcrCard === card && seq === reqSeq) {
+          inFlight = false;
+          syncFmtUi();
+        }
+      }
+    };
+
     card.addEventListener('click', async (e) => {
+      const fmtBtn = e.target.closest('[data-ocr-fmt]');
+      if (fmtBtn) {
+        const nextFmt = fmtBtn.dataset.ocrFmt;
+        if (!inFlight && nextFmt && nextFmt !== activeFmt) {
+          if (Object.prototype.hasOwnProperty.call(cache, activeFmt)) {
+            cache[activeFmt] = ta.value;
+          }
+          await loadFmt(nextFmt);
+        }
+        return;
+      }
       const act = e.target.closest('[data-ocr-act]')?.dataset.ocrAct;
       if (!act) return;
-      const val = (card.querySelector('[data-ocr-text]')?.value || '').trim();
+      const val = (ta?.value || '').trim();
       if (act === 'close') {
         closeOcrCard();
       } else if (act === 'copy') {
@@ -508,15 +750,25 @@ export function createEditor(container, note, ctx) {
         }
       } else if (act === 'insert') {
         if (!val) return;
-        if (targetFigure && editable.contains(targetFigure)) {
+        if (activeFmt === 'markdown') {
+          if (targetFigure && editable.contains(targetFigure)) {
+            insertMarkdownAfter(targetFigure, val);
+          } else {
+            insertMarkdownAtCursor(val);
+          }
+        } else if (targetFigure && editable.contains(targetFigure)) {
           insertPlainTextParagraphsAfter(targetFigure, val);
         } else {
           insertPlainTextAtCursor(val);
         }
         closeOcrCard();
-        ctx.onNotify?.('已插入文字', 'info');
+        ctx.onNotify?.('已插入', 'info');
       }
     });
+
+    if (runFormat) {
+      loadFmt(activeFmt);
+    }
     return card;
   }
 
@@ -525,34 +777,19 @@ export function createEditor(container, note, ctx) {
     const assetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
     const imgSrc = fig.querySelector('img')?.getAttribute('src') || '';
     const rect = fig.getBoundingClientRect();
-    const card = showOcrResultCard(rect, { loading: true, targetFigure: fig });
-    try {
-      let res;
-      if (assetId && ctx.api?.ocr_recognize_asset) {
-        res = await ctx.api.ocr_recognize_asset(assetId, note.id, true);
-      } else if (imgSrc && ctx.api?.ocr_recognize_data_url) {
-        res = await ctx.api.ocr_recognize_data_url(imgSrc, note.id, true);
-      } else {
-        res = { ok: false, error: '未配置识别服务' };
-      }
-      if (!activeOcrCard || activeOcrCard !== card) return;
-      const titleEl = card.querySelector('[data-ocr-title]');
-      const ta = card.querySelector('[data-ocr-text]');
-      if (!res?.ok) {
-        titleEl.textContent = '识别失败';
-        ta.value = res?.error || '识别失败';
-        ctx.onNotify?.(res?.error || '识别失败', 'error');
-      } else {
-        titleEl.textContent = '识图结果';
-        ta.value = res.text || '';
-        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
-      }
-    } catch {
-      if (activeOcrCard === card) {
-        card.querySelector('[data-ocr-title]').textContent = '识别失败';
-      }
-      ctx.onNotify?.('识别失败', 'error');
-    }
+    showOcrResultCard(rect, {
+      defaultFmt: 'text',
+      targetFigure: fig,
+      runFormat: async (fmt) => {
+        if (assetId && ctx.api?.ocr_recognize_asset) {
+          return await ctx.api.ocr_recognize_asset(assetId, note.id, fmt === 'text', fmt);
+        }
+        if (imgSrc && ctx.api?.ocr_recognize_data_url) {
+          return await ctx.api.ocr_recognize_data_url(imgSrc, note.id, fmt === 'text', fmt);
+        }
+        return { ok: false, error: '未配置识别服务' };
+      },
+    });
   }
 
   function showImgActionsFor(fig) {
@@ -1003,40 +1240,48 @@ export function createEditor(container, note, ctx) {
     document.execCommand('insertHTML', false, html);
     emitChange();
     ctx.onNotify?.('已插入图片', 'info');
-    if (assetId && ctx.ocrAutoIndex?.() && ctx.api?.ocr_recognize_asset) {
-      ctx.api.ocr_recognize_asset(assetId, note.id, true).catch(() => {});
+    if (assetId && ctx.ocrAutoIndex?.()) {
+      if (ctx.api?.ocr_enqueue_auto_index) {
+        ctx.api.ocr_enqueue_auto_index(assetId, note.id).catch(() => {});
+      } else if (ctx.api?.ocr_recognize_asset) {
+        ctx.api.ocr_recognize_asset(assetId, note.id, true, 'text').catch(() => {});
+      }
     }
+  }
+
+  async function runOcrOnFile(file, anchorRect) {
+    if (!file) return;
+    if (file.size > MAX_OCR_FILE_BYTES) {
+      ctx.onNotify?.('文件体积过大', 'error');
+      return;
+    }
+    let dataUrlPromise = null;
+    const getDataUrl = () => {
+      if (!dataUrlPromise) dataUrlPromise = readFileAsDataUrl(file);
+      return dataUrlPromise;
+    };
+    const pdf = isPdfFile(file);
+    showOcrResultCard(anchorRect, {
+      defaultFmt: pdf ? 'markdown' : 'text',
+      runFormat: async (fmt) => {
+        if (!ctx.api?.ocr_recognize_data_url) {
+          return { ok: false, error: '未配置识别服务' };
+        }
+        const dataUrl = await getDataUrl();
+        return await ctx.api.ocr_recognize_data_url(dataUrl, note.id, true, fmt);
+      },
+    });
   }
 
   ocrFileInput.addEventListener('change', async () => {
     const file = ocrFileInput.files?.[0];
+    ocrFileInput.value = '';
     if (!file) return;
-    const dataUrl = await readFileAsDataUrl(file);
     const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
-    const card = showOcrResultCard(btnRect, { loading: true });
-    try {
-      const res = ctx.api?.ocr_recognize_data_url
-        ? await ctx.api.ocr_recognize_data_url(dataUrl, note.id, true)
-        : { ok: false, error: '未配置识别服务' };
-      if (!activeOcrCard || activeOcrCard !== card) return;
-      const titleEl = card.querySelector('[data-ocr-title]');
-      const ta = card.querySelector('[data-ocr-text]');
-      if (!res?.ok) {
-        titleEl.textContent = '识别失败';
-        ta.value = res?.error || '识别失败';
-        ctx.onNotify?.(res?.error || '识别失败', 'error');
-      } else {
-        titleEl.textContent = '识图结果';
-        ta.value = res.text || '';
-        if (!res.text) ctx.onNotify?.('未识别到文字', 'warn');
-      }
-    } catch {
-      if (activeOcrCard === card) card.querySelector('[data-ocr-title]').textContent = '识别失败';
-      ctx.onNotify?.('识别失败', 'error');
-    }
+    await runOcrOnFile(file, btnRect);
   });
 
-  /** 粘贴图片保存至本地资源；粘贴外部网页文本自动去杂乱样式 */
+  /** 粘贴图片保存至本地资源；粘贴 PDF 直接识别；粘贴外部网页文本自动去杂乱样式 */
   async function handlePaste(e) {
     const items = e.clipboardData?.items;
     if (items) {
@@ -1046,6 +1291,15 @@ export function createEditor(container, note, ctx) {
           const file = item.getAsFile();
           if (file) await insertImageFile(file);
           return;
+        }
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (isPdfFile(f)) {
+            e.preventDefault();
+            const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
+            await runOcrOnFile(f, btnRect);
+            return;
+          }
         }
       }
     }
@@ -1077,11 +1331,17 @@ export function createEditor(container, note, ctx) {
   const onDrop = async (e) => {
     dragDepth = 0;
     wrap.classList.remove('is-dragover');
-    const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type?.startsWith('image/'));
+    const allFiles = [...(e.dataTransfer?.files || [])];
+    const files = allFiles.filter((f) => f.type?.startsWith('image/') || isPdfFile(f));
     if (!files.length) return;
     e.preventDefault();
+    const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
     for (const file of files) {
-      await insertImageFile(file);
+      if (isPdfFile(file)) {
+        await runOcrOnFile(file, btnRect);
+      } else {
+        await insertImageFile(file);
+      }
     }
   };
 
