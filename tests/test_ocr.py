@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import secrets
+import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +20,7 @@ from pathlib import Path
 
 from runnote.ocr_client import (
     DEFAULT_OCR_PORT,
+    MAX_OCR_UPLOAD_BYTES,
     OCR_DEPLOY_CMD,
     OHP_PROTOCOL_KEY,
     OHP_VERSION,
@@ -29,10 +33,12 @@ from runnote.ocr_client import (
     derive_session_key,
     has_builtin_ocr,
     is_builtin_ocr_host,
+    is_long_screenshot_bytes,
     make_tiny_png,
     ocr_ping,
     ocr_recognize_bytes,
     ocr_recognize_data_url,
+    parse_image_dimensions,
     parse_ocr_endpoint,
     redact_builtin_ocr,
 )
@@ -43,6 +49,8 @@ class _MockOhpOcrHandler(BaseHTTPRequestHandler):
     simulated_clock_offset = 0
     handshake_count = 0
     ocr_count = 0
+    rate_limit_remaining = 0
+    rate_limit_retry_after: str | None = None
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
@@ -157,6 +165,13 @@ class _MockOhpOcrHandler(BaseHTTPRequestHandler):
                 self.send_response(413)
                 self.end_headers()
                 return
+            if type(self).rate_limit_remaining > 0:
+                type(self).rate_limit_remaining -= 1
+                self.send_response(429)
+                if type(self).rate_limit_retry_after is not None:
+                    self.send_header("Retry-After", type(self).rate_limit_retry_after)
+                self.end_headers()
+                return
             type(self).ocr_count += 1
             if "format=json" in self.path:
                 payload = {
@@ -168,6 +183,11 @@ class _MockOhpOcrHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            elif "format=markdown" in self.path:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("| 指标 | 数值 |\n| --- | --- |\n| 吞吐 | 120 |\n".encode("utf-8"))
             else:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -198,6 +218,8 @@ class TestOhpOcrClient(unittest.TestCase):
         _MockOhpOcrHandler.simulated_clock_offset = 0
         _MockOhpOcrHandler.handshake_count = 0
         _MockOhpOcrHandler.ocr_count = 0
+        _MockOhpOcrHandler.rate_limit_remaining = 0
+        _MockOhpOcrHandler.rate_limit_retry_after = None
 
     def test_parse_ocr_endpoint_variants(self) -> None:
         # Blank host
@@ -381,6 +403,149 @@ class TestOhpOcrClient(unittest.TestCase):
         self.assertTrue(ping_res["ok"], f"Live ping failed: {ping_res}")
         rec_res = ocr_recognize_bytes(make_tiny_png(16, 16), host=live_host, port=live_port, timeout=20.0)
         self.assertTrue(rec_res["ok"], f"Live recognize failed: {rec_res}")
+
+    def test_v141_markdown_timeout_15mib_429_retry_long_screenshot_and_serial_queue(self) -> None:
+        from unittest import mock
+
+        from runnote.api import RunNoteApi
+        from runnote.vault import VaultManager
+
+        # 1. Default 90.0s timeout on ocr_recognize_bytes and ocr_recognize_data_url
+        self.assertEqual(inspect.signature(ocr_recognize_bytes).parameters["timeout"].default, 90.0)
+        self.assertEqual(inspect.signature(ocr_recognize_data_url).parameters["timeout"].default, 90.0)
+        self.assertEqual(MAX_OCR_UPLOAD_BYTES, 15 * 1024 * 1024)
+
+        # 2. format=markdown returns GFM pipe table
+        png = make_tiny_png(8, 8)
+        r_md = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port, fmt="markdown")
+        self.assertTrue(r_md["ok"])
+        self.assertIn("| 指标 | 数值 |", r_md["text"])
+        self.assertIn("| --- | --- |", r_md["text"])
+
+        # 3. Client-side 15 MiB guard blocks BEFORE any HTTP POST
+        before_ocr = _MockOhpOcrHandler.ocr_count
+        r_over = ocr_recognize_bytes(b"\x00" * (MAX_OCR_UPLOAD_BYTES + 1), host="127.0.0.1", port=self.port)
+        self.assertFalse(r_over["ok"])
+        self.assertEqual(r_over["code"], "PAYLOAD_TOO_LARGE")
+        self.assertEqual(r_over["error"], "文件体积过大")
+        self.assertEqual(_MockOhpOcrHandler.ocr_count, before_ocr)
+
+        # 4. Single HTTP 429 backoff retry (both Retry-After header & default 1.5s)
+        _MockOhpOcrHandler.handshake_count = 0
+        _MockOhpOcrHandler.ocr_count = 0
+        clear_session_cache()
+        _MockOhpOcrHandler.rate_limit_remaining = 1
+        _MockOhpOcrHandler.rate_limit_retry_after = "0.25"
+        with mock.patch("runnote.ocr_client.time.sleep") as m_sleep:
+            r_retry = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port, fmt="markdown")
+            self.assertTrue(r_retry["ok"])
+            m_sleep.assert_called_once_with(0.25)
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+        self.assertEqual(_MockOhpOcrHandler.ocr_count, 1)
+
+        _MockOhpOcrHandler.rate_limit_remaining = 2
+        _MockOhpOcrHandler.rate_limit_retry_after = None
+        with mock.patch("runnote.ocr_client.time.sleep") as m_sleep2:
+            r_exhaust = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+            self.assertFalse(r_exhaust["ok"])
+            self.assertEqual(r_exhaust["code"], "RATE_LIMITED")
+            m_sleep2.assert_called_once_with(1.5)
+
+        # 5. parse_image_dimensions & is_long_screenshot_bytes (PNG + JPEG EXIF orientation 6)
+        def _fake_png_header(w: int, h: int) -> bytes:
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr
+
+        self.assertEqual(parse_image_dimensions(_fake_png_header(1080, 3600)), (1080, 3600))
+        self.assertTrue(is_long_screenshot_bytes(_fake_png_header(1080, 3600)))
+        self.assertFalse(is_long_screenshot_bytes(_fake_png_header(1920, 1080)))
+        self.assertFalse(is_long_screenshot_bytes(_fake_png_header(800, 2400)))
+
+        # JPEG with width=3600, height=1080 and EXIF Orientation=6 (rotates to 1080x3600)
+        tiff_le = b"II" + struct.pack("<HI", 42, 8) + struct.pack("<H", 1) + struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0)
+        app1 = b"Exif\x00\x00" + tiff_le
+        sof0 = b"\x08" + struct.pack(">HH", 1080, 3600) + b"\x03"
+        fake_jpeg = (
+            b"\xff\xd8"
+            + b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1
+            + b"\xff\xc0" + struct.pack(">H", len(sof0) + 2) + sof0
+            + b"\xff\xd9"
+        )
+        self.assertEqual(parse_image_dimensions(fake_jpeg), (1080, 3600))
+        self.assertTrue(is_long_screenshot_bytes(fake_jpeg))
+
+        # 6. RunNoteApi long-screenshot markdown fallback + 15 MiB guard + serialized 1-worker auto-index queue
+        with tempfile.TemporaryDirectory() as tmp:
+            vm = VaultManager(
+                data_dir=Path(tmp) / "vault",
+                kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1, "hash_len": 32},
+            )
+            vm.init_vault("local")
+            api = RunNoteApi(vm)
+            try:
+                api.ocr_save_config("127.0.0.1", self.port, True, "custom")
+                note, _ = vm.create_note({"type": "text", "title": "队列测试", "content": {"html": "<p></p>", "embeds": []}})
+
+                # Long screenshot requested with fmt="markdown" auto-falls back to fmt="text"
+                long_png_url = "data:image/png;base64," + base64.b64encode(_fake_png_header(1000, 3200)).decode()
+                with mock.patch("runnote.ocr_client.ocr_recognize_bytes", return_value={"ok": True, "text": "长图文本", "elapsedMs": 10}) as m_rec:
+                    res_long = api.ocr_recognize_data_url(long_png_url, note["id"], False, "markdown")
+                    self.assertTrue(res_long["ok"])
+                    self.assertEqual(res_long["format"], "text")
+                    self.assertEqual(m_rec.call_args.kwargs["fmt"], "text")
+
+                # PDF requested with fmt="markdown" keeps fmt="markdown"
+                pdf_url = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.7\n1 0 obj\n%%EOF").decode()
+                with mock.patch("runnote.ocr_client.ocr_recognize_bytes", return_value={"ok": True, "text": "| A | B |\n| --- | --- |\n| 1 | 2 |", "elapsedMs": 15}) as m_pdf:
+                    res_pdf = api.ocr_recognize_data_url(pdf_url, note["id"], False, "markdown")
+                    self.assertTrue(res_pdf["ok"])
+                    self.assertEqual(res_pdf["format"], "markdown")
+                    self.assertEqual(m_pdf.call_args.kwargs["fmt"], "markdown")
+
+                # Oversized data_url rejected immediately
+                huge_res = api._ocr_recognize_bytes_and_index(b"\x00" * (MAX_OCR_UPLOAD_BYTES + 1), "image/png")
+                self.assertFalse(huge_res["ok"])
+                self.assertEqual(huge_res["code"], "PAYLOAD_TOO_LARGE")
+
+                # Serialized 1-worker auto-index queue: peak concurrency strictly == 1
+                active = 0
+                peak = 0
+                seen: list[str] = []
+                mu = threading.Lock()
+                done_ev = threading.Event()
+
+                def _slow_ocr(raw_b, **kw):
+                    nonlocal active, peak
+                    with mu:
+                        active += 1
+                        peak = max(peak, active)
+                    time.sleep(0.03)
+                    with mu:
+                        seen.append(raw_b.decode("ascii"))
+                        active -= 1
+                        if len(seen) >= 4:
+                            done_ev.set()
+                    return {"ok": True, "text": f"IDX_{raw_b.decode('ascii')}", "elapsedMs": 30}
+
+                with mock.patch("runnote.ocr_client.ocr_recognize_bytes", side_effect=_slow_ocr):
+                    for idx in range(4):
+                        d_url = "data:image/png;base64," + base64.b64encode(f"IMG{idx}".encode("ascii")).decode()
+                        a_id, _ = vm.save_asset(d_url, "image/png")
+                        q_res = api.ocr_enqueue_auto_index(a_id, note["id"])
+                        self.assertTrue(q_res["ok"])
+                        self.assertTrue(q_res["queued"])
+                    self.assertTrue(done_ev.wait(timeout=5.0))
+                    api._auto_ocr_queue.join()
+
+                self.assertEqual(peak, 1)
+                self.assertEqual(seen, ["IMG0", "IMG1", "IMG2", "IMG3"])
+                idx_entry = vm._index[note["id"]]
+                for idx in range(4):
+                    self.assertIn(f"IDX_IMG{idx}", idx_entry["ocrText"])
+                    hits = api.search_notes(f"IDX_IMG{idx}")
+                    self.assertEqual(len(hits["results"]), 1)
+            finally:
+                api.shutdown()
 
 
 if __name__ == "__main__":
