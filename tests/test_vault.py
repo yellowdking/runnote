@@ -934,6 +934,57 @@ class TestPortableVault(unittest.TestCase):
             mac_dir = resolve_data_dir()
             self.assertEqual(mac_dir.parts[-3:], ("Library", "Application Support", "RunNote"))
 
+    def test_v141_gfm_pipe_tables_and_version_bump(self):
+        import runnote
+        from runnote.vault_codec import html_to_markdown, markdown_to_html
+        from scripts.build_portable import read_app_version
+
+        self.assertEqual(runnote.__version__, "1.4.1")
+        self.assertEqual(read_app_version(), "1.4.1")
+
+        # 1. Canonical GFM pipe table <-> HTML round-trip
+        canonical_md = "| Col1 | Col2 |\n| --- | --- |\n| Val1 | Val2 |"
+        canonical_html = (
+            "<table><thead><tr><th>Col1</th><th>Col2</th></tr></thead>"
+            "<tbody><tr><td>Val1</td><td>Val2</td></tr></tbody></table>"
+        )
+        self.assertEqual(markdown_to_html(canonical_md), canonical_html)
+        self.assertEqual(html_to_markdown(canonical_html), canonical_md)
+
+        # 2. Escaped literal pipes `\|`, inline formatting, alignments, and HTML entities `<`/`>`
+        complex_md = (
+            "# 报表\n\n"
+            "| 名称 | 表达式 | 数值 |\n"
+            "| :--- | :---: | ---: |\n"
+            "| 阈值 | `a \\| b` | **99.5** |\n"
+            "| 比较 | x < y & z > 0 | 42 |"
+        )
+        rendered_html = markdown_to_html(complex_md)
+        self.assertIn('<th align="left">名称</th>', rendered_html)
+        self.assertIn('<th align="center">表达式</th>', rendered_html)
+        self.assertIn('<th align="right">数值</th>', rendered_html)
+        self.assertIn("<code>a | b</code>", rendered_html)
+        self.assertIn("<strong>99.5</strong>", rendered_html)
+
+        roundtrip_md = html_to_markdown(rendered_html)
+        self.assertEqual(roundtrip_md, complex_md)
+        self.assertEqual(markdown_to_html(roundtrip_md), rendered_html)
+
+        # 3. Multiline `<br>` inside HTML cells collapses to spaces & import_markdown_note preserves tables
+        multiline_cell_html = "<table><tr><th>项目</th><th>说明</th></tr><tr><td>A</td><td>第一行<br>第二行 | 备注</td></tr></table>"
+        self.assertEqual(
+            html_to_markdown(multiline_cell_html),
+            "| 项目 | 说明 |\n| --- | --- |\n| A | 第一行 第二行 \\| 备注 |",
+        )
+
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("local")
+        api = RunNoteApi(vm)
+        imp = api.import_markdown_note("识别表格", canonical_md)
+        self.assertTrue(imp["ok"])
+        self.assertIn("<table><thead><tr><th>Col1</th><th>Col2</th></tr></thead>", imp["note"]["content"]["html"])
+        self.assertEqual(imp["note"]["content"]["markdown"], canonical_md)
+
 
 if __name__ == "__main__":
     unittest.main()
