@@ -244,8 +244,68 @@ def summarize_sync_meta(sync_meta: dict[str, Any]) -> tuple[str, list[dict[str, 
     return badge, peer_list, any_autopush
 
 
+def _split_gfm_row(raw_line: str) -> list[str] | None:
+    s = raw_line.strip()
+    if "|" not in s:
+        return None
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        bs = 0
+        k = len(s) - 2
+        while k >= 0 and s[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 0:
+            s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _parse_gfm_delimiter(raw_line: str) -> list[str | None] | None:
+    s = raw_line.strip()
+    if "|" not in s or "-" not in s or r"\|" in s:
+        return None
+    parts = _split_gfm_row(s)
+    if not parts:
+        return None
+    aligns: list[str | None] = []
+    for part in parts:
+        c = part.strip()
+        if not re.match(r"^:?-+:?$", c):
+            return None
+        left = c.startswith(":")
+        right = c.endswith(":")
+        if left and right:
+            aligns.append("center")
+        elif left:
+            aligns.append("left")
+        elif right:
+            aligns.append("right")
+        else:
+            aligns.append(None)
+    return aligns
+
+
 def markdown_to_html(md_text: str) -> str:
-    """Convert clean Markdown to sanitized RunNote text-editor HTML."""
+    """Convert clean Markdown (including GFM pipe tables) to sanitized RunNote text-editor HTML."""
     lines = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
     in_code = False
@@ -268,7 +328,10 @@ def markdown_to_html(md_text: str) -> str:
         esc = re.sub(r"==([^=]+)==", r"<mark>\1</mark>", esc)
         return esc
 
-    for raw_line in lines:
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        raw_line = lines[idx]
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             _close_list()
@@ -278,19 +341,70 @@ def markdown_to_html(md_text: str) -> str:
                 in_code = False
             else:
                 in_code = True
+            idx += 1
             continue
         if in_code:
             code_lines.append(raw_line)
+            idx += 1
             continue
         if not stripped:
             _close_list()
+            idx += 1
             continue
+
+        if "|" in stripped and idx + 1 < n_lines:
+            aligns = _parse_gfm_delimiter(lines[idx + 1])
+            hdr_cells = _split_gfm_row(raw_line) if aligns is not None else None
+            if aligns is not None and hdr_cells is not None and len(hdr_cells) == len(aligns) and len(hdr_cells) >= 1:
+                _close_list()
+                col_count = len(hdr_cells)
+                idx += 2
+                body_rows: list[list[str]] = []
+                while idx < n_lines:
+                    b_raw = lines[idx]
+                    b_strip = b_raw.strip()
+                    if not b_strip or b_strip.startswith("```") or "|" not in b_strip:
+                        break
+                    if not b_strip.startswith("|") and re.match(r"^(#{1,3}\s+|>\s*|[-*+]\s+|\d+\.\s+)", b_strip):
+                        break
+                    r_cells = _split_gfm_row(b_raw)
+                    if r_cells is None:
+                        break
+                    if len(r_cells) < col_count:
+                        r_cells = r_cells + [""] * (col_count - len(r_cells))
+                    else:
+                        r_cells = r_cells[:col_count]
+                    body_rows.append(r_cells)
+                    idx += 1
+
+                th_parts = []
+                for c_idx, cell_val in enumerate(hdr_cells):
+                    al = aligns[c_idx]
+                    attr = f' align="{al}"' if al else ""
+                    th_parts.append(f"<th{attr}>{_inline(cell_val)}</th>")
+                tb_parts = []
+                for r_cells in body_rows:
+                    tds = []
+                    for c_idx, cell_val in enumerate(r_cells):
+                        al = aligns[c_idx]
+                        attr = f' align="{al}"' if al else ""
+                        tds.append(f"<td{attr}>{_inline(cell_val)}</td>")
+                    tb_parts.append("<tr>" + "".join(tds) + "</tr>")
+                out.append(
+                    "<table><thead><tr>"
+                    + "".join(th_parts)
+                    + "</tr></thead><tbody>"
+                    + "".join(tb_parts)
+                    + "</tbody></table>"
+                )
+                continue
 
         m_h = re.match(r"^(#{1,3})\s+(.*)$", stripped)
         if m_h:
             _close_list()
             lvl = len(m_h.group(1))
             out.append(f"<h{lvl}>{_inline(m_h.group(2).strip())}</h{lvl}>")
+            idx += 1
             continue
 
         m_chk = re.match(r"^[-*]\s+\[([ xX])\]\s*(.*)$", stripped)
@@ -301,6 +415,7 @@ def markdown_to_html(md_text: str) -> str:
                 list_mode = "checklist"
             checked = "true" if m_chk.group(1).lower() == "x" else "false"
             out.append(f'<li data-checked="{checked}">{_inline(m_chk.group(2).strip())}</li>')
+            idx += 1
             continue
 
         m_ul = re.match(r"^[-*+]\s+(.*)$", stripped)
@@ -310,6 +425,7 @@ def markdown_to_html(md_text: str) -> str:
                 out.append("<ul>")
                 list_mode = "ul"
             out.append(f"<li>{_inline(m_ul.group(1).strip())}</li>")
+            idx += 1
             continue
 
         m_ol = re.match(r"^\d+\.\s+(.*)$", stripped)
@@ -319,6 +435,7 @@ def markdown_to_html(md_text: str) -> str:
                 out.append("<ol>")
                 list_mode = "ol"
             out.append(f"<li>{_inline(m_ol.group(1).strip())}</li>")
+            idx += 1
             continue
 
         m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
@@ -330,15 +447,18 @@ def markdown_to_html(md_text: str) -> str:
                 f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="100">'
                 f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
             )
+            idx += 1
             continue
 
         if stripped.startswith(">"):
             _close_list()
             out.append(f"<blockquote>{_inline(stripped.lstrip('>').strip())}</blockquote>")
+            idx += 1
             continue
 
         _close_list()
         out.append(f"<p>{_inline(stripped)}</p>")
+        idx += 1
 
     if in_code:
         out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
@@ -355,17 +475,86 @@ def _inline_html_to_md(fragment: str) -> str:
     return html.unescape(TAG_RE.sub("", s)).strip()
 
 
+def _html_table_to_md(table_inner: str) -> str:
+    tr_matches = re.findall(r"<tr[^>]*>(.*?)</tr>", table_inner, flags=re.IGNORECASE | re.DOTALL)
+    if not tr_matches:
+        return ""
+    parsed_rows: list[list[str]] = []
+    parsed_aligns: list[list[str | None]] = []
+    for tr_html in tr_matches:
+        cell_matches = re.findall(
+            r"<(?:th|td)([^>]*)>(.*?)</(?:th|td)>",
+            tr_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not cell_matches:
+            continue
+        row_vals: list[str] = []
+        row_aligns: list[str | None] = []
+        for attrs, cell_inner in cell_matches:
+            m_al = re.search(r'\balign\s*=\s*["\']?(left|center|right)["\']?', attrs, flags=re.IGNORECASE)
+            if not m_al:
+                m_al = re.search(r"text-align\s*:\s*(left|center|right)", attrs, flags=re.IGNORECASE)
+            row_aligns.append(m_al.group(1).lower() if m_al else None)
+            cleaned_inner = re.sub(r"<br\s*/?>", " ", cell_inner, flags=re.IGNORECASE)
+            md_cell = _inline_html_to_md(cleaned_inner)
+            md_cell = re.sub(r"[\r\n]+", " ", md_cell)
+            md_cell = re.sub(r"\s+", " ", md_cell).strip().replace("|", r"\|")
+            row_vals.append(md_cell)
+        parsed_rows.append(row_vals)
+        parsed_aligns.append(row_aligns)
+
+    if not parsed_rows:
+        return ""
+    col_count = max(len(r) for r in parsed_rows)
+    if col_count == 0:
+        return ""
+
+    hdr = parsed_rows[0] + [""] * (col_count - len(parsed_rows[0]))
+    hdr_al = parsed_aligns[0] + [None] * (col_count - len(parsed_aligns[0]))
+    delims: list[str] = []
+    for al in hdr_al:
+        if al == "left":
+            delims.append(":---")
+        elif al == "center":
+            delims.append(":---:")
+        elif al == "right":
+            delims.append("---:")
+        else:
+            delims.append("---")
+
+    out_lines = [
+        "| " + " | ".join(hdr) + " |",
+        "| " + " | ".join(delims) + " |",
+    ]
+    for row in parsed_rows[1:]:
+        padded = row + [""] * (col_count - len(row))
+        out_lines.append("| " + " | ".join(padded) + " |")
+    return "\n".join(out_lines)
+
+
 def html_to_markdown(html_text: str) -> str:
     """Convert RunNote text-editor HTML into clean canonical Markdown for cross-platform sync."""
     if not html_text:
         return ""
     s = html_text.replace("\r\n", "\n")
+    protected_blocks: list[str] = []
+
+    def _stash_block(text_block: str) -> str:
+        idx = len(protected_blocks)
+        protected_blocks.append(text_block)
+        return f"\n\n\x00RNBLK_{idx}\x00\n\n"
 
     def _code_block(m: re.Match) -> str:
         inner = html.unescape(TAG_RE.sub("", m.group(1)))
-        return f"\n```\n{inner}\n```\n"
+        return _stash_block(f"```\n{inner}\n```")
+
+    def _table_block(m: re.Match) -> str:
+        tbl_md = _html_table_to_md(m.group(1))
+        return _stash_block(tbl_md) if tbl_md else ""
 
     s = re.sub(r"<pre[^>]*><code[^>]*>(.*?)</code></pre>", _code_block, s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<table[^>]*>(.*?)</table>", _table_block, s, flags=re.IGNORECASE | re.DOTALL)
     for lvl in (1, 2, 3):
         prefix = "#" * lvl
         s = re.sub(
@@ -419,6 +608,8 @@ def html_to_markdown(html_text: str) -> str:
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
     s = TAG_RE.sub("", s)
     s = html.unescape(s)
+    for idx, blk in enumerate(protected_blocks):
+        s = s.replace(f"\x00RNBLK_{idx}\x00", blk)
     lines = [ln.rstrip() for ln in s.splitlines()]
     cleaned: list[str] = []
     blanks = 0
