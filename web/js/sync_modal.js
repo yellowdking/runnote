@@ -1,9 +1,27 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import { openPerspectiveCropModal } from './ocr_studio.js';
+import {
+  bindHistoryContext,
+  openNewNotebookModal,
+  renderHistoryDrawer,
+  toggleHistoryDrawer,
+} from './history_preview.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+const SHORT_TYPE_LABELS = {
+  text: '图文',
+  sketch: '涂鸦',
+  mindmap: '导图',
+  topology: '拓扑',
+};
+
+function formatSasDisplay(raw = '') {
+  const digits = String(raw || '').replace(/\s+/g, '');
+  if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+  return digits;
+}
 
 function isMobilePeer(d) {
   const plat = String(d?.platform || '').toLowerCase();
@@ -43,34 +61,7 @@ export function bindSyncAppContext(ctx) {
   renderNoteMetaBar = ctx.renderNoteMetaBar;
   renderUnlockScreen = ctx.renderUnlockScreen;
   triggerLock = ctx.triggerLock;
-}
-
-function openNewNotebookModal() {
-  closePopovers();
-  closeModals();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `<div class="modal-card" style="max-width:380px;"><div class="modal-header"><h2 class="modal-title">新建笔记本</h2><button class="icon-btn" id="nb-close">${icons.ui('close', 16)}</button></div><div class="modal-body"><form id="nb-create-form" style="display:flex;flex-direction:column;gap:12px;"><input id="nb-name-input" class="run-input" type="text" placeholder="输入笔记本名称（如：机房拓扑、日常灵感）" maxlength="32" autocomplete="off" /><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" class="btn btn-soft btn-sm" id="nb-cancel">取消</button><button type="submit" class="btn btn-primary btn-sm">创建</button></div></form></div></div>`;
-  els.modalRoot.appendChild(backdrop);
-
-  const inp = $('nb-name-input');
-  $('nb-close').addEventListener('click', closeModals);
-  $('nb-cancel').addEventListener('click', closeModals);
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) closeModals();
-  });
-  $('nb-create-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const name = inp.value.trim();
-    if (!name) return;
-    const nb = { id: 'nb-' + Date.now().toString(36), name, color: 'jade' };
-    state.config.notebooks = [...(state.config.notebooks || []), nb];
-    await api.save_config({ notebooks: state.config.notebooks });
-    closeModals();
-    renderNavSection();
-    notify(`已新建笔记本「${nb.name}」`, 'info');
-  });
-  setTimeout(() => inp.focus(), 40);
+  bindHistoryContext(ctx);
 }
 
 const RELAY_DEPLOY_CMD = `# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）
@@ -146,11 +137,11 @@ function detectSyncUriPurpose(raw) {
   return '';
 }
 
-async function openSyncModal(initialTab = 'send') {
+async function openSyncModal(initialTab = '') {
   closePopovers();
   closeModals();
 
-  let activeTab = initialTab;
+  let activeTab = initialTab || '';
   let relayChoice = 'builtin';
   let customUriDraft = '';
   let deviceLabelDraft = DEFAULT_DEVICE_LABEL;
@@ -166,6 +157,7 @@ async function openSyncModal(initialTab = 'send') {
   let pingOk = null;
   let devices = [];
   let inboxItems = [];
+  let lastReceivedItems = [];
   let activeSession = null;
   let pollTimer = null;
   let pairSubMode = null;
@@ -241,9 +233,12 @@ async function openSyncModal(initialTab = 'send') {
       }
       const res = await api.sync_pair_poll(sessionId);
       if (!res.ok) return;
+      const prevState = activeSession.state;
       const prevQr = activeSession.qrSvg;
       const prevCode = activeSession.code;
       const prevUri = activeSession.uri;
+      const prevSas = activeSession.sas;
+      const prevAttempts = activeSession.sasAttempts || 0;
       activeSession.state = res.state || activeSession.state;
       if (res.mode) activeSession.mode = res.mode;
       if (res.uri) activeSession.uri = res.uri;
@@ -251,6 +246,7 @@ async function openSyncModal(initialTab = 'send') {
       if (res.qrSvg) activeSession.qrSvg = res.qrSvg;
       if (res.sas) activeSession.sas = res.sas;
       if (res.role) activeSession.role = res.role;
+      if (typeof res.sasAttempts === 'number') activeSession.sasAttempts = res.sasAttempts;
       if (res.peerLabel) activeSession.peerLabel = res.peerLabel;
 
       if (isDoneState(res.state)) {
@@ -260,6 +256,7 @@ async function openSyncModal(initialTab = 'send') {
         activeSession = null;
         pairSubMode = null;
         if (isRecvResult) {
+          lastReceivedItems = Array.isArray(res.imported) ? res.imported : [];
           await handlePulledNotes(res);
           await loadSyncData();
         } else {
@@ -281,7 +278,9 @@ async function openSyncModal(initialTab = 'send') {
         activeSession = null;
         renderSyncBody();
       } else if (
-        isSasState(res.state) ||
+        activeSession.state !== prevState ||
+        activeSession.sas !== prevSas ||
+        (activeSession.sasAttempts || 0) !== prevAttempts ||
         activeSession.qrSvg !== prevQr ||
         activeSession.code !== prevCode ||
         activeSession.uri !== prevUri
@@ -295,11 +294,34 @@ async function openSyncModal(initialTab = 'send') {
     if (!activeSession) return '';
     const qrMode = isQrSyncSession(activeSession);
     const copyVal = getSyncCopyValue(activeSession);
-    const needSas = isSasState(activeSession.state) || Boolean(activeSession.sas);
-    const sasBlock = needSas
-      ? `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;">${activeSession.sas ? `<div class="sas-box">${escapeHtml(activeSession.sas)}</div>` : ''}<div style="display:flex;gap:8px;width:100%;"><input id="sync-sas-input" class="run-input" style="height:34px;font-family:var(--font-mono);text-align:center;" type="text" placeholder="输入 6 位核验码" value="${escapeHtml(activeSession.sas || '')}" /><button id="sync-sas-confirm" class="btn btn-primary btn-sm" type="button">确认</button></div></div>`
-      : '';
-    return `<div class="qr-panel">${qrMode && activeSession.qrSvg ? `<div class="qr-frame">${activeSession.qrSvg}</div>` : ''}${!qrMode && activeSession.code ? `<div class="code-copy-box"><span class="code-copy-text" title="${escapeHtml(activeSession.code)}">${escapeHtml(activeSession.code)}</span><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button></div>` : copyVal ? `<div style="display:flex;justify-content:center;width:100%;"><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制链接</span></button></div>` : ''}${sasBlock}<div style="display:flex;align-items:center;justify-content:space-between;width:100%;font-size:12px;color:var(--text-muted);"><span>${needSas ? '请核验 6 位码' : '等待对方确认…'}</span><button id="sync-cancel-session" class="btn btn-ghost btn-sm" type="button">取消</button></div></div>`;
+    const isResponder =
+      activeSession.role === 'responder' || (Boolean(activeSession.sas) && activeSession.role !== 'initiator');
+    const isReceiving = activeSession.state === 'receiving';
+    const isSending = activeSession.state === 'sending';
+    const needSas = !isReceiving && !isSending && (isSasState(activeSession.state) || (isResponder && Boolean(activeSession.sas)));
+
+    let sasBlock = '';
+    if (needSas) {
+      if (isResponder) {
+        sasBlock = `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;"><div class="sas-box">${escapeHtml(formatSasDisplay(activeSession.sas))}</div></div>`;
+      } else {
+        sasBlock = `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;"><div class="sas-input-row"><input id="sync-sas-input" class="run-input sas-code-input" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位核验码" autocomplete="off" /><button id="sync-sas-confirm" class="btn btn-primary" type="button">确定</button></div></div>`;
+      }
+    }
+
+    const statusHint = isReceiving
+      ? '正在接收…'
+      : isSending
+      ? '正在发送…'
+      : needSas
+      ? isResponder
+        ? '等待对方输入 6 位码'
+        : (activeSession.sasAttempts || 0) > 1
+        ? '核验码不匹配，请重试'
+        : '请输入对方显示的 6 位码'
+      : '等待对方确认…';
+
+    return `<div class="qr-panel">${qrMode && activeSession.qrSvg && !isReceiving ? `<div class="qr-frame">${activeSession.qrSvg}</div>` : ''}${!qrMode && activeSession.code && !needSas && !isReceiving ? `<div class="code-copy-box"><span class="code-copy-text" title="${escapeHtml(activeSession.code)}">${escapeHtml(activeSession.code)}</span><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button></div>` : copyVal && !needSas && !isReceiving ? `<div style="display:flex;justify-content:center;width:100%;"><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制链接</span></button></div>` : ''}${sasBlock}<div style="display:flex;align-items:center;justify-content:space-between;width:100%;font-size:12px;color:var(--text-muted);"><span>${statusHint}</span><button id="sync-cancel-session" class="btn btn-ghost btn-sm" type="button">取消</button></div></div>`;
   };
 
   const renderTabContent = () => {
@@ -316,12 +338,26 @@ async function openSyncModal(initialTab = 'send') {
     }
 
     if (activeTab === 'recv') {
+      const recentHtml = lastReceivedItems.length
+        ? `<div class="sync-list">${lastReceivedItems
+            .map((r) => {
+              const t = SHORT_TYPE_LABELS[r.type] ? r.type : 'text';
+              return `<div class="sync-item-card"><div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;"><span class="sync-type-badge type-${escapeHtml(t)}">${SHORT_TYPE_LABELS[t]}</span><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(r.title || '未命名笔记')}</div></div></div><button class="btn btn-soft btn-sm" data-open-recv-note="${escapeHtml(r.id)}" type="button">打开</button></div>`;
+            })
+            .join('')}</div>`
+        : '';
+
       const listHtml = inboxItems.length
         ? inboxItems
-            .map((item) => `<div class="sync-item-card"><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(item.title || '未命名笔记')}</div><div class="sync-item-meta">${escapeHtml(item.senderLabel || '')}${item.createdAt ? ` · ${formatTime(item.createdAt)}` : ''}</div></div><button class="btn btn-primary btn-sm" data-pull-item="${escapeHtml(item.itemId)}" type="button">接收</button></div>`)
+            .map((item) => {
+              const t = SHORT_TYPE_LABELS[item.noteType] ? item.noteType : 'text';
+              const fromText = `来自 ${item.senderLabel || '已配对设备'}`;
+              return `<div class="sync-item-card"><div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;"><span class="sync-type-badge type-${escapeHtml(t)}">${SHORT_TYPE_LABELS[t]}</span><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(item.title || '未命名笔记')}</div><div class="sync-item-meta">${escapeHtml(fromText)}${item.createdAt ? ` · ${formatTime(item.createdAt)}` : ''}</div></div></div><button class="btn btn-primary btn-sm" data-pull-item="${escapeHtml(item.itemId)}" type="button">接收</button></div>`;
+            })
             .join('')
         : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:13px;">暂无待接收笔记</div>`;
-      return `<div class="relay-builtin-row"><input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴接收码或配对链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} /><button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button></div>${activeSession?.originTab === 'recv' || (activeSession?.kind === 'oneshot_recv' && !activeSession?.originTab) ? renderSessionPanel() : ''}<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button><button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button" ${inboxItems.length ? '' : 'disabled'}>全部接收</button></div><div class="sync-list">${listHtml}</div>`;
+
+      return `<div class="relay-builtin-row"><input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴接收码或配对链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} /><button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button></div>${activeSession?.originTab === 'recv' || (activeSession?.kind === 'oneshot_recv' && !activeSession?.originTab) ? renderSessionPanel() : ''}${recentHtml}<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><div style="display:inline-flex;align-items:center;gap:8px;"><button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>${inboxItems.length >= 2 ? `<span class="sync-pending-count">待接收 ${inboxItems.length} 篇</span>` : ''}</div>${inboxItems.length >= 2 ? `<button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button">全部接收</button>` : ''}</div><div class="sync-list">${listHtml}</div>`;
     }
 
     const devHtml = devices.length
@@ -355,8 +391,9 @@ async function openSyncModal(initialTab = 'send') {
       : defaultStatusText;
     const isCustomSaved = syncStatus.relayMode === 'custom';
     const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
+    const recvTabLabel = inboxItems.length > 0 ? `接收 (${inboxItems.length})` : '接收';
 
-    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot ${dotCls}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : `<div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-relay" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存名称</button></div>`}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>接收</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
+    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot ${dotCls}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div><div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" maxlength="64" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-label" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存</button></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : ''}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
     $('sync-device-label')?.addEventListener('input', (e) => {
       deviceLabelDraft = e.target.value;
@@ -367,6 +404,24 @@ async function openSyncModal(initialTab = 'send') {
 
     $('btn-sync-copy-cmd')?.addEventListener('click', () => {
       copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
+    });
+
+    const saveDeviceLabelOnly = async () => {
+      const label = ($('sync-device-label')?.value || '').trim().slice(0, 64) || DEFAULT_DEVICE_LABEL;
+      deviceLabelDraft = label;
+      const res = await api.sync_set_device_label(label);
+      if (!res?.ok) return notify(res?.error || '保存失败', 'error');
+      await loadSyncData(false);
+      notify('已保存', 'info');
+      renderSyncBody();
+    };
+
+    $('btn-sync-save-label')?.addEventListener('click', saveDeviceLabelOnly);
+    $('sync-device-label')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveDeviceLabelOnly();
+      }
     });
 
     $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
@@ -396,21 +451,13 @@ async function openSyncModal(initialTab = 'send') {
     });
 
     $('btn-sync-save-relay')?.addEventListener('click', async () => {
-      const label = $('sync-device-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
+      const label = ($('sync-device-label')?.value || '').trim().slice(0, 64) || DEFAULT_DEVICE_LABEL;
       deviceLabelDraft = label;
-      if (relayChoice === 'builtin') {
-        const res = await api.sync_configure_relay('', label);
-        if (!res.ok) return notify(res.error || '保存失败', 'error');
-        await loadSyncData(false);
-        notify('已保存', 'info');
-        renderSyncBody();
-        return;
-      }
       const uri = $('sync-relay-uri')?.value.trim() || '';
-      if (!uri && syncStatus.relayMode !== 'custom') {
+      if (!uri) {
         return notify('请粘贴 synctool://relay 中继链接', 'warn');
       }
-      if (uri && !/synctool:\/\/relay/i.test(uri)) {
+      if (!/synctool:\/\/relay/i.test(uri)) {
         return notify('中继链接需包含 synctool://relay', 'warn');
       }
       const res = await api.sync_configure_relay(uri, label);
@@ -419,7 +466,7 @@ async function openSyncModal(initialTab = 'send') {
       pingOk = null;
       customUriDraft = '';
       await loadSyncData(true);
-      notify(uri ? '已切换自定义中继' : '已保存', 'info');
+      notify('已切换自定义中继', 'info');
       renderSyncBody();
     });
 
@@ -485,6 +532,7 @@ async function openSyncModal(initialTab = 'send') {
       if (isDoneState(res.state)) {
         activeSession = null;
         if (isRecvKind) {
+          lastReceivedItems = Array.isArray(res.imported) ? res.imported : [];
           await handlePulledNotes(res);
           await loadSyncData();
         } else {
@@ -547,6 +595,15 @@ async function openSyncModal(initialTab = 'send') {
       await handlePulledNotes(res);
       await loadSyncData();
       renderSyncBody();
+    });
+
+    bodyEl.querySelectorAll('[data-open-recv-note]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nid = btn.dataset.openRecvNote;
+        if (!nid) return;
+        closeModals();
+        openNoteById(nid);
+      });
     });
 
     bodyEl.querySelectorAll('[data-pull-item]').forEach((btn) => {
@@ -652,11 +709,12 @@ async function openSyncModal(initialTab = 'send') {
       renderSyncBody();
     });
 
-    $('sync-sas-confirm')?.addEventListener('click', async () => {
-      const sas = $('sync-sas-input')?.value.trim() || '';
+    const submitInitiatorSas = async () => {
+      const sas = ($('sync-sas-input')?.value || '').replace(/\s+/g, '').trim();
       if (!sas || !activeSession?.sessionId) return notify('请输入 6 位核验码', 'warn');
       const res = await api.sync_confirm_sas(activeSession.sessionId, sas);
       if (!res.ok) return notify(res.error || '核验失败', 'error');
+      activeSession.state = res.state || 'waiting';
       if (isDoneState(res.state)) {
         stopPoll(false);
         const doneKind = activeSession.kind;
@@ -664,6 +722,7 @@ async function openSyncModal(initialTab = 'send') {
         activeSession = null;
         pairSubMode = null;
         if (isRecvResult) {
+          lastReceivedItems = Array.isArray(res.imported) ? res.imported : [];
           await handlePulledNotes(res);
           await loadSyncData();
         } else {
@@ -671,103 +730,28 @@ async function openSyncModal(initialTab = 'send') {
           notify(doneKind === 'oneshot' || res.state === 'sent' ? '已发送' : '配对成功', 'info');
         }
         renderSyncBody();
-      } else if (activeSession?.sessionId && !pollTimer) {
-        startSessionPoll(activeSession.sessionId);
+      } else {
+        renderSyncBody();
+        if (activeSession?.sessionId && !pollTimer) {
+          startSessionPoll(activeSession.sessionId);
+        }
+      }
+    };
+
+    $('sync-sas-confirm')?.addEventListener('click', submitInitiatorSas);
+    $('sync-sas-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitInitiatorSas();
       }
     });
   };
 
   await loadSyncData(true);
+  if (!activeTab) {
+    activeTab = inboxItems.length > 0 ? 'recv' : 'send';
+  }
   renderSyncBody();
-}
-
-function toggleHistoryDrawer(force) {
-  const next = typeof force === 'boolean' ? force : !state.historyOpen;
-  state.historyOpen = next;
-  els.btnToggleHistory.classList.toggle('active', next);
-  els.historyDrawer.classList.toggle('hidden', !next);
-  if (next) {
-    renderHistoryDrawer();
-  }
-}
-
-async function renderHistoryDrawer() {
-  if (!state.historyOpen) return;
-  if (!state.activeNote) {
-    els.historyDrawer.innerHTML = `<div class="history-head"><span class="history-head-title">历史版本</span><button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button></div><div class="history-body" style="align-items:center;justify-content:center;color:var(--text-muted);font-size:13px;">未选择笔记</div>`;
-    els.historyDrawer.querySelector('#hist-close')?.addEventListener('click', () => toggleHistoryDrawer(false));
-    return;
-  }
-
-  const noteId = state.activeNote.id;
-  const res = await api.list_note_history(noteId);
-  const versions = res.ok && Array.isArray(res.versions) ? res.versions : [];
-  let selectedId = null;
-  let previewText = '';
-
-  const paint = () => {
-    const listHtml = versions.length
-      ? `<div class="timeline-list">${versions
-          .map(
-            (v) => `<button class="timeline-item${selectedId === v.versionId ? ' active' : ''}" data-ver="${escapeHtml(v.versionId)}" type="button"><span class="timeline-dot"></span><div class="timeline-time"><span>${formatTime(v.createdAt)}</span><span class="timeline-label">${escapeHtml(v.label || (v.auto ? '自动' : '手动'))}</span></div><div class="timeline-snippet">${escapeHtml(v.excerpt || v.title || '版本快照')}</div></button>`
-          )
-          .join('')}</div>`
-      : `<div style="padding:28px 10px;text-align:center;color:var(--text-muted);font-size:12.5px;">暂无历史版本</div>`;
-
-    const previewHtml = selectedId
-      ? `<div class="history-preview-box"><div class="history-preview-text">${escapeHtml(previewText || '（无文本预览）')}</div><button id="hist-restore-btn" class="btn btn-primary btn-sm" style="width:100%;" type="button">恢复此版本</button></div>`
-      : '';
-
-    els.historyDrawer.innerHTML = `<div class="history-head"><span class="history-head-title">历史版本</span><div style="display:flex;align-items:center;gap:4px;"><button id="hist-snap-btn" class="btn btn-soft btn-sm" style="height:26px;padding:0 10px;font-size:12px;" type="button">存为版本</button><button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button></div></div><div class="history-body">${listHtml}</div>${previewHtml}`;
-
-    els.historyDrawer.querySelector('#hist-close')?.addEventListener('click', () => toggleHistoryDrawer(false));
-
-    els.historyDrawer.querySelector('#hist-snap-btn')?.addEventListener('click', async () => {
-      await flushPendingSave();
-      const snapRes = await api.create_note_snapshot(noteId, '手动');
-      if (snapRes.ok) {
-        notify('已存为版本', 'info');
-        renderHistoryDrawer();
-      } else {
-        notify(snapRes.error || '保存版本失败', 'error');
-      }
-    });
-
-    els.historyDrawer.querySelectorAll('[data-ver]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        selectedId = btn.dataset.ver;
-        const vRes = await api.get_note_version(noteId, selectedId);
-        if (vRes.ok && vRes.version?.note) {
-          const vn = vRes.version.note;
-          if (vn.type === 'text') {
-            const tmp = document.createElement('div');
-            tmp.innerHTML = vn.content?.html || '';
-            previewText = (vn.content?.body || tmp.innerText || vn.title || '').slice(0, 260);
-          } else if (vn.type === 'mindmap') {
-            previewText = Object.values(vn.content?.nodes || {}).map((x) => x.text).filter(Boolean).join(' · ').slice(0, 240);
-          } else if (vn.type === 'topology') {
-            previewText = (vn.content?.nodes || []).map((x) => `${x.name || ''}${x.ip ? ' ' + x.ip : ''}`).join(' · ').slice(0, 240);
-          } else {
-            const sc = (vn.content?.strokes || []).length + (vn.content?.shapes || []).length;
-            previewText = `${vn.title || '涂鸦'}（${sc} 笔迹/图形）`;
-          }
-        }
-        paint();
-      });
-    });
-
-    els.historyDrawer.querySelector('#hist-restore-btn')?.addEventListener('click', async () => {
-      if (!selectedId) return;
-      const rRes = await api.restore_note_version(noteId, selectedId);
-      if (!rRes.ok) return notify(rRes.error || '恢复失败', 'error');
-      notify('已恢复版本', 'info');
-      await refreshNoteList();
-      await openNoteById(noteId);
-      renderHistoryDrawer();
-    });
-  };
-
-  paint();
 }
 
 function openQuickCaptureModal() {
@@ -1126,13 +1110,15 @@ async function openMatchAndShareModal(noteId, noteTitle) {
   const renderBody = () => {
     const qrMode = mode === 'qr';
     const copyVal = !session ? '' : qrMode ? session.uri || '' : session.code || session.uri || '';
-    const needSas = session && (isSas(session.state) || Boolean(session.sas));
+    const needSas = Boolean(session && isSas(session.state));
     const statusText = !session
       ? '正在准备…'
       : isSending(session.state)
       ? '正在发送…'
       : needSas
-      ? '请核验 6 位码'
+      ? (session.sasAttempts || 0) > 1
+        ? '核验码不匹配，请重试'
+        : '请输入对方显示的 6 位码'
       : '等待匹配…';
 
     bodyEl.innerHTML = `
@@ -1146,12 +1132,12 @@ async function openMatchAndShareModal(noteId, noteTitle) {
       <div class="qr-panel">
         ${session?.qrSvg && qrMode ? `<div class="qr-frame">${session.qrSvg}</div>` : ''}
         ${
-          !qrMode && session?.code
+          !qrMode && session?.code && !needSas
             ? `<div class="code-copy-box">
                  <span class="code-copy-text" title="${escapeHtml(session.code)}">${escapeHtml(session.code)}</span>
                  <button id="ms-copy" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button>
                </div>`
-            : copyVal
+            : copyVal && !needSas
             ? `<div style="display:flex;justify-content:center;width:100%;">
                  <button id="ms-copy" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制链接</span></button>
                </div>`
@@ -1160,10 +1146,9 @@ async function openMatchAndShareModal(noteId, noteTitle) {
         ${
           needSas
             ? `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;">
-                 ${session.sas ? `<div class="sas-box">${escapeHtml(session.sas)}</div>` : ''}
-                 <div style="display:flex;gap:8px;width:100%;">
-                   <input id="ms-sas-input" class="run-input" style="height:34px;font-family:var(--font-mono);text-align:center;" type="text" placeholder="输入 6 位核验码" value="${escapeHtml(session.sas || '')}" />
-                   <button id="ms-sas-ok" class="btn btn-primary btn-sm" type="button">确认</button>
+                 <div class="sas-input-row">
+                   <input id="ms-sas-input" class="run-input sas-code-input" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位核验码" autocomplete="off" />
+                   <button id="ms-sas-ok" class="btn btn-primary" type="button">确定</button>
                  </div>
                </div>`
             : ''
@@ -1191,13 +1176,21 @@ async function openMatchAndShareModal(noteId, noteTitle) {
 
     $('ms-cancel')?.addEventListener('click', closeModals);
 
-    $('ms-sas-ok')?.addEventListener('click', async () => {
-      const sas = $('ms-sas-input')?.value.trim() || '';
+    const submitMsSas = async () => {
+      const sas = ($('ms-sas-input')?.value || '').replace(/\s+/g, '').trim();
       if (!sas || !session?.sessionId) return notify('请输入 6 位核验码', 'warn');
       const res = await api.sync_confirm_sas(session.sessionId, sas);
       if (!res.ok) return notify(res.error || '核验失败', 'error');
       session.state = res.state || 'sending';
       renderBody();
+    };
+
+    $('ms-sas-ok')?.addEventListener('click', submitMsSas);
+    $('ms-sas-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitMsSas();
+      }
     });
   };
 
@@ -1212,11 +1205,13 @@ async function openMatchAndShareModal(noteId, noteTitle) {
       if (!res?.ok) return;
       const changed =
         res.state !== session.state ||
+        (typeof res.sasAttempts === 'number' && res.sasAttempts !== (session.sasAttempts || 0)) ||
         (res.uri && res.uri !== session.uri) ||
         (res.qrSvg && res.qrSvg !== session.qrSvg) ||
         (res.code && res.code !== session.code) ||
         (res.sas && res.sas !== session.sas);
       session.state = res.state || session.state;
+      if (typeof res.sasAttempts === 'number') session.sasAttempts = res.sasAttempts;
       if (res.uri) session.uri = res.uri;
       if (res.code) session.code = res.code;
       if (res.qrSvg) session.qrSvg = res.qrSvg;
