@@ -55,6 +55,7 @@ const state = {
   returnContext: null, // { fromNoteId, fromTitle }
   saveTimer: null,
   pendingSave: false,
+  saveInFlight: null,
   historyOpen: false,
   pendingQuickCapture: false,
   ocrConfig: normalizeOcrConfig({}),
@@ -67,6 +68,7 @@ const state = {
   idleInterval: null,
   idleBound: false,
   openSeq: 0,
+  noteSwitchBusy: false,
   confirmEmptyTrash: false,
   confirmEmptyTimer: null,
 };
@@ -303,7 +305,11 @@ async function enterWorkspace(bundle) {
   }
 
   applyTheme(state.config.theme || 'light', false);
-  els.appShell.classList.toggle('focus-mode', Boolean(state.config.sidebarCollapsed));
+  if (state.config.sidebarCollapsed) {
+    state.config.sidebarCollapsed = false;
+    api.save_config({ sidebarCollapsed: false });
+  }
+  els.appShell.classList.remove('focus-mode');
   updateVaultStatusUI();
 
   els.authScreen.classList.add('hidden');
@@ -324,16 +330,8 @@ async function enterWorkspace(bundle) {
   startInboxMonitor();
   refreshPairedDevicesCache();
 
-  // 打开上次阅读笔记或第一篇笔记
-  const targetId =
-    (state.config.lastNoteId && state.notes.some((n) => n.id === state.config.lastNoteId)
-      ? state.config.lastNoteId
-      : state.notes[0]?.id) || null;
-  if (targetId) {
-    await openNoteById(targetId);
-  } else {
-    renderEmptyStage();
-  }
+  // 默认进入空闲工作台，不自动打开任何笔记
+  renderEmptyStage();
 
   if (state.pendingQuickCapture) {
     state.pendingQuickCapture = false;
@@ -467,28 +465,49 @@ async function flushPendingSave() {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
-  if (!state.pendingSave || !state.activeNote) return;
+  if (state.saveInFlight) {
+    const prevOk = await state.saveInFlight;
+    if (!prevOk || !state.pendingSave || !state.activeNote) return prevOk;
+  }
+  if (!state.pendingSave || !state.activeNote) return true;
+  const targetNote = state.activeNote;
+  const targetId = targetNote.id;
   state.pendingSave = false;
   if (state.activeEditor?.getContent) {
-    state.activeNote.content = state.activeEditor.getContent();
+    targetNote.content = state.activeEditor.getContent();
   }
   setSaveStatus('saving');
-  const res = await api.save_note(state.activeNote);
-  if (res.ok) {
-    state.activeNote.updatedAt = res.updatedAt || new Date().toISOString();
-    setSaveStatus('saved');
-    // 更新侧栏摘要而不打断滚动
-    const idx = state.notes.findIndex((n) => n.id === state.activeNote.id);
-    if (idx >= 0 && res.summary) {
-      state.notes[idx] = { ...state.notes[idx], ...res.summary };
-      renderNoteList();
+  const task = (async () => {
+    const res = await api.save_note(targetNote);
+    if (res.ok) {
+      targetNote.updatedAt = res.updatedAt || new Date().toISOString();
+      if (state.activeNote?.id === targetId && !state.pendingSave) {
+        setSaveStatus('saved');
+      }
+      const idx = state.notes.findIndex((n) => n.id === targetId);
+      if (idx >= 0 && res.summary) {
+        state.notes[idx] = { ...state.notes[idx], ...res.summary };
+        renderNoteList();
+      }
+      if (state.historyOpen && state.activeNote?.id === targetId) {
+        renderHistoryDrawer();
+      }
+      return true;
     }
-    if (state.historyOpen) {
-      renderHistoryDrawer();
+    if (state.activeNote?.id === targetId) {
+      state.pendingSave = true;
+      setSaveStatus('error');
     }
-  } else {
-    setSaveStatus('error');
     notify(res.error || '保存失败', 'error');
+    return false;
+  })();
+  state.saveInFlight = task;
+  try {
+    return await task;
+  } finally {
+    if (state.saveInFlight === task) {
+      state.saveInFlight = null;
+    }
   }
 }
 
@@ -512,17 +531,67 @@ function setSaveStatus(status) {
   }
 }
 
-async function openNoteById(noteId, jumpMeta = null) {
-  if (!noteId) return;
+function syncNoteChromeVisibility(hasNote) {
+  const show = Boolean(hasNote);
+  if (!show) {
+    if (document.activeElement === els.titleInput) {
+      els.titleInput.blur();
+    }
+    els.titleInput.value = '';
+    els.btnReturnSource.classList.add('hidden');
+  }
+  els.titleInput.classList.toggle('hidden', !show);
+  els.modeBadge.classList.toggle('hidden', !show);
+  els.noteMetaBar.classList.toggle('hidden', !show);
+  els.saveStatusPill.classList.toggle('hidden', !show);
+  els.btnToggleHistory.classList.toggle('hidden', !show);
+  els.btnExportMenu.classList.toggle('hidden', !show);
+}
+
+async function closeActiveNote({ skipFlush = false } = {}) {
   const mySeq = ++state.openSeq;
-  await flushPendingSave();
-  if (mySeq !== state.openSeq) return;
+  if (skipFlush) {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.pendingSave = false;
+  } else if (state.activeNote) {
+    const ok = await flushPendingSave();
+    if (!ok || mySeq !== state.openSeq) return false;
+  }
+  if (state.historyOpen) {
+    state.historyOpen = false;
+    els.btnToggleHistory.classList.remove('active');
+    els.historyDrawer.classList.add('hidden');
+  }
+  closePopovers();
+  state.returnContext = null;
+  updateReturnPill();
+  if (state.config.lastNoteId !== null) {
+    state.config.lastNoteId = null;
+    api.save_config({ lastNoteId: null });
+  }
+  if (els.appShell.classList.contains('focus-mode') || state.config.sidebarCollapsed) {
+    els.appShell.classList.remove('focus-mode');
+    state.config.sidebarCollapsed = false;
+    api.save_config({ sidebarCollapsed: false });
+  }
+  renderEmptyStage();
+  return true;
+}
+
+async function openNoteById(noteId, jumpMeta = null) {
+  if (!noteId) return false;
+  const mySeq = ++state.openSeq;
+  const savedOk = await flushPendingSave();
+  if (!savedOk || mySeq !== state.openSeq) return false;
 
   const res = await api.get_note(noteId);
-  if (mySeq !== state.openSeq) return;
+  if (mySeq !== state.openSeq) return false;
   if (!res.ok || !res.note) {
     notify(res.error || '无法打开该笔记', 'error');
-    return;
+    return false;
   }
 
   // 管理跨图示跳转返回胶囊
@@ -531,26 +600,27 @@ async function openNoteById(noteId, jumpMeta = null) {
   } else if (!jumpMeta) {
     state.returnContext = null;
   }
-  updateReturnPill();
 
-  if (state.activeEditor?.destroy) {
+  const prevEditor = state.activeEditor;
+  state.activeEditor = null;
+  state.activeNote = null;
+  if (prevEditor?.destroy) {
     try {
-      state.activeEditor.destroy();
+      prevEditor.destroy();
     } catch (e) {
       console.warn('Editor destroy warning:', e);
     }
   }
-  state.activeEditor = null;
   state.activeNote = res.note;
   state.config.lastNoteId = res.note.id;
   api.save_config({ lastNoteId: res.note.id });
 
   // 更新顶栏 & 元数据栏
+  syncNoteChromeVisibility(true);
+  updateReturnPill();
   els.titleInput.value = res.note.title || '';
   const meta = MODE_META[res.note.type] || MODE_META.text;
   els.modeBadge.innerHTML = `${icons.ui(meta.icon, 13)}<span>${meta.label}</span>`;
-  els.modeBadge.classList.remove('hidden');
-  els.noteMetaBar.classList.remove('hidden');
   renderNoteMetaBar();
   renderNoteList();
 
@@ -559,22 +629,23 @@ async function openNoteById(noteId, jumpMeta = null) {
   const modulePath = EDITOR_MODULES[res.note.type] || EDITOR_MODULES.text;
   try {
     const mod = await import(modulePath);
-    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) return;
+    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) return false;
     const ctx = buildEditorContext(res.note.id);
     const inst = mod.createEditor(els.editorMount, structuredClone(res.note), ctx);
     if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) {
       try {
         inst?.destroy?.();
       } catch {}
-      return;
+      return false;
     }
     state.activeEditor = inst;
     setSaveStatus('saved');
     if (state.historyOpen) {
       renderHistoryDrawer();
     }
+    return true;
   } catch (err) {
-    if (mySeq !== state.openSeq) return;
+    if (mySeq !== state.openSeq) return false;
     console.error('Failed to mount editor:', modulePath, err);
     els.editorMount.innerHTML = `
       <div class="empty-state">
@@ -582,6 +653,7 @@ async function openNoteById(noteId, jumpMeta = null) {
         <div>编辑器模块暂不可用</div>
       </div>
     `;
+    return false;
   }
 }
 
@@ -751,24 +823,41 @@ function renderNoteMetaBar() {
 }
 
 function renderEmptyStage() {
-  if (state.activeEditor?.destroy) state.activeEditor.destroy();
+  if (state.historyOpen) {
+    state.historyOpen = false;
+    els.btnToggleHistory.classList.remove('active');
+    els.historyDrawer.classList.add('hidden');
+  }
+  const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
-  els.titleInput.value = '';
-  els.modeBadge.classList.add('hidden');
-  els.noteMetaBar.classList.add('hidden');
+  if (prevEditor?.destroy) {
+    try {
+      prevEditor.destroy();
+    } catch {}
+  }
+  syncNoteChromeVisibility(false);
+  renderNoteList();
   els.editorMount.innerHTML = `
     <div class="empty-state">
       <div class="empty-state-icon">${icons.ui('logo', 28)}</div>
-      <div style="font-size:15px;font-weight:600;color:var(--text-primary);">选择或新建笔记</div>
-      <button id="empty-create-btn" class="btn btn-primary btn-sm" style="margin-top:6px;">+ 新建</button>
+      <div class="empty-state-title">选择或新建笔记</div>
+      <div class="empty-create-pills">
+        <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="text" type="button">${icons.ui('text', 14)}<span>图文</span></button>
+        <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="sketch" type="button">${icons.ui('sketch', 14)}<span>涂鸦</span></button>
+        <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="mindmap" type="button">${icons.ui('mindmap', 14)}<span>导图</span></button>
+        <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="topology" type="button">${icons.ui('topology', 14)}<span>拓扑</span></button>
+      </div>
     </div>
   `;
-  els.editorMount.querySelector('#empty-create-btn')?.addEventListener('click', () => createNewNote('text'));
+  els.editorMount.querySelectorAll('[data-empty-create]').forEach((btn) => {
+    btn.addEventListener('click', () => createNewNote(btn.dataset.emptyCreate));
+  });
 }
 
 async function createNewNote(type) {
   closePopovers();
+  if (!(await flushPendingSave())) return;
   const titles = {
     text: '新建图文笔记',
     sketch: '新建涂鸦画板',
@@ -793,13 +882,15 @@ async function createNewNote(type) {
   if (state.filterType !== 'all' && state.filterType !== type) state.filterType = 'all';
   syncFilterPills();
   await refreshNoteList();
-  await openNoteById(res.note.id);
-  els.titleInput.focus();
-  els.titleInput.select();
+  if (await openNoteById(res.note.id)) {
+    els.titleInput.focus();
+    els.titleInput.select();
+  }
 }
 
 async function createFromTemplate(templateId) {
   closePopovers();
+  if (!(await flushPendingSave())) return;
   const notebookId =
     state.filterView === 'notebook' && state.filterNotebookId
       ? state.filterNotebookId
@@ -1264,14 +1355,17 @@ function openSettingsModal(focusPassword = false) {
     }
     updateInboxBadge(0);
     state.pairedDevices = [];
-    if (state.activeEditor?.destroy) {
-      try {
-        state.activeEditor.destroy();
-      } catch {}
-    }
+    const prevEditor = state.activeEditor;
     state.activeEditor = null;
     state.activeNote = null;
+    if (prevEditor?.destroy) {
+      try {
+        prevEditor.destroy();
+      } catch {}
+    }
+    state.returnContext = null;
     state.notes = [];
+    syncNoteChromeVisibility(false);
     els.noteList.innerHTML = '';
     els.editorMount.innerHTML = '';
     closePopovers();
@@ -1317,6 +1411,13 @@ async function triggerLock() {
     notify(res.error || '锁屏失败', 'error');
     return;
   }
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  state.pendingSave = false;
+  state.openSeq++;
+  state.returnContext = null;
   toggleHistoryDrawer(false);
   hideShareDock();
   if (state.inboxInterval) {
@@ -1326,10 +1427,16 @@ async function triggerLock() {
   updateInboxBadge(0);
   state.pairedDevices = [];
   state.status = res.status || { ...state.status, unlocked: false };
-  if (state.activeEditor?.destroy) state.activeEditor.destroy();
+  const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
+  if (prevEditor?.destroy) {
+    try {
+      prevEditor.destroy();
+    } catch {}
+  }
   state.notes = [];
+  syncNoteChromeVisibility(false);
   els.noteList.innerHTML = '';
   els.editorMount.innerHTML = '';
   closePopovers();
@@ -1445,9 +1552,7 @@ function initStaticUI() {
 
   els.btnReturnSource.addEventListener('click', () => {
     if (state.returnContext?.fromNoteId) {
-      const target = state.returnContext.fromNoteId;
-      state.returnContext = null;
-      openNoteById(target);
+      openNoteById(state.returnContext.fromNoteId);
     }
   });
 
@@ -1490,87 +1595,108 @@ function initStaticUI() {
   els.noteList.addEventListener('click', async (e) => {
     if (Date.now() - state.justDraggedTs < 240) return;
     const emptyBtn = e.target.closest('#btn-empty-trash');
-    if (emptyBtn) {
-      e.stopPropagation();
-      if (!state.confirmEmptyTrash) {
-        state.confirmEmptyTrash = true;
-        if (state.confirmEmptyTimer) clearTimeout(state.confirmEmptyTimer);
-        state.confirmEmptyTimer = setTimeout(() => {
-          state.confirmEmptyTrash = false;
+    const card = emptyBtn ? null : e.target.closest('.note-card');
+    if (!emptyBtn && !card) return;
+    if (state.noteSwitchBusy) return;
+    state.noteSwitchBusy = true;
+    try {
+      if (emptyBtn) {
+        e.stopPropagation();
+        if (!state.confirmEmptyTrash) {
+          state.confirmEmptyTrash = true;
+          if (state.confirmEmptyTimer) clearTimeout(state.confirmEmptyTimer);
+          state.confirmEmptyTimer = setTimeout(() => {
+            state.confirmEmptyTrash = false;
+            state.confirmEmptyTimer = null;
+            if (state.filterView === 'trash') renderNoteList();
+          }, 3500);
+          renderNoteList();
+          return;
+        }
+        state.confirmEmptyTrash = false;
+        if (state.confirmEmptyTimer) {
+          clearTimeout(state.confirmEmptyTimer);
           state.confirmEmptyTimer = null;
-          if (state.filterView === 'trash') renderNoteList();
-        }, 3500);
-        renderNoteList();
+        }
+        if (state.saveInFlight) await state.saveInFlight;
+        if (state.activeNote?.trashed) {
+          await closeActiveNote({ skipFlush: true });
+        }
+        const res = await api.empty_trash();
+        if (!res?.ok) return notify(res?.error || '清空失败', 'error');
+        await refreshNoteList();
+        notify('已清空回收站', 'info');
         return;
       }
-      state.confirmEmptyTrash = false;
-      if (state.confirmEmptyTimer) {
-        clearTimeout(state.confirmEmptyTimer);
-        state.confirmEmptyTimer = null;
-      }
-      if (state.activeNote?.trashed) {
-        if (state.saveTimer) {
-          clearTimeout(state.saveTimer);
-          state.saveTimer = null;
-        }
-        state.pendingSave = false;
-        renderEmptyStage();
-      }
-      const res = await api.empty_trash();
-      if (!res?.ok) return notify(res?.error || '清空失败', 'error');
-      await refreshNoteList();
-      notify('已清空回收站', 'info');
-      return;
-    }
-    const card = e.target.closest('.note-card');
-    if (!card) return;
-    const noteId = card.dataset.noteId;
-    const actBtn = e.target.closest('[data-card-act]');
-    if (actBtn) {
-      e.stopPropagation();
-      const act = actBtn.dataset.cardAct;
-      if (act === 'trash') {
-        if (state.activeNote?.id === noteId) {
-          if (state.saveTimer) {
-            clearTimeout(state.saveTimer);
-            state.saveTimer = null;
+      const noteId = card.dataset.noteId;
+      const actBtn = e.target.closest('[data-card-act]');
+      if (actBtn) {
+        e.stopPropagation();
+        const act = actBtn.dataset.cardAct;
+        if (act === 'trash') {
+          const isCurrent = state.activeNote?.id === noteId;
+          if (isCurrent) {
+            if (state.saveTimer) {
+              clearTimeout(state.saveTimer);
+              state.saveTimer = null;
+            }
+            state.pendingSave = false;
+            if (state.saveInFlight) await state.saveInFlight;
           }
-          state.pendingSave = false;
-        }
-        await api.delete_note(noteId, false);
-        if (state.activeNote?.id === noteId) state.activeNote = null;
-        await refreshNoteList();
-        if (!state.activeNote) {
-          if (state.notes[0]) openNoteById(state.notes[0].id);
-          else renderEmptyStage();
-        }
-        notify('已移入回收站', 'info');
-      } else if (act === 'purge') {
-        await api.delete_note(noteId, true);
-        if (state.activeNote?.id === noteId) renderEmptyStage();
-        await refreshNoteList();
-        notify('已彻底删除笔记', 'info');
-      } else if (act === 'restore') {
-        await api.restore_note(noteId);
-        await refreshNoteList();
-        notify('已从回收站还原', 'info');
-      } else if (act === 'pin' || act === 'fav') {
-        const res = await api.get_note(noteId);
-        if (res.ok && res.note) {
-          if (act === 'pin') res.note.pinned = !res.note.pinned;
-          if (act === 'fav') res.note.favorite = !res.note.favorite;
-          await api.save_note(res.note);
-          if (state.activeNote?.id === noteId) {
-            state.activeNote.pinned = res.note.pinned;
-            state.activeNote.favorite = res.note.favorite;
-            renderNoteMetaBar();
+          const delRes = await api.delete_note(noteId, false);
+          if (!delRes?.ok) return notify(delRes?.error || '删除失败', 'error');
+          if (isCurrent) {
+            await closeActiveNote({ skipFlush: true });
           }
           await refreshNoteList();
+          notify('已移入回收站', 'info');
+        } else if (act === 'purge') {
+          const isCurrent = state.activeNote?.id === noteId;
+          if (isCurrent && state.saveInFlight) await state.saveInFlight;
+          const delRes = await api.delete_note(noteId, true);
+          if (!delRes?.ok) return notify(delRes?.error || '删除失败', 'error');
+          if (isCurrent) {
+            await closeActiveNote({ skipFlush: true });
+          }
+          await refreshNoteList();
+          notify('已彻底删除笔记', 'info');
+        } else if (act === 'restore') {
+          const isCurrent = state.activeNote?.id === noteId;
+          if (isCurrent && state.saveInFlight) await state.saveInFlight;
+          const rRes = await api.restore_note(noteId);
+          if (!rRes?.ok) return notify(rRes?.error || '还原失败', 'error');
+          if (isCurrent) {
+            await closeActiveNote({ skipFlush: true });
+          }
+          await refreshNoteList();
+          notify('已从回收站还原', 'info');
+        } else if (act === 'pin' || act === 'fav') {
+          if (state.activeNote?.id === noteId) {
+            if (!(await flushPendingSave())) return;
+          }
+          const res = await api.get_note(noteId);
+          if (res.ok && res.note) {
+            if (act === 'pin') res.note.pinned = !res.note.pinned;
+            if (act === 'fav') res.note.favorite = !res.note.favorite;
+            await api.save_note(res.note);
+            if (state.activeNote?.id === noteId) {
+              state.activeNote.pinned = res.note.pinned;
+              state.activeNote.favorite = res.note.favorite;
+              renderNoteMetaBar();
+            }
+            await refreshNoteList();
+          }
         }
+        return;
       }
-      return;
+      if (state.activeNote?.id === noteId) {
+        await closeActiveNote();
+      } else {
+        await openNoteById(noteId);
+      }
+    } finally {
+      state.noteSwitchBusy = false;
     }
-    openNoteById(noteId);
   });
 
   // 笔记元信息条交互
@@ -1621,7 +1747,7 @@ function initStaticUI() {
 
   els.btnNoteDup.addEventListener('click', async () => {
     if (!state.activeNote) return;
-    await flushPendingSave();
+    if (!(await flushPendingSave())) return;
     const res = await api.duplicate_note(state.activeNote.id);
     if (res.ok && res.note) {
       await refreshNoteList();
@@ -1632,27 +1758,32 @@ function initStaticUI() {
 
   els.btnNoteTrash.addEventListener('click', async () => {
     if (!state.activeNote) return;
-    const id = state.activeNote.id;
-    if (state.activeNote.trashed) {
-      await api.restore_note(id);
-      state.activeNote.trashed = false;
+    if (state.noteSwitchBusy) return;
+    state.noteSwitchBusy = true;
+    try {
+      const id = state.activeNote.id;
+      if (state.saveTimer) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+      }
+      state.pendingSave = false;
+      if (state.saveInFlight) await state.saveInFlight;
+      if (state.activeNote.trashed) {
+        const rRes = await api.restore_note(id);
+        if (!rRes?.ok) return notify(rRes?.error || '还原失败', 'error');
+        await closeActiveNote({ skipFlush: true });
+        await refreshNoteList();
+        notify('已还原', 'info');
+        return;
+      }
+      const delRes = await api.delete_note(id, false);
+      if (!delRes?.ok) return notify(delRes?.error || '删除失败', 'error');
+      await closeActiveNote({ skipFlush: true });
       await refreshNoteList();
-      if (state.notes[0]) await openNoteById(state.notes[0].id);
-      else renderEmptyStage();
-      notify('已还原', 'info');
-      return;
+      notify('已移入回收站', 'info');
+    } finally {
+      state.noteSwitchBusy = false;
     }
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    state.pendingSave = false;
-    await api.delete_note(id, false);
-    state.activeNote = null;
-    await refreshNoteList();
-    if (state.notes[0]) await openNoteById(state.notes[0].id);
-    else renderEmptyStage();
-    notify('已移入回收站', 'info');
   });
 
   // 全局点击关闭弹出层 & 全局快捷键
@@ -1696,9 +1827,11 @@ function initStaticUI() {
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (state.status?.unlocked) {
+      if (state.status?.unlocked && state.activeNote) {
         state.pendingSave = true;
-        flushPendingSave().then(() => notify('已保存', 'info'));
+        flushPendingSave().then((ok) => {
+          if (ok) notify('已保存', 'info');
+        });
       }
     }
   });
