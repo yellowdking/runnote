@@ -17,6 +17,7 @@ from typing import Any, Callable
 from .crypto import VaultAuthError, VaultCorruptionError
 from .mac_window import apply_macos_window_theme
 from .ocr_client import MAX_OCR_UPLOAD_BYTES
+from .pdf_tools import NormalizedRect, PdfSessionManager
 from .templates import get_template_list
 from .vault import DEFAULT_OCR_PORT, VaultLockedError, VaultManager
 from .win_dwm import apply_window_theme, get_webview_hwnd
@@ -97,6 +98,7 @@ class RunNoteApi:
         self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
         self._auto_ocr_epoch: int = 0
         self._auto_ocr_worker: threading.Thread | None = None
+        self._pdf_sessions = PdfSessionManager()
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -181,6 +183,7 @@ class RunNoteApi:
     def shutdown(self) -> None:
         self._cancel_all_autopush_timers()
         self._clear_auto_ocr_queue(stop_worker=True)
+        self._pdf_sessions.close_all()
         if self._sync_engine is not None:
             try:
                 self._sync_engine.close()
@@ -262,6 +265,7 @@ class RunNoteApi:
         def _run():
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
+            self._pdf_sessions.close_all()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
@@ -416,8 +420,11 @@ class RunNoteApi:
         auto_index: bool = True,
         mode: str = "",
     ) -> dict[str, Any]:
-        return self._safe_call(
-            lambda: {
+        def _run():
+            from . import ocr_client
+
+            ocr_client.clear_session_cache()
+            return {
                 "ok": True,
                 **self._vault.save_ocr_config(
                     host=host or "",
@@ -426,7 +433,8 @@ class RunNoteApi:
                     mode=mode or "",
                 ),
             }
-        )
+
+        return self._safe_call(_run)
 
     def _resolve_ocr_target(self, host: str = "", port: int | str = 0, mode: str = "") -> tuple[str, int, str]:
         with self._lock:
@@ -646,6 +654,135 @@ class RunNoteApi:
             fmt=fmt,
         )
 
+    # ---- PDF Multi-Zone Studio (lock-free rendering & batch OCR) ----
+
+    def pdf_pick_and_open(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+        chosen = self._pick_open_path(("PDF 与图片 (*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)", "PDF 文档 (*.pdf)", "所有文件 (*.*)"))
+        if not chosen:
+            return _err("已取消", code="CANCELLED", cancelled=True)
+        p = Path(chosen)
+        if p.suffix.lower() != ".pdf":
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                return _err(f"读取失败：{exc}", code="IO_ERROR")
+            if len(raw) > MAX_OCR_UPLOAD_BYTES:
+                return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
+            ext = p.suffix.lower().lstrip(".")
+            mime_map = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif", "bmp": "image/bmp"}
+            mime = mime_map.get(ext, "image/png")
+            return {
+                "ok": True,
+                "kind": "image",
+                "fileName": p.name,
+                "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            }
+        try:
+            info = self._pdf_sessions.open_file(p)
+            return {"ok": True, "kind": "pdf", **info}
+        except Exception as exc:
+            return _err(f"打开 PDF 失败：{exc}", code="PDF_ERROR")
+
+    def pdf_open_data_url(self, data_url: str, file_name: str = "文档.pdf") -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+        try:
+            raw_bytes, _ = _decode_data_url(data_url)
+            info = self._pdf_sessions.open_bytes(raw_bytes, file_name=file_name or "文档.pdf")
+            return {"ok": True, "kind": "pdf", **info}
+        except Exception as exc:
+            return _err(f"打开 PDF 失败：{exc}", code="PDF_ERROR")
+
+    def pdf_render_page(self, session_id: str, page_number: int = 1, max_side: int = 1280) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+        try:
+            res = self._pdf_sessions.render_page(session_id, int(page_number), max_side=int(max_side))
+            return {"ok": True, **res}
+        except KeyError:
+            return _err("PDF 会话已过期", code="NOT_FOUND")
+        except Exception as exc:
+            return _err(f"渲染失败：{exc}", code="PDF_ERROR")
+
+    def pdf_recognize_zones(
+        self,
+        session_id: str,
+        config: dict[str, Any] | None = None,
+        note_id: str | None = None,
+        job_id: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+        try:
+            target_host, target_port, _ = self._resolve_ocr_target()
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_ENDPOINT")
+        except Exception:
+            return _err("读取配置失败", code="OCR_CONFIG_ERROR")
+        if not target_host:
+            return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
+
+        cfg = config if isinstance(config, dict) else {}
+        z_main = NormalizedRect.from_any(cfg.get("main"))
+        z_header = NormalizedRect.from_any(cfg.get("header"))
+        z_footer = NormalizedRect.from_any(cfg.get("footer"))
+        mirror_even = bool(cfg.get("mirrorEven", False))
+        page_spec = str(cfg.get("pageRange") or cfg.get("pages") or "").strip()
+
+        try:
+            res = self._pdf_sessions.recognize_zones(
+                session_id,
+                host=target_host,
+                port=target_port,
+                z_main=z_main,
+                z_header=z_header,
+                z_footer=z_footer,
+                mirror_even=mirror_even,
+                page_spec=page_spec,
+                job_id=job_id,
+            )
+        except ValueError as exc:
+            return _err(str(exc), code="INVALID_ARGUMENT")
+        except KeyError:
+            return _err("PDF 会话已过期", code="NOT_FOUND")
+        except Exception as exc:
+            from .ocr_client import redact_builtin_ocr
+
+            return _err(f"识别失败：{redact_builtin_ocr(str(exc))}", code="OCR_ERROR")
+
+        if not res.get("ok"):
+            from .ocr_client import redact_builtin_ocr
+
+            err_msg = redact_builtin_ocr(str(res.get("error") or "识别失败"))
+            return _err(err_msg, code=res.get("code") or "OCR_ERROR", cancelled=bool(res.get("cancelled", False)))
+
+        index_text = str((res.get("merged") or {}).get("text") or (res.get("main") or {}).get("text") or "").strip()
+        updated = False
+        if note_id and index_text:
+            with self._lock:
+                if self._vault.is_unlocked and note_id in self._vault._index:
+                    idx_res = self._vault.update_note_ocr_text(note_id, index_text, append=True)
+                    updated = bool(idx_res.get("updated", False))
+
+        return {**res, "updated": updated}
+
+    def pdf_get_job_progress(self, job_id: str) -> dict[str, Any]:
+        return self._pdf_sessions.get_job(job_id)
+
+    def pdf_cancel_job(self, job_id: str) -> dict[str, Any]:
+        cancelled = self._pdf_sessions.cancel_job(job_id)
+        return {"ok": True, "cancelled": cancelled}
+
+    def pdf_close_session(self, session_id: str) -> dict[str, Any]:
+        self._pdf_sessions.close_session(session_id)
+        return {"ok": True}
+
     # ---- LAN Discovery (lock-free network I/O) ----
 
     def scan_lan_topology(self, cidr: str | None = None) -> dict[str, Any]:
@@ -846,6 +983,28 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
+    def replace_note_asset(
+        self,
+        note_id: str,
+        old_asset_id: str,
+        data_url: str,
+        mime: str = "image/jpeg",
+    ) -> dict[str, Any]:
+        def _run():
+            res = self._vault.replace_note_asset(
+                note_id,
+                old_asset_id,
+                data_url,
+                mime=mime or "image/jpeg",
+                mark_ocr_indexed=True,
+            )
+            return {"ok": True, **res}
+
+        out = self._safe_call(_run)
+        if out.get("ok") and isinstance(out.get("summary"), dict):
+            self._schedule_autopush_if_needed(note_id, out["summary"])
+        return out
+
     # ---- Export, Backup & OS ----
 
     def _pick_save_path(self, default_name: str, file_types: tuple[str, ...]) -> str | None:
@@ -939,6 +1098,7 @@ class RunNoteApi:
             res = self._vault.restore_backup(chosen)
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
+            self._pdf_sessions.close_all()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
