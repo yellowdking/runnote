@@ -1147,6 +1147,27 @@ body {
   height: 28px;
 }
 
+.empty-state-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.empty-create-pills {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.empty-create-pill svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
 /* ==========================================================================
    弹出菜单 & 模态对话框 (Popovers & Modals)
    ========================================================================== */
