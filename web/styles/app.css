@@ -63,6 +63,8 @@ body {
   font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 500;
+  flex-shrink: 0;
+  white-space: nowrap;
   cursor: pointer;
   transition: all var(--dur-fast) var(--ease-run);
 }
@@ -2316,4 +2318,189 @@ body.is-dragging-note .ocr-result-card {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ==========================================================================
+   v2.1.0 扩展样式：单向 6 位码输入行、待接收类型徽章、回收站横幅、版本只读预览
+   ========================================================================== */
+
+.sas-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.sas-input-row .sas-code-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  letter-spacing: 0.14em;
+  text-align: center;
+}
+
+.sas-input-row .btn {
+  height: 36px;
+  padding: 0 18px;
+}
+
+.sync-type-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sync-type-badge.type-sketch {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.sync-type-badge.type-mindmap {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.sync-type-badge.type-topology {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  color: var(--text-secondary);
+}
+
+.sync-pending-count {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.trash-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.trash-banner .btn-sm {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.history-preview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 190;
+  background: var(--bg-overlay);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: run-fade-in 150ms var(--ease-run);
+}
+
+.history-preview-card {
+  width: min(1120px, 94vw);
+  height: min(780px, 90vh);
+  border-radius: var(--radius-modal);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-lg), var(--glaze-top);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.history-preview-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.history-preview-meta {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-preview-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-window);
+  display: flex;
+  flex-direction: column;
+}
+
+.history-preview-stage > * {
+  flex: 1;
+  min-height: 0;
+}
+
+.history-preview-stage .text-toolbar,
+.history-preview-stage .text-toolbar-strip,
+.history-preview-stage .text-selection-pill,
+.history-preview-stage .text-image-actions,
+.history-preview-stage .text-embed-actions,
+.history-preview-stage .embed-card-actions,
+.history-preview-stage .ocr-rectify-pill,
+.history-preview-stage .rn-sketch-toolbar,
+.history-preview-stage .rn-sketch-popover,
+.history-preview-stage .rn-mm-toolbar,
+.history-preview-stage .rn-mm-popover,
+.history-preview-stage .rn-topo-toolbar,
+.history-preview-stage .rn-topo-dock,
+.history-preview-stage .rn-topo-palette,
+.history-preview-stage .rn-topo-modal,
+.history-preview-stage .rn-topo-inspector,
+.history-preview-stage .rn-topo-scan-popover,
+.history-preview-stage button[title*="纸面"],
+.history-preview-stage button[title*="快捷键"] {
+  display: none !important;
+}
+
+.history-preview-stage .rn-mm-node,
+.history-preview-stage .rn-topo-node,
+.history-preview-stage .rn-topo-group,
+.history-preview-stage .rn-topo-group-header,
+.history-preview-stage .rn-topo-group-resize,
+.history-preview-stage .rn-topo-port,
+.history-preview-stage .rn-topo-link-hit,
+.history-preview-stage .rn-topo-link-badge,
+.history-preview-stage .rn-topo-edge-hit {
+  pointer-events: none !important;
+}
+
+.history-preview-stage .rn-sketch-canvas {
+  cursor: grab !important;
+}
+
+.history-preview-stage .rn-sketch-canvas:active {
+  cursor: grabbing !important;
 }
