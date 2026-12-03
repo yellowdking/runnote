@@ -616,3 +616,561 @@ def generate_qr_svg(
 
 
 encode_qr_svg = generate_qr_svg
+
+
+# ---------------------------------------------------------------------------
+# v2.1.0 Sync Metadata, Profile Parcel & Inactive-Device Helpers
+# ---------------------------------------------------------------------------
+
+SYNCTOOL_PROFILE_SCHEMA = "runnote.profile.v1"
+INACTIVE_DEVICE_TTL_SEC = 7 * 86400
+INACTIVE_PRUNE_THROTTLE_SEC = 3600.0
+MIN_VALID_CLOCK_SEC = 1_700_000_000
+
+
+def clamp_device_label(label: str, fallback: str) -> str:
+    clean = (label or "").strip()
+    if not clean:
+        return fallback
+    return clean[:64]
+
+
+def collect_note_asset_ids(note: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(aid: Any) -> None:
+        s = str(aid or "").strip().lower()
+        if _ASSET_ID_RE.match(s) and s not in seen:
+            seen.add(s)
+            found.append(s)
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in ("assetId", "asset_id", "snapshotAssetId"):
+                    _add(v)
+                else:
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str) and "data-asset-id" in obj:
+            for m in _HTML_ASSET_RE.findall(obj):
+                _add(m)
+
+    _walk(note.get("content"))
+    return found
+
+
+def extract_manifest_peer_info(manifest: Any, fallback_ts: Any = 0) -> dict[str, Any]:
+    """Extract verified sender identity, candidate label, timestamp, and profile flag from a Manifest."""
+    if not isinstance(manifest, dict):
+        return {"senderId": "", "label": "", "msgTs": 0, "isProfile": False, "schema": ""}
+    schema = str(manifest.get("schema") or "").strip()
+    sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
+    inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
+    sender_id = str(sender.get("device_id") or "").strip()
+    is_profile = schema == SYNCTOOL_PROFILE_SCHEMA
+    try:
+        base_ts = int(manifest.get("created_at") or fallback_ts or 0)
+    except (TypeError, ValueError):
+        base_ts = 0
+
+    cand_label = str(sender.get("label") or "").strip()[:64]
+    msg_ts = base_ts
+    if is_profile and inline.get("op") == "device_rename":
+        claimed_id = str(inline.get("deviceId") or "").strip()
+        if not claimed_id or claimed_id == sender_id:
+            inline_lbl = str(inline.get("label") or "").strip()[:64]
+            if inline_lbl:
+                cand_label = inline_lbl
+            try:
+                upd_ts = int(inline.get("updatedAt") or 0)
+                if upd_ts > 0:
+                    msg_ts = upd_ts
+            except (TypeError, ValueError):
+                pass
+        else:
+            cand_label = ""
+
+    return {
+        "senderId": sender_id,
+        "label": cand_label,
+        "msgTs": max(0, msg_ts),
+        "isProfile": is_profile,
+        "schema": schema,
+    }
+
+
+def unpack_state_zip(blob: bytes, dest_dir: Path) -> bool:
+    import contextlib
+    import io
+    import zipfile
+
+    dest_resolved = dest_dir.resolve()
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = Path(info.filename)
+                if rel.is_absolute() or ".." in rel.parts:
+                    continue
+                target = (dest_dir / rel).resolve()
+                if dest_resolved not in target.parents and target != dest_resolved:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(info.filename))
+        return True
+    except (zipfile.BadZipFile, OSError):
+        for child in list(dest_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    child.unlink()
+        return False
+
+
+def pack_state_zip_bytes(ephemeral_dir: Path) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(ephemeral_dir):
+            dirs[:] = [d for d in dirs if d != "tmp"]
+            for fname in files:
+                fpath = Path(root) / fname
+                rel = fpath.relative_to(ephemeral_dir).as_posix()
+                zf.write(fpath, arcname=rel)
+    return buf.getvalue()
+
+
+def broadcast_device_rename_on_engine(
+    engine: Any,
+    new_label: str,
+    peer_ids: list[str],
+    local_id: str,
+    epoch: int,
+    *,
+    app_id: str,
+    platform_name: str,
+) -> int:
+    import contextlib
+    import json
+    import tempfile
+    import time
+
+    sent = 0
+    stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_prof_{os.getpid()}_"))
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(stage_dir, 0o700)
+        payload = {
+            "op": "device_rename",
+            "deviceId": local_id,
+            "label": new_label,
+            "platform": platform_name,
+            "updatedAt": int(time.time()),
+        }
+        meta_file = stage_dir / "profile.json"
+        meta_file.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        for pid in peer_ids:
+            with engine._lock:
+                if engine._closed_epoch != epoch or not getattr(engine._vault, "is_unlocked", False):
+                    break
+            try:
+                rc, _, _, err_obj = engine._run_cli(
+                    [
+                        "send", "--to", pid, "--mode", "spool",
+                        "--schema", SYNCTOOL_PROFILE_SCHEMA,
+                        "--inline-json", str(meta_file),
+                    ],
+                    timeout=20.0,
+                )
+                if rc == 0 and err_obj is None:
+                    sent += 1
+            except Exception:
+                continue
+    finally:
+        _secure_delete_dir(stage_dir)
+    return sent
+
+
+def observe_verified_manifest_on_engine(
+    engine: Any,
+    manifest: Any,
+    *,
+    fallback_ts: Any = 0,
+    is_note_transfer: bool = False,
+) -> dict[str, Any]:
+    import contextlib
+    import time
+
+    info = extract_manifest_peer_info(manifest, fallback_ts=fallback_ts)
+    sender_id = info["senderId"]
+    if not sender_id or not getattr(engine._vault, "is_unlocked", False):
+        return info
+    try:
+        cfg_dir = engine._ensure_hydrated()
+        ks = engine._read_keystore_dict(cfg_dir)
+        devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+        card_key = next(
+            (
+                str(k)
+                for k, v in devices.items()
+                if str(k).lower() == sender_id.lower() and isinstance(v, dict) and not v.get("revoked", False)
+            ),
+            "",
+        )
+        if not card_key:
+            return info
+        card = devices[card_key]
+        meta = engine._read_sync_meta(cfg_dir)
+        lbl_map = dict(meta.get("deviceLabelUpdatedAt") or {})
+        tx_map = dict(meta.get("deviceLastTransferAt") or {})
+        meta_dirty = False
+
+        cand_label = info["label"]
+        msg_ts = int(info["msgTs"] or 0)
+        prev_lbl_ts = int(lbl_map.get(card_key) or 0)
+        if cand_label and msg_ts >= prev_lbl_ts:
+            if cand_label != str(card.get("label") or "").strip():
+                engine._rename_paired_device_in_keystore(cfg_dir, card_key, cand_label)
+                if hasattr(engine._vault, "update_peer_label"):
+                    with contextlib.suppress(Exception):
+                        engine._vault.update_peer_label(card_key, cand_label)
+                meta_dirty = True
+            info["effectiveLabel"] = cand_label
+            if msg_ts > prev_lbl_ts or card_key not in lbl_map:
+                lbl_map[card_key] = msg_ts
+                meta_dirty = True
+        else:
+            info["effectiveLabel"] = str(card.get("label") or cand_label or "已配对设备")
+
+        if is_note_transfer and not info["isProfile"]:
+            now_s = int(time.time())
+            tx_map[card_key] = max(int(tx_map.get(card_key) or 0), now_s)
+            meta_dirty = True
+
+        if meta_dirty:
+            engine._write_sync_meta(cfg_dir, {"deviceLabelUpdatedAt": lbl_map, "deviceLastTransferAt": tx_map})
+            engine._persist_state()
+    except Exception:
+        pass
+    return info
+
+
+def burn_profile_items_on_engine(engine: Any, item_ids: list[str], epoch: int, app_id: str) -> None:
+    import contextlib
+    import tempfile
+
+    out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_burn_{os.getpid()}_"))
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(out_dir, 0o700)
+        for iid in item_ids:
+            with engine._lock:
+                if engine._closed_epoch != epoch or not getattr(engine._vault, "is_unlocked", False):
+                    break
+            try:
+                engine._run_cli(["recv", "--item", iid, "--app", app_id, "--out", str(out_dir)], timeout=15.0)
+            except Exception:
+                pass
+            finally:
+                with engine._lock:
+                    engine._burning_items.discard(iid)
+        with engine._lock:
+            if engine._closed_epoch == epoch and getattr(engine._vault, "is_unlocked", False):
+                engine._persist_state()
+    finally:
+        with engine._lock:
+            for iid in item_ids:
+                engine._burning_items.discard(iid)
+        _secure_delete_dir(out_dir)
+
+
+def prune_inactive_devices_on_engine(
+    engine: Any,
+    *,
+    app_id: str,
+    force: bool = False,
+    now_sec: int | None = None,
+    pending_inbox_senders: set[str] | None = None,
+) -> list[str]:
+    import contextlib
+    import time
+
+    if not getattr(engine._vault, "is_unlocked", False) or engine.bin_path is None:
+        return []
+    now_mono = time.monotonic()
+    if not force and engine._last_device_prune_mono > 0.0 and (now_mono - engine._last_device_prune_mono) < INACTIVE_PRUNE_THROTTLE_SEC:
+        return []
+    engine._last_device_prune_mono = now_mono
+
+    cur_sec = int(time.time() if now_sec is None else now_sec)
+    if cur_sec < MIN_VALID_CLOCK_SEC or engine._has_active_session():
+        return []
+
+    try:
+        cfg_dir = engine._ensure_hydrated()
+        ks = engine._read_keystore_dict(cfg_dir)
+        devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+        active_cards = {
+            str(did): card
+            for did, card in devices.items()
+            if did and isinstance(card, dict) and not card.get("revoked", False)
+        }
+        if not active_cards:
+            return []
+
+        meta = engine._read_sync_meta(cfg_dir)
+        last_map: dict[str, int] = {}
+        for k, v in (meta.get("deviceLastTransferAt") or {}).items():
+            with contextlib.suppress(TypeError, ValueError):
+                last_map[str(k)] = int(v)
+
+        meta_dirty = False
+        candidates: list[str] = []
+        for did, card in active_cards.items():
+            if did not in last_map:
+                paired_at = int(card.get("paired_at") or 0)
+                max_note_ts = int(engine._vault.max_peer_sync_ts(did)) if hasattr(engine._vault, "max_peer_sync_ts") else 0
+                last_map[did] = max(paired_at, max_note_ts, cur_sec)
+                meta_dirty = True
+                continue
+            anchor_ts = int(last_map[did])
+            if cur_sec <= anchor_ts:
+                continue
+            if (cur_sec - anchor_ts) >= INACTIVE_DEVICE_TTL_SEC:
+                candidates.append(did)
+
+        if meta_dirty:
+            engine._write_sync_meta(cfg_dir, {"deviceLastTransferAt": last_map})
+            engine._persist_state()
+        if not candidates:
+            return []
+
+        if pending_inbox_senders is not None:
+            blocked = {str(s).lower() for s in pending_inbox_senders if s}
+        else:
+            rc, _, inbox_data, err_obj = engine._run_cli(["inbox", "list", "--app", app_id], timeout=15.0)
+            if rc != 0 or err_obj is not None:
+                return []
+            blocked = set()
+            for entry in inbox_data or []:
+                if not isinstance(entry, dict):
+                    continue
+                minfo = extract_manifest_peer_info(entry.get("manifest"), fallback_ts=entry.get("created_at"))
+                if not minfo["isProfile"] and minfo["senderId"]:
+                    blocked.add(minfo["senderId"].lower())
+
+        pruned: list[str] = []
+        for did in candidates:
+            if did.lower() in blocked or engine._has_active_session():
+                continue
+            rev = engine.revoke_device(did)
+            if rev.get("ok"):
+                pruned.append(did)
+        return pruned
+    except Exception:
+        return []
+
+
+def share_note_on_engine(engine: Any, note_id: str, device_id: str = "", mode: str = "qr") -> dict[str, Any]:
+    if not note_id:
+        return {"ok": False, "error": "请选择要分享的笔记"}
+    if engine.bin_path is None:
+        return {"ok": False, "error": "未检测到同步组件"}
+    init_res = engine._ensure_relay_initialized()
+    if not init_res.get("ok"):
+        return init_res
+    try:
+        engine._vault.get_note(note_id)
+    except FileNotFoundError:
+        return {"ok": False, "error": "找不到该笔记"}
+
+    dev_id = (device_id or "").strip()
+    if dev_id:
+        ping_res = engine.ping()
+        if not ping_res.get("ok"):
+            return {"ok": False, "error": ping_res.get("error") or "无法连接中继服务"}
+        ks_label, ks_platform = engine._lookup_device_meta(dev_id)
+        send_res = engine.send_note(dev_id, note_id, peer_label=ks_label, peer_platform=ks_platform)
+        if not send_res.get("ok"):
+            return send_res
+        return {
+            "ok": True,
+            "state": "completed",
+            "phase": "sent",
+            "noteId": note_id,
+            "deviceId": dev_id,
+            "peerLabel": send_res.get("peerLabel") or ks_label or "已配对设备",
+            "latencyMs": int(ping_res.get("latencyMs") or 0),
+            "summary": send_res.get("summary"),
+        }
+
+    m = (mode or "qr").strip().lower()
+    if m not in ("qr", "sas"):
+        m = "qr"
+    args = ["pair", "offer", "--mode", m, "--include-relay"]
+    try:
+        sess = engine._spawn_session(
+            kind="pair_offer", mode=m, sub_args=args, pending_note_id=note_id, phase="matching", wait_ready_sec=10.0
+        )
+        return engine._serialize_session(sess)
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception:
+        return {"ok": False, "error": "发起匹配失败"}
+
+
+def push_note_on_engine(engine: Any, note_id: str, device_id: str = "") -> dict[str, Any]:
+    if not note_id:
+        return {"ok": False, "error": "请选择笔记"}
+    if engine.bin_path is None:
+        return {"ok": False, "error": "未检测到同步组件"}
+    try:
+        note = engine._vault.get_note(note_id)
+    except FileNotFoundError:
+        return {"ok": False, "error": "找不到该笔记"}
+
+    dev_id = (device_id or "").strip()
+    sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
+    peers = sync_meta.get("peers") if isinstance(sync_meta.get("peers"), dict) else {}
+
+    targets: list[tuple[str, str, str]] = []
+    if dev_id:
+        pinfo = peers.get(dev_id) or {}
+        targets.append((dev_id, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
+    else:
+        for pid, pinfo in peers.items():
+            if pid and not pid.startswith("peer:") and isinstance(pinfo, dict):
+                targets.append((pid, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
+
+    if not targets:
+        return {"ok": False, "error": "该笔记尚未关联设备"}
+
+    pushed = 0
+    last_err = ""
+    latest_summary = None
+    for pid, plabel, pplat in targets:
+        res = engine.send_note(pid, note_id, peer_label=plabel, peer_platform=pplat)
+        if res.get("ok"):
+            pushed += 1
+            if res.get("summary"):
+                latest_summary = res["summary"]
+        else:
+            last_err = str(res.get("error") or "发送失败")
+    if pushed == 0:
+        return {"ok": False, "error": last_err or "同步失败"}
+    return {"ok": True, "pushedCount": pushed, "summary": latest_summary}
+
+
+def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
+    import subprocess
+    import threading
+
+    if engine.bin_path is None:
+        return {"ok": False, "error": "未检测到同步组件"}
+    init_res = engine._ensure_relay_initialized()
+    if not init_res.get("ok"):
+        return init_res
+    try:
+        rc, _, data, err_obj = engine._run_cli(["inbox", "list", "--app", app_id], timeout=25.0)
+        if rc != 0 or err_obj is not None:
+            return {"ok": False, "error": _map_sync_error(err_obj, "获取收件箱失败")}
+        engine._persist_state()
+        items: list[dict[str, Any]] = []
+        profile_iids: list[str] = []
+        for entry in data or []:
+            if not isinstance(entry, dict):
+                continue
+            iid = str(entry.get("item_id") or "")
+            manifest = entry.get("manifest") if isinstance(entry.get("manifest"), dict) else {}
+            minfo = engine._observe_verified_manifest(
+                manifest, fallback_ts=entry.get("created_at"), is_note_transfer=False
+            )
+            if minfo["isProfile"]:
+                if iid:
+                    with engine._lock:
+                        if iid not in engine._burning_items:
+                            engine._burning_items.add(iid)
+                            profile_iids.append(iid)
+                continue
+            inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
+            sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
+            eff_sender_label = str(minfo.get("effectiveLabel") or sender.get("label") or "已配对设备")
+            items.append(
+                {
+                    "itemId": iid,
+                    "title": str(inline.get("title") or "未命名笔记"),
+                    "noteType": str(inline.get("noteType") or "text"),
+                    "senderDeviceId": str(sender.get("device_id") or ""),
+                    "senderLabel": eff_sender_label,
+                    "createdAt": _ts_to_iso(entry.get("created_at") or manifest.get("created_at")),
+                    "size": int(entry.get("total_bytes") or 0),
+                }
+            )
+        if profile_iids:
+            with engine._lock:
+                ep = engine._closed_epoch
+            t = threading.Thread(target=engine._burn_profile_items, args=(profile_iids, ep), daemon=True)
+            t.start()
+            t.join(timeout=1.5)
+        return {"ok": True, "items": items}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "刷新收件箱超时"}
+    except Exception:
+        return {"ok": False, "error": "获取收件箱失败"}
+
+
+def pull_inbox_on_engine(engine: Any, app_id: str, item_id: str | None = None) -> dict[str, Any]:
+    import subprocess
+    import tempfile
+
+    if engine.bin_path is None:
+        return {"ok": False, "error": "未检测到同步组件"}
+    init_res = engine._ensure_relay_initialized()
+    if not init_res.get("ok"):
+        return init_res
+    out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
+    try:
+        os.chmod(out_dir, 0o700)
+    except OSError:
+        pass
+    try:
+        engine._ensure_hydrated()
+        args = ["inbox", "pull", "--app", app_id, "--out", str(out_dir)]
+        if item_id and str(item_id).strip():
+            args.extend(["--item", str(item_id).strip()])
+        else:
+            args.append("--all")
+        rc, _, data, err_obj = engine._run_cli(args, timeout=120.0)
+        if rc != 0 or err_obj is not None:
+            return {"ok": False, "error": _map_sync_error(err_obj, "接收笔记失败")}
+        imported: list[dict[str, Any]] = []
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            manifest = item.get("manifest")
+            minfo = engine._observe_verified_manifest(
+                manifest, is_note_transfer=not bool(extract_manifest_peer_info(manifest)["isProfile"])
+            )
+            if minfo["isProfile"]:
+                continue
+            imported.extend(engine._import_pulled_parcel(manifest, item.get("files") or []))
+        engine._persist_state()
+        return {"ok": True, "imported": imported, "count": len(imported)}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "接收笔记超时"}
+    except Exception:
+        return {"ok": False, "error": "接收笔记失败"}
+    finally:
+        _secure_delete_dir(out_dir)
