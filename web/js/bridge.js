@@ -435,7 +435,18 @@ function browserFallback(method, ...args) {
       return { ok: true, queued: false };
     case 'ocr_recognize_asset':
     case 'ocr_recognize_data_url':
+    case 'pdf_pick_and_open':
+    case 'pdf_open_data_url':
+    case 'pdf_render_page':
+    case 'pdf_recognize_zones':
       return { ok: false, error: '未配置识别服务' };
+    case 'pdf_get_job_progress':
+      return { ok: true, status: 'idle', donePages: 0, totalPages: 0 };
+    case 'pdf_cancel_job':
+    case 'pdf_close_session':
+      return { ok: true };
+    case 'replace_note_asset':
+      return { ok: false, error: '预览模式暂不支持替换原图' };
     case 'reorder_note': {
       const [noteId, beforeId, afterId] = args;
       const target = _fb.notes.find((n) => n.id === noteId);
@@ -508,6 +519,14 @@ export const api = {
     return res;
   },
 
+  async replace_note_asset(noteId, oldAssetId, dataUrl, mime = 'image/jpeg') {
+    const res = await callPy('replace_note_asset', noteId, oldAssetId, dataUrl, mime);
+    if (res.ok && res.newAssetId) {
+      putAssetCache(res.newAssetId, dataUrl, res.mime || mime || 'image/jpeg');
+    }
+    return res;
+  },
+
   async get_asset(assetId) {
     if (!assetId) return { ok: false, error: '无效资源 ID' };
     if (assetCache.has(assetId)) {
@@ -555,7 +574,7 @@ export const api = {
   sync_list_devices: () => callPy('sync_list_devices'),
   sync_revoke_device: (deviceId) => callPy('sync_revoke_device', deviceId),
   sync_send_note: (deviceId, noteId) => callPy('sync_send_note', deviceId, noteId),
-  sync_send_oneshot: (noteId) => callPy('sync_send_oneshot', noteId),
+  sync_send_oneshot: (noteId, mode = 'qr') => callPy('sync_send_oneshot', noteId, mode),
   sync_recv_oneshot: (uriOrCode = '') => callPy('sync_recv_oneshot', uriOrCode),
   sync_list_inbox: () => callPy('sync_list_inbox'),
   sync_pull_inbox: (itemId = null) => callPy('sync_pull_inbox', itemId),
@@ -577,7 +596,7 @@ export const api = {
     callPy('sync_set_note_autopush', noteId, enabled),
   sync_check_inbox: () => callPy('sync_check_inbox'),
 
-  /* ---------- 文字识别 ---------- */
+  /* ---------- 文字识别与 PDF 多选区工作台 ---------- */
   ocr_get_config: () => callPy('ocr_get_config'),
   ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '') =>
     callPy('ocr_save_config', host, port, autoIndex, mode),
@@ -587,6 +606,15 @@ export const api = {
     callPy('ocr_recognize_asset', assetId, noteId, updateIndex, fmt),
   ocr_recognize_data_url: (dataUrl, noteId = null, updateIndex = false, fmt = 'text') =>
     callPy('ocr_recognize_data_url', dataUrl, noteId, updateIndex, fmt),
+  pdf_pick_and_open: () => callPy('pdf_pick_and_open'),
+  pdf_open_data_url: (dataUrl, fileName = '文档.pdf') => callPy('pdf_open_data_url', dataUrl, fileName),
+  pdf_render_page: (sessionId, pageNumber = 1, maxSide = 1280) =>
+    callPy('pdf_render_page', sessionId, pageNumber, maxSide),
+  pdf_recognize_zones: (sessionId, config = null, noteId = null, jobId = '') =>
+    callPy('pdf_recognize_zones', sessionId, config, noteId, jobId),
+  pdf_get_job_progress: (jobId) => callPy('pdf_get_job_progress', jobId),
+  pdf_cancel_job: (jobId) => callPy('pdf_cancel_job', jobId),
+  pdf_close_session: (sessionId) => callPy('pdf_close_session', sessionId),
 };
 
 export default api;
