@@ -1124,6 +1124,12 @@ class VaultManager:
             note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else (existing_disk or {}).get("syncMeta"),
             existing_disk or clean_note,
         )
+        if existing_disk is not None and isinstance(existing_disk.get("syncMeta"), dict):
+            disk_sync = _normalize_sync_meta(existing_disk.get("syncMeta"), existing_disk)
+            prev_sync["ocrAssetIds"] = list(dict.fromkeys([*disk_sync["ocrAssetIds"], *prev_sync["ocrAssetIds"]]))
+            if disk_sync["rev"] > prev_sync["rev"]:
+                prev_sync["rev"] = disk_sync["rev"]
+                prev_sync["contentHash"] = disk_sync["contentHash"]
         new_hash = compute_note_content_hash(clean_note)
         if existing_disk is not None and new_hash != prev_sync["contentHash"]:
             prev_sync["rev"] = int(prev_sync.get("rev", 1)) + 1
@@ -1565,6 +1571,55 @@ class VaultManager:
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
         dek = self._require_unlocked()
         return save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime)
+
+    @_synchronized
+    def replace_note_asset(
+        self,
+        note_id: str,
+        old_asset_id: str,
+        data_url: str,
+        mime: str = "image/jpeg",
+        *,
+        mark_ocr_indexed: bool = True,
+    ) -> dict[str, Any]:
+        """Save rectified image as a new immutable SHA-256 asset and atomically update `note_id`."""
+        dek = self._require_unlocked()
+        old_aid = str(old_asset_id or "").strip().lower()
+        new_aid, detected_mime = save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime or "image/jpeg")
+        note = self.get_note(note_id)
+        pre_snapshot_note = copy.deepcopy(note)
+        content = note.get("content") if isinstance(note.get("content"), dict) else {}
+        changed = False
+        if old_aid and new_aid != old_aid:
+            for str_key in ("html", "markdown", "body", "bodyHtml"):
+                val = content.get(str_key)
+                if isinstance(val, str) and old_aid in val:
+                    content[str_key] = val.replace(old_aid, new_aid)
+                    changed = True
+            embeds = content.get("embeds")
+            if isinstance(embeds, list):
+                for emb in embeds:
+                    if isinstance(emb, dict):
+                        for ekey in ("snapshotAssetId", "assetId"):
+                            if str(emb.get(ekey) or "").lower() == old_aid:
+                                emb[ekey] = new_aid
+                                changed = True
+        note["content"] = content
+        if changed:
+            self._write_history_snapshot(pre_snapshot_note, label="替换原图前", auto=False)
+            _, summary = self.save_note(note, skip_auto_history=True)
+        else:
+            prev_entry = self._index.get(note_id)
+            summary = public_summary(prev_entry) if prev_entry else {}
+        if mark_ocr_indexed:
+            self.record_note_ocr_asset(note_id, new_aid)
+        return {
+            "newAssetId": new_aid,
+            "oldAssetId": old_aid,
+            "mime": detected_mime,
+            "note": self.get_note(note_id),
+            "summary": summary,
+        }
 
     @_synchronized
     def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
