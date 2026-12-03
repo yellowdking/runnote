@@ -1,5 +1,6 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
+import { openPerspectiveCropModal } from './ocr_studio.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
@@ -296,38 +297,9 @@ async function openSyncModal(initialTab = 'send') {
     const copyVal = getSyncCopyValue(activeSession);
     const needSas = isSasState(activeSession.state) || Boolean(activeSession.sas);
     const sasBlock = needSas
-      ? `
-          <div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;">
-            ${activeSession.sas ? `<div class="sas-box">${escapeHtml(activeSession.sas)}</div>` : ''}
-            <div style="display:flex;gap:8px;width:100%;">
-              <input id="sync-sas-input" class="run-input" style="height:34px;font-family:var(--font-mono);text-align:center;" type="text" placeholder="输入 6 位核验码" value="${escapeHtml(activeSession.sas || '')}" />
-              <button id="sync-sas-confirm" class="btn btn-primary btn-sm" type="button">确认</button>
-            </div>
-          </div>
-        `
+      ? `<div style="width:100%;display:flex;flex-direction:column;gap:8px;align-items:center;">${activeSession.sas ? `<div class="sas-box">${escapeHtml(activeSession.sas)}</div>` : ''}<div style="display:flex;gap:8px;width:100%;"><input id="sync-sas-input" class="run-input" style="height:34px;font-family:var(--font-mono);text-align:center;" type="text" placeholder="输入 6 位核验码" value="${escapeHtml(activeSession.sas || '')}" /><button id="sync-sas-confirm" class="btn btn-primary btn-sm" type="button">确认</button></div></div>`
       : '';
-    return `
-      <div class="qr-panel">
-        ${qrMode && activeSession.qrSvg ? `<div class="qr-frame">${activeSession.qrSvg}</div>` : ''}
-        ${
-          !qrMode && activeSession.code
-            ? `<div class="code-copy-box">
-                 <span class="code-copy-text" title="${escapeHtml(activeSession.code)}">${escapeHtml(activeSession.code)}</span>
-                 <button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button>
-               </div>`
-            : copyVal
-            ? `<div style="display:flex;justify-content:center;width:100%;">
-                 <button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制链接</span></button>
-               </div>`
-            : ''
-        }
-        ${sasBlock}
-        <div style="display:flex;align-items:center;justify-content:space-between;width:100%;font-size:12px;color:var(--text-muted);">
-          <span>${needSas ? '请核验 6 位码' : '等待对方确认…'}</span>
-          <button id="sync-cancel-session" class="btn btn-ghost btn-sm" type="button">取消</button>
-        </div>
-      </div>
-    `;
+    return `<div class="qr-panel">${qrMode && activeSession.qrSvg ? `<div class="qr-frame">${activeSession.qrSvg}</div>` : ''}${!qrMode && activeSession.code ? `<div class="code-copy-box"><span class="code-copy-text" title="${escapeHtml(activeSession.code)}">${escapeHtml(activeSession.code)}</span><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制</span></button></div>` : copyVal ? `<div style="display:flex;justify-content:center;width:100%;"><button id="sync-copy-code" class="btn btn-soft btn-sm" type="button">${icons.ui('copy', 13)}<span>复制链接</span></button></div>` : ''}${sasBlock}<div style="display:flex;align-items:center;justify-content:space-between;width:100%;font-size:12px;color:var(--text-muted);"><span>${needSas ? '请核验 6 位码' : '等待对方确认…'}</span><button id="sync-cancel-session" class="btn btn-ghost btn-sm" type="button">取消</button></div></div>`;
   };
 
   const renderTabContent = () => {
@@ -340,96 +312,30 @@ async function openSyncModal(initialTab = 'send') {
       const deviceOptions = devices.length
         ? devices.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || d.id)}</option>`).join('')
         : `<option value="">暂无已配对设备</option>`;
-      return `
-        <div class="setting-group">
-          <div class="setting-row">
-            <span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span>
-            <span class="mode-badge">${MODE_META[state.activeNote?.type]?.label || '笔记'}</span>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select>
-            <button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button>
-            <button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次配对码</span></button>
-          </div>
-        </div>
-        ${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}
-      `;
+      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次配对码</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
     }
 
     if (activeTab === 'recv') {
       const listHtml = inboxItems.length
         ? inboxItems
-            .map(
-              (item) => `
-                <div class="sync-item-card">
-                  <div class="sync-item-info">
-                    <div class="sync-item-title">${escapeHtml(item.title || '未命名笔记')}</div>
-                    <div class="sync-item-meta">${escapeHtml(item.senderLabel || '')}${item.createdAt ? ` · ${formatTime(item.createdAt)}` : ''}</div>
-                  </div>
-                  <button class="btn btn-primary btn-sm" data-pull-item="${escapeHtml(item.itemId)}" type="button">接收</button>
-                </div>
-              `
-            )
+            .map((item) => `<div class="sync-item-card"><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(item.title || '未命名笔记')}</div><div class="sync-item-meta">${escapeHtml(item.senderLabel || '')}${item.createdAt ? ` · ${formatTime(item.createdAt)}` : ''}</div></div><button class="btn btn-primary btn-sm" data-pull-item="${escapeHtml(item.itemId)}" type="button">接收</button></div>`)
             .join('')
         : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:13px;">暂无待接收笔记</div>`;
-      return `
-        <div class="relay-builtin-row">
-          <input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴接收码或配对链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} />
-          <button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button>
-        </div>
-        ${activeSession?.originTab === 'recv' || (activeSession?.kind === 'oneshot_recv' && !activeSession?.originTab) ? renderSessionPanel() : ''}
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>
-          <button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button" ${inboxItems.length ? '' : 'disabled'}>全部接收</button>
-        </div>
-        <div class="sync-list">${listHtml}</div>
-      `;
+      return `<div class="relay-builtin-row"><input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴接收码或配对链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} /><button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button></div>${activeSession?.originTab === 'recv' || (activeSession?.kind === 'oneshot_recv' && !activeSession?.originTab) ? renderSessionPanel() : ''}<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button><button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button" ${inboxItems.length ? '' : 'disabled'}>全部接收</button></div><div class="sync-list">${listHtml}</div>`;
     }
 
     const devHtml = devices.length
       ? devices
-          .map(
-            (d) => `
-              <div class="sync-item-card">
-                <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-                  <span class="note-type-dot type-topology">${icons.ui(isMobilePeer(d) ? 'phone' : 'device', 14)}</span>
-                  <div class="sync-item-info">
-                    <div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div>
-                  </div>
-                </div>
-                <button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button>
-              </div>`
-          )
+          .map((d) => `<div class="sync-item-card"><div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;"><span class="note-type-dot type-topology">${icons.ui(isMobilePeer(d) ? 'phone' : 'device', 14)}</span><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div></div></div><button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button></div>`)
           .join('')
       : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">暂无已配对设备</div>`;
 
     const acceptForm =
       pairSubMode === 'accept'
-        ? `
-          <div class="setting-group">
-            <input id="sync-accept-uri" class="run-input" type="text" placeholder="粘贴配对码或链接" autocomplete="off" />
-            <input id="sync-accept-label" class="run-input" type="text" placeholder="对方设备名称（可选）" autocomplete="off" />
-            <div style="display:flex;justify-content:flex-end;gap:8px;">
-              <button id="btn-sync-accept-cancel" class="btn btn-ghost btn-sm" type="button">取消</button>
-              <button id="btn-sync-accept-go" class="btn btn-primary btn-sm" type="button">连接</button>
-            </div>
-          </div>
-        `
+        ? `<div class="setting-group"><input id="sync-accept-uri" class="run-input" type="text" placeholder="粘贴配对码或链接" autocomplete="off" /><input id="sync-accept-label" class="run-input" type="text" placeholder="对方设备名称（可选）" autocomplete="off" /><div style="display:flex;justify-content:flex-end;gap:8px;"><button id="btn-sync-accept-cancel" class="btn btn-ghost btn-sm" type="button">取消</button><button id="btn-sync-accept-go" class="btn btn-primary btn-sm" type="button">连接</button></div></div>`
         : '';
 
-    return `
-      <div class="sync-list">${devHtml}</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="btn-sync-pair-qr" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>生成二维码</span></button>
-        <button id="btn-sync-pair-sas" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}><span>生成配对码</span></button>
-        <button id="btn-sync-pair-accept" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('plus', 14)}<span>输入配对码</span></button>
-      </div>
-      ${acceptForm}
-      ${activeSession && (activeSession.originTab === 'devices' || (!activeSession.originTab && activeSession.kind !== 'oneshot' && activeSession.kind !== 'oneshot_recv')) ? renderSessionPanel() : ''}
-    `;
+    return `<div class="sync-list">${devHtml}</div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-pair-qr" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>生成二维码</span></button><button id="btn-sync-pair-sas" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}><span>生成配对码</span></button><button id="btn-sync-pair-accept" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('plus', 14)}<span>输入配对码</span></button></div>${acceptForm}${activeSession && (activeSession.originTab === 'devices' || (!activeSession.originTab && activeSession.kind !== 'oneshot' && activeSession.kind !== 'oneshot_recv')) ? renderSessionPanel() : ''}`;
   };
 
   const renderSyncBody = () => {
@@ -450,59 +356,7 @@ async function openSyncModal(initialTab = 'send') {
     const isCustomSaved = syncStatus.relayMode === 'custom';
     const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
 
-    bodyEl.innerHTML = `
-      <div class="relay-bar">
-        <div class="relay-bar-head">
-          <span class="relay-status-chip">
-            <span class="relay-dot ${dotCls}"></span>
-            <span>${escapeHtml(statusLabel)}</span>
-          </span>
-          <div class="relay-bar-controls">
-            <div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式">
-              <button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button>
-              <button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button>
-            </div>
-            <button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button>
-          </div>
-        </div>
-        ${
-          relayChoice === 'custom'
-            ? `
-              <div class="relay-custom-panel">
-                <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" />
-                <input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" />
-                <div style="display:flex;gap:8px;justify-content:flex-end;">
-                  ${
-                    isCustomSaved
-                      ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>`
-                      : ''
-                  }
-                  <button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button>
-                </div>
-                ${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}
-              </div>
-            `
-            : `
-              <div class="relay-builtin-row">
-                <input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" />
-                <button id="btn-sync-save-relay" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存名称</button>
-              </div>
-            `
-        }
-      </div>
-
-      <div style="display:flex;justify-content:center;">
-        <div class="pill-tabs">
-          <button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button>
-          <button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>接收</span></button>
-          <button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button>
-        </div>
-      </div>
-
-      <div style="display:flex;flex-direction:column;gap:12px;">
-        ${renderTabContent()}
-      </div>
-    `;
+    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot ${dotCls}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : `<div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-relay" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存名称</button></div>`}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>接收</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
     $('sync-device-label')?.addEventListener('input', (e) => {
       deviceLabelDraft = e.target.value;
@@ -840,13 +694,7 @@ function toggleHistoryDrawer(force) {
 async function renderHistoryDrawer() {
   if (!state.historyOpen) return;
   if (!state.activeNote) {
-    els.historyDrawer.innerHTML = `
-      <div class="history-head">
-        <span class="history-head-title">历史版本</span>
-        <button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button>
-      </div>
-      <div class="history-body" style="align-items:center;justify-content:center;color:var(--text-muted);font-size:13px;">未选择笔记</div>
-    `;
+    els.historyDrawer.innerHTML = `<div class="history-head"><span class="history-head-title">历史版本</span><button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button></div><div class="history-body" style="align-items:center;justify-content:center;color:var(--text-muted);font-size:13px;">未选择笔记</div>`;
     els.historyDrawer.querySelector('#hist-close')?.addEventListener('click', () => toggleHistoryDrawer(false));
     return;
   }
@@ -870,17 +718,7 @@ async function renderHistoryDrawer() {
       ? `<div class="history-preview-box"><div class="history-preview-text">${escapeHtml(previewText || '（无文本预览）')}</div><button id="hist-restore-btn" class="btn btn-primary btn-sm" style="width:100%;" type="button">恢复此版本</button></div>`
       : '';
 
-    els.historyDrawer.innerHTML = `
-      <div class="history-head">
-        <span class="history-head-title">历史版本</span>
-        <div style="display:flex;align-items:center;gap:4px;">
-          <button id="hist-snap-btn" class="btn btn-soft btn-sm" style="height:26px;padding:0 10px;font-size:12px;" type="button">存为版本</button>
-          <button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button>
-        </div>
-      </div>
-      <div class="history-body">${listHtml}</div>
-      ${previewHtml}
-    `;
+    els.historyDrawer.innerHTML = `<div class="history-head"><span class="history-head-title">历史版本</span><div style="display:flex;align-items:center;gap:4px;"><button id="hist-snap-btn" class="btn btn-soft btn-sm" style="height:26px;padding:0 10px;font-size:12px;" type="button">存为版本</button><button class="icon-btn" id="hist-close">${icons.ui('close', 15)}</button></div></div><div class="history-body">${listHtml}</div>${previewHtml}`;
 
     els.historyDrawer.querySelector('#hist-close')?.addEventListener('click', () => toggleHistoryDrawer(false));
 
@@ -950,6 +788,7 @@ function openQuickCaptureModal() {
           ${icons.ui('zap', 16)}
           <h2 class="modal-title">速记</h2>
           <span id="qc-ocr-pill" class="qc-status-pill hidden">识别中…</span>
+          <button id="qc-crop-btn" class="ocr-rectify-pill hidden" type="button">区域矫正</button>
         </div>
         <button class="icon-btn" id="qc-close">${icons.ui('close', 16)}</button>
       </div>
@@ -1000,6 +839,41 @@ function openQuickCaptureModal() {
       submitCapture();
     }
   });
+  let lastPastedImg = null;
+  const cropBtn = $('qc-crop-btn');
+  cropBtn?.addEventListener('click', () => {
+    if (!lastPastedImg?.dataUrl) return;
+    openPerspectiveCropModal({
+      dataUrl: lastPastedImg.dataUrl,
+      canReplaceAsset: false,
+      onNotify: notify,
+      onConfirm: async ({ dataUrl: warpedUrl }) => {
+        const ocrPill = $('qc-ocr-pill');
+        ocrPill?.classList.remove('hidden');
+        try {
+          const res = await api.ocr_recognize_data_url(warpedUrl, null, false, 'text');
+          if (res.ok && res.text) {
+            const s = lastPastedImg.start;
+            const e = lastPastedImg.end;
+            if (typeof s === 'number' && typeof e === 'number' && textEl.value.slice(s, e) === lastPastedImg.inserted) {
+              textEl.value = textEl.value.slice(0, s) + res.text + textEl.value.slice(e);
+              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: s, end: s + res.text.length, inserted: res.text };
+              textEl.selectionStart = textEl.selectionEnd = lastPastedImg.end;
+            } else {
+              const cur = textEl.selectionStart ?? textEl.value.length;
+              textEl.value = textEl.value.slice(0, cur) + res.text + textEl.value.slice(cur);
+              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: cur, end: cur + res.text.length, inserted: res.text };
+            }
+          } else {
+            notify(res.error || '未识别到文字', 'warn');
+          }
+        } finally {
+          ocrPill?.classList.add('hidden');
+        }
+      },
+    });
+  });
+
   textEl.addEventListener('paste', async (e) => {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -1024,11 +898,18 @@ function openQuickCaptureModal() {
             reader.readAsDataURL(file);
           });
           const res = await api.ocr_recognize_data_url(dataUrl, null, false, isPdf ? 'markdown' : 'text');
+          if (!isPdf) {
+            lastPastedImg = { dataUrl, start: null, end: null, inserted: '' };
+            cropBtn?.classList.remove('hidden');
+          }
           if (res.ok && res.text) {
             const start = textEl.selectionStart ?? textEl.value.length;
             const end = textEl.selectionEnd ?? textEl.value.length;
             textEl.value = textEl.value.slice(0, start) + res.text + textEl.value.slice(end);
             textEl.selectionStart = textEl.selectionEnd = start + res.text.length;
+            if (!isPdf) {
+              lastPastedImg = { dataUrl, start, end: start + res.text.length, inserted: res.text };
+            }
           } else {
             notify(res.error || '未识别到文字', 'warn');
           }
@@ -1443,7 +1324,6 @@ function initSidebarDragAndShare() {
     drag = null;
   };
 
-  // 拖拽准备态及拖拽进行中全局拦截原生选区与原生拖拽（捕获阶段，绝不遗漏）
   document.addEventListener(
     'selectstart',
     (e) => {
@@ -1470,7 +1350,6 @@ function initSidebarDragAndShare() {
     const item = state.notes.find((n) => n.id === noteId);
     if (!item) return;
 
-    // 关键：在按下瞬间阻止浏览器原生 mousedown / SelectionController 划词选区启动，并清空残留选区
     e.preventDefault();
     clearWindowSelection();
     document.body.classList.add('is-note-pointerdown');
@@ -1498,7 +1377,6 @@ function initSidebarDragAndShare() {
       if (dist <= 6) return;
       drag.active = true;
       document.body.classList.add('is-dragging-note');
-      // 清除此前停留在编辑器/标题框的焦点与残留文本选区
       const activeEl = document.activeElement;
       if (activeEl && activeEl !== document.body && typeof activeEl.blur === 'function') {
         activeEl.blur();
@@ -1522,7 +1400,6 @@ function initSidebarDragAndShare() {
 
     clearWindowSelection();
 
-    // 1. 先检测右侧分享感应舱落点，再据此避让定位拖拽浮卡（绝不遮挡分享感应舱）
     let matchedTarget = null;
     const targetCards = els.shareDock.querySelectorAll('.share-target-card');
     targetCards.forEach((tc) => {
@@ -1564,7 +1441,6 @@ function initSidebarDragAndShare() {
       return;
     }
 
-    // 2. 检测左侧栏同分区排位落点
     const listRect = els.noteList.getBoundingClientRect();
     const inSidebar =
       e.clientX >= listRect.left - 12 &&
@@ -1640,7 +1516,6 @@ function initSidebarDragAndShare() {
     if (e.key === 'Escape' && drag) cleanupDrag();
   });
 
-  // 支持拖入本地 .md 文件至左侧栏直接导入加密笔记
   const sidebarEl = document.querySelector('.sidebar');
   if (sidebarEl) {
     let mdDragDepth = 0;
