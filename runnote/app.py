@@ -158,9 +158,10 @@ def _bring_window_to_front(window) -> None:
 def run_self_test() -> int:
     """Headless startup & packaging self-test (imports, vault crypto roundtrip, synctool probe)."""
     import cryptography  # noqa: F401
+    import pypdfium2 as pdfium  # noqa: F401
     import webview  # noqa: F401
 
-    from . import lan_scan, ocr_client, qr_codec, tray  # noqa: F401
+    from . import lan_scan, ocr_client, pdf_tools, qr_codec, tray  # noqa: F401
     from .sync_engine import SyncEngine
 
     if sys.platform == "darwin":
