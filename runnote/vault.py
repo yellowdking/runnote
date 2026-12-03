@@ -21,76 +21,23 @@ from typing import Any
 
 from . import __version__
 from .crypto import (
-    DEFAULT_KDF_PARAMS,
-    FORMAT_VERSION,
-    KIND_ASSET,
-    KIND_CONFIG,
-    KIND_INDEX,
-    KIND_NOTE,
-    VaultAuthError,
-    VaultCorruptionError,
-    atomic_write_bytes,
-    atomic_write_json,
-    b64d,
-    b64e,
-    decrypt_envelope,
-    decrypt_json,
-    derive_kek,
-    derive_kek_from_params,
-    encrypt_envelope,
-    encrypt_json,
-    generate_dek,
-    generate_salt,
-    unwrap_dek,
-    wrap_dek,
-    zero_bytearray,
+    DEFAULT_KDF_PARAMS, FORMAT_VERSION, KIND_ASSET, KIND_CONFIG, KIND_INDEX, KIND_NOTE,
+    VaultAuthError, VaultCorruptionError, atomic_write_bytes, atomic_write_json, b64d, b64e,
+    decrypt_envelope, decrypt_json, derive_kek, derive_kek_from_params, encrypt_envelope,
+    encrypt_json, generate_dek, generate_salt, unwrap_dek, wrap_dek, zero_bytearray,
 )
-from .templates import (
-    DEFAULT_NOTEBOOKS,
-    default_content_for_type,
-    get_seed_templates,
-    get_template_by_id,
-)
+from .templates import DEFAULT_NOTEBOOKS, default_content_for_type, get_seed_templates, get_template_by_id
 from .vault_codec import (
-    ASSET_HEX_RE,
-    DEFAULT_OCR_PORT,
-    KIND_HISTORY,
-    KIND_SYNC_STATE,
-    SAFE_ID_RE,
-    SORT_REBALANCE_EPS,
-    SORT_STEP,
-    TAG_RE,
-    VALID_NOTE_TYPES,
-    WS_RE,
-    _collect_asset_hashes,
-    _content_fingerprint,
-    _inline_html_to_md,
-    _normalize_sync_meta,
-    _parse_host_port_fallback,
-    _strip_html,
-    canonical_json_str,
-    compute_note_content_hash,
-    default_config,
-    default_sync_meta,
-    export_vault_archive,
-    extract_search_and_excerpt,
-    html_to_markdown,
-    list_note_history_files,
-    make_index_entry,
-    markdown_to_html,
-    normalize_ocr_host_port,
-    prune_orphan_asset_files,
-    public_summary,
-    rank_note_search_results,
-    read_encrypted_asset_file,
-    read_note_history_file,
-    resolve_app_dir,
-    resolve_data_dir,
-    save_encrypted_asset_file,
-    summarize_sync_meta,
-    utc_now_iso,
-    validate_and_stage_restore_archive,
-    write_note_history_file,
+    ASSET_HEX_RE, DEFAULT_OCR_PORT, KIND_HISTORY, KIND_SYNC_STATE, SAFE_ID_RE,
+    SORT_REBALANCE_EPS, SORT_STEP, TAG_RE, VALID_NOTE_TYPES, WS_RE, _collect_asset_hashes,
+    _content_fingerprint, _inline_html_to_md, _normalize_sync_meta, _parse_host_port_fallback,
+    _strip_html, apply_incoming_sync_note_in_vault, canonical_json_str, compute_note_content_hash,
+    default_config, default_sync_meta, empty_all_trash_in_vault, export_vault_archive, extract_search_and_excerpt, html_to_markdown,
+    list_note_history_files, make_index_entry, markdown_to_html, max_peer_sync_epoch_in_vault,
+    mutate_peer_meta_in_vault, normalize_ocr_host_port, prune_orphan_asset_files, public_summary,
+    purge_expired_trash_in_vault, rank_note_search_results, read_encrypted_asset_file,
+    read_note_history_file, resolve_app_dir, resolve_data_dir, save_encrypted_asset_file,
+    summarize_sync_meta, utc_now_iso, validate_and_stage_restore_archive, write_note_history_file,
 )
 
 HISTORY_MIN_INTERVAL_SEC = 120.0
@@ -145,6 +92,7 @@ class VaultManager:
         self._config: dict[str, Any] = default_config()
         self._index: dict[str, dict[str, Any]] = {}
         self._last_snapshot_meta: dict[str, tuple[float, str]] = {}
+        self._last_trash_purge_mono: float = 0.0
 
     def _migrate_legacy_data_dir(self) -> None:
         """Seamlessly migrate legacy sibling RunNoteData -> RunNoteConfig on upgrade."""
@@ -445,6 +393,7 @@ class VaultManager:
             self._rebuild_index_from_notes()
         elif self._ensure_index_sort_orders():
             self._persist_index()
+        self.purge_expired_trash(30)
 
         return {
             "status": self.status(),
@@ -486,6 +435,7 @@ class VaultManager:
         self._index = {}
         self._config = default_config()
         self._last_snapshot_meta = {}
+        self._last_trash_purge_mono = 0.0
         return self.status()
 
     @_synchronized
@@ -497,6 +447,7 @@ class VaultManager:
         self._config = default_config()
         self._manifest = None
         self._last_snapshot_meta = {}
+        self._last_trash_purge_mono = 0.0
 
     @_synchronized
     def set_or_change_password(self, current_password: str, new_password: str) -> dict[str, Any]:
@@ -784,6 +735,8 @@ class VaultManager:
         self._require_unlocked()
         flt = filters or {}
         want_trashed = bool(flt.get("trashed", False))
+        if want_trashed or (time.monotonic() - self._last_trash_purge_mono) >= 21600.0:
+            self.purge_expired_trash(30)
         want_type = flt.get("type")
         want_notebook = flt.get("notebookId")
         want_tag = flt.get("tag")
@@ -840,6 +793,7 @@ class VaultManager:
         if sort_order is None:
             sort_order = self._next_top_sort_order(pinned=pinned)
 
+        is_trashed = bool(payload.get("trashed", False))
         note: dict[str, Any] = {
             "schemaVersion": 2,
             "id": note_id,
@@ -849,7 +803,7 @@ class VaultManager:
             "tags": [str(t).strip() for t in (payload.get("tags") or []) if str(t).strip()],
             "pinned": pinned,
             "favorite": bool(payload.get("favorite", False)),
-            "trashed": False,
+            "trashed": is_trashed,
             "createdAt": payload.get("createdAt") or now,
             "updatedAt": payload.get("updatedAt") or now,
             "sortOrder": float(sort_order),
@@ -857,6 +811,8 @@ class VaultManager:
             if payload.get("content") is not None
             else default_content_for_type(ntype),
         }
+        if is_trashed:
+            note["trashedAt"] = str(payload.get("trashedAt") or now)
         if payload.get("conflictOf"):
             note["conflictOf"] = str(payload["conflictOf"])
         note["syncMeta"] = _normalize_sync_meta(payload.get("syncMeta"), note)
@@ -1102,6 +1058,7 @@ class VaultManager:
         if sort_order is None:
             sort_order = self._next_top_sort_order(pinned=new_pinned)
 
+        is_trashed = bool(note.get("trashed", existing_meta.get("trashed", False)))
         clean_note: dict[str, Any] = {
             "schemaVersion": 2,
             "id": note_id,
@@ -1111,12 +1068,16 @@ class VaultManager:
             "tags": [str(t).strip() for t in (note.get("tags") or []) if str(t).strip()],
             "pinned": new_pinned,
             "favorite": bool(note.get("favorite", existing_meta.get("favorite", False))),
-            "trashed": bool(note.get("trashed", existing_meta.get("trashed", False))),
+            "trashed": is_trashed,
             "createdAt": note.get("createdAt") or existing_meta.get("createdAt") or now,
             "updatedAt": now,
             "sortOrder": float(sort_order),
             "content": note.get("content") if note.get("content") is not None else default_content_for_type(ntype),
         }
+        if is_trashed:
+            clean_note["trashedAt"] = str(
+                note.get("trashedAt") or (existing_disk or {}).get("trashedAt") or existing_meta.get("trashedAt") or now
+            )
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
 
@@ -1235,224 +1196,18 @@ class VaultManager:
         incoming_meta: dict[str, Any] | None = None,
         snapshot_cb: Any = None,
     ) -> dict[str, Any]:
-        """Deterministic 3-way merge for cross-platform Windows <-> Android note sync."""
+        """Deterministic 3-way merge for cross-platform note sync."""
         dek = self._require_unlocked()
-        meta = incoming_meta or {}
-        inc = copy.deepcopy(incoming_note)
-        ntype = inc.get("type", "text")
-        if ntype not in VALID_NOTE_TYPES:
-            ntype = "text"
-        inc["type"] = ntype
-
-        if ntype == "text":
-            content = inc.get("content") if isinstance(inc.get("content"), dict) else {}
-            if not content.get("html") and content.get("markdown"):
-                content["html"] = markdown_to_html(str(content["markdown"]))
-            if "embeds" not in content:
-                content["embeds"] = []
-            inc["content"] = content
-
-        inc_norm_hash = compute_note_content_hash(inc)
-        inc_hash = str(meta.get("contentHash") or "") or inc_norm_hash
-        inc_base = str(meta.get("baseHash") or "")
-        inc_rev = max(1, int(meta.get("rev") or (inc.get("syncMeta") or {}).get("rev") or 1))
-        inc_ocr_text = str(meta.get("ocrText") or inc.get("ocrText") or "").strip()
-        inc_ocr_aids = [
-            str(a).strip().lower()
-            for a in (meta.get("ocrAssetIds") or (inc.get("syncMeta") or {}).get("ocrAssetIds") or [])
-            if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
-        ]
-
-        peer_key = (sender_id or "").strip() or f"peer:{sender_label or 'unknown'}"
-        note_id = str(inc.get("id") or "").strip()
-        if not note_id or not SAFE_ID_RE.match(note_id):
-            note_id = str(uuid.uuid4())
-            inc["id"] = note_id
-
-        exists_locally = self._note_path(note_id).is_file()
-
-        if not exists_locally:
-            inc["ocrText"] = inc_ocr_text
-            created = self._create_note_internal(inc, persist_index=False)
-            saved_hash = compute_note_content_hash(created)
-            peer_record = {
-                "label": sender_label or "已配对设备",
-                "platform": sender_platform or "",
-                "lastSyncedRev": inc_rev,
-                "lastSyncedHash": saved_hash,
-                "peerLastHash": inc_hash,
-                "lastSyncedAt": utc_now_iso(),
-                "autoPush": False,
-            }
-            created["syncMeta"] = {
-                "rev": inc_rev,
-                "contentHash": saved_hash,
-                "baseHash": saved_hash,
-                "lastModifiedBy": peer_key,
-                "ocrAssetIds": list(dict.fromkeys(inc_ocr_aids)),
-                "peers": {peer_key: peer_record},
-            }
-            atomic_write_bytes(self._note_path(note_id), encrypt_json(created, dek, kind=KIND_NOTE, file_id=note_id))
-            self._index[note_id] = make_index_entry(created, prev_ocr_text=inc_ocr_text)
-            self._persist_index()
-            return {
-                "action": "created",
-                "note": created,
-                "summary": public_summary(self._index[created["id"]]),
-            }
-
-        local_note = self.get_note(note_id)
-        local_sync = _normalize_sync_meta(local_note.get("syncMeta"), local_note)
-        local_hash = compute_note_content_hash(local_note)
-        prev_peer = local_sync["peers"].get(peer_key) or {}
-        last_synced_hash = str(prev_peer.get("lastSyncedHash") or local_sync.get("baseHash") or "")
-        peer_last_hash = str(prev_peer.get("peerLastHash") or "")
-
-        if (
-            inc_hash == local_hash
-            or inc_norm_hash == local_hash
-            or (peer_last_hash and inc_hash == peer_last_hash and local_hash == last_synced_hash)
-        ):
-            merged_aids = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
-            local_sync["ocrAssetIds"] = merged_aids
-            local_note["syncMeta"] = local_sync
-            atomic_write_bytes(self._note_path(note_id), encrypt_json(local_note, dek, kind=KIND_NOTE, file_id=note_id))
-            if inc_ocr_text:
-                self.update_note_ocr_text(note_id, inc_ocr_text, append=True)
-            summary = self.record_note_synced(
-                note_id,
-                peer_key,
-                sender_label,
-                sender_platform,
-                synced_hash=local_hash,
-                peer_last_hash=inc_hash,
-                synced_rev=max(local_sync["rev"], inc_rev),
-            )
-            return {"action": "unchanged", "note": self.get_note(note_id), "summary": summary}
-
-        local_clean_since_sync = bool(last_synced_hash and local_hash == last_synced_hash)
-        known_clean_bases = {h for h in (local_hash, last_synced_hash, peer_last_hash) if h}
-        incoming_extends_local = bool(
-            inc_base and (inc_base == local_hash or (local_clean_since_sync and inc_base in known_clean_bases))
+        return apply_incoming_sync_note_in_vault(
+            self,
+            dek,
+            incoming_note,
+            sender_id=sender_id,
+            sender_label=sender_label,
+            sender_platform=sender_platform,
+            incoming_meta=incoming_meta,
+            snapshot_cb=snapshot_cb,
         )
-        is_fast_forward = incoming_extends_local or local_clean_since_sync or (not inc_base and not last_synced_hash)
-
-        if is_fast_forward:
-            if snapshot_cb is not None:
-                snapshot_cb(note_id, label="同步前")
-            else:
-                self._write_history_snapshot(local_note, label="同步前", auto=True)
-            merged_note = copy.deepcopy(local_note)
-            merged_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
-            merged_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
-            merged_note["content"] = copy.deepcopy(inc.get("content"))
-            merged_note["updatedAt"] = inc.get("updatedAt") or utc_now_iso()
-            saved_hash = compute_note_content_hash(merged_note)
-            merged_sync = copy.deepcopy(local_sync)
-            merged_sync["rev"] = max(local_sync["rev"], inc_rev)
-            merged_sync["contentHash"] = saved_hash
-            merged_sync["baseHash"] = saved_hash
-            merged_sync["lastModifiedBy"] = peer_key
-            merged_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
-            merged_note["syncMeta"] = merged_sync
-
-            atomic_write_bytes(self._note_path(note_id), encrypt_json(merged_note, dek, kind=KIND_NOTE, file_id=note_id))
-            prev_ocr = str((self._index.get(note_id) or {}).get("ocrText", ""))
-            self._index[note_id] = make_index_entry(merged_note, prev_ocr_text=inc_ocr_text or prev_ocr)
-            self._persist_index()
-            summary = self.record_note_synced(
-                note_id,
-                peer_key,
-                sender_label,
-                sender_platform,
-                synced_hash=saved_hash,
-                peer_last_hash=inc_hash,
-                synced_rev=merged_sync["rev"],
-            )
-            return {"action": "updated", "note": self.get_note(note_id), "summary": summary}
-
-        if snapshot_cb is not None:
-            snapshot_cb(note_id, label="冲突前")
-        else:
-            self._write_history_snapshot(local_note, label="冲突前", auto=True)
-        local_ts = str(local_note.get("updatedAt") or "")
-        inc_ts = str(inc.get("updatedAt") or "")
-        incoming_wins_main = inc_ts >= local_ts
-
-        if incoming_wins_main:
-            copy_payload = {
-                "type": local_note["type"],
-                "title": f"{local_note.get('title', '未命名笔记')}（冲突副本）",
-                "notebookId": local_note.get("notebookId"),
-                "tags": list(local_note.get("tags") or []),
-                "pinned": False,
-                "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
-                "content": copy.deepcopy(local_note.get("content")),
-                "conflictOf": note_id,
-                "ocrText": str((self._index.get(note_id) or {}).get("ocrText", "")),
-            }
-            _, conflict_summary = self.create_note(copy_payload)
-
-            main_note = copy.deepcopy(local_note)
-            main_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
-            main_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
-            main_note["content"] = copy.deepcopy(inc.get("content"))
-            main_note["updatedAt"] = inc_ts or utc_now_iso()
-            saved_hash = compute_note_content_hash(main_note)
-            main_sync = copy.deepcopy(local_sync)
-            main_sync["rev"] = max(local_sync["rev"], inc_rev) + 1
-            main_sync["contentHash"] = saved_hash
-            main_sync["baseHash"] = saved_hash
-            main_sync["lastModifiedBy"] = peer_key
-            main_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
-            main_note["syncMeta"] = main_sync
-
-            atomic_write_bytes(self._note_path(note_id), encrypt_json(main_note, dek, kind=KIND_NOTE, file_id=note_id))
-            self._index[note_id] = make_index_entry(main_note, prev_ocr_text=inc_ocr_text)
-            self._persist_index()
-            main_summary = self.record_note_synced(
-                note_id,
-                peer_key,
-                sender_label,
-                sender_platform,
-                synced_hash=saved_hash,
-                peer_last_hash=inc_hash,
-                synced_rev=main_sync["rev"],
-            )
-            return {
-                "action": "conflict",
-                "note": self.get_note(note_id),
-                "summary": main_summary,
-                "conflictCopy": conflict_summary,
-            }
-
-        copy_payload = {
-            "type": inc["type"],
-            "title": f"{(inc.get('title') or local_note.get('title', '未命名笔记')).strip()}（冲突副本）",
-            "notebookId": local_note.get("notebookId"),
-            "tags": [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()],
-            "pinned": False,
-            "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
-            "content": copy.deepcopy(inc.get("content")),
-            "conflictOf": note_id,
-            "ocrText": inc_ocr_text,
-        }
-        _, conflict_summary = self.create_note(copy_payload)
-        main_summary = self.record_note_synced(
-            note_id,
-            peer_key,
-            sender_label,
-            sender_platform,
-            synced_hash=inc_hash,
-            peer_last_hash=inc_hash,
-            synced_rev=inc_rev,
-        )
-        return {
-            "action": "conflict",
-            "note": self.get_note(note_id),
-            "summary": main_summary,
-            "conflictCopy": conflict_summary,
-        }
 
     def get_note_ocr_text(self, note_id: str) -> str:
         self._require_unlocked()
@@ -1508,6 +1263,7 @@ class VaultManager:
         else:
             note = self.get_note(note_id)
             note["trashed"] = True
+            note["trashedAt"] = utc_now_iso()
             note["pinned"] = False
             self.save_note(note, skip_auto_history=True)
 
@@ -1516,8 +1272,50 @@ class VaultManager:
         self._require_unlocked()
         note = self.get_note(note_id)
         note["trashed"] = False
+        note.pop("trashedAt", None)
         _, summary = self.save_note(note, skip_auto_history=True)
         return summary
+
+    @_synchronized
+    def purge_expired_trash(self, retention_days: int = 30, *, now_sec: float | None = None) -> int:
+        dek = self._require_unlocked()
+        purged, index_dirty = purge_expired_trash_in_vault(self, dek, retention_days=retention_days, now_sec=now_sec)
+        self._last_trash_purge_mono = time.monotonic()
+        if index_dirty:
+            self._persist_index()
+        if purged > 0:
+            self.prune_orphan_assets()
+        return purged
+
+    @_synchronized
+    def empty_trash(self) -> int:
+        self._require_unlocked()
+        removed = empty_all_trash_in_vault(self)
+        if removed > 0:
+            self._persist_index()
+            self.prune_orphan_assets()
+        return removed
+
+    @_synchronized
+    def update_peer_label(self, peer_id: str, new_label: str) -> int:
+        dek = self._require_unlocked()
+        n = mutate_peer_meta_in_vault(self, dek, peer_id, new_label=new_label)
+        if n > 0:
+            self._persist_index()
+        return n
+
+    @_synchronized
+    def clear_peer_autopush(self, peer_id: str) -> int:
+        dek = self._require_unlocked()
+        n = mutate_peer_meta_in_vault(self, dek, peer_id, clear_autopush=True)
+        if n > 0:
+            self._persist_index()
+        return n
+
+    @_synchronized
+    def max_peer_sync_ts(self, peer_id: str) -> int:
+        self._require_unlocked()
+        return max_peer_sync_epoch_in_vault(self, peer_id)
 
     def duplicate_note(self, note_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         src = self.get_note(note_id)
