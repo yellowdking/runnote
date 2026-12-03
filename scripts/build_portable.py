@@ -45,6 +45,8 @@ EXCLUDED_STDLIB_MODULES = [
     "sqlite3",
     "xmlrpc",
     "test",
+    "PIL",
+    "numpy",
 ]
 
 
@@ -54,7 +56,7 @@ def read_app_version() -> str:
         val = ver_file.read_text(encoding="utf-8").strip().lstrip("v")
         if val:
             return val
-    return "1.4.1"
+    return "2.0.0"
 
 
 def resolve_synctool_target(
@@ -437,6 +439,10 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         *exclude_flags,
         "--collect-all",
         "webview",
+        "--collect-all",
+        "pypdfium2_raw",
+        "--collect-all",
+        "pypdfium2",
         "--hidden-import",
         "AppKit",
         "--hidden-import",
@@ -461,6 +467,8 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         "runnote.vault_codec",
         "--hidden-import",
         "runnote.ocr_client",
+        "--hidden-import",
+        "runnote.pdf_tools",
         str(entry_script),
     ]
     print("Running:", " ".join(cmd))
@@ -489,7 +497,7 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
     subprocess.run(["xattr", "-cr", str(app_bundle)], check=False)
     for dirpath, _dirnames, filenames in os.walk(app_bundle / "Contents"):
         for fn in filenames:
-            if fn == "synctool":
+            if fn == "synctool" or fn.endswith(".dylib") or fn.endswith(".so"):
                 p = Path(dirpath) / fn
                 if not p.is_symlink():
                     subprocess.run(["codesign", "--force", "--sign", "-", str(p)], check=True)
@@ -619,6 +627,10 @@ def build() -> int:
         *exclude_flags,
         "--collect-all",
         "webview",
+        "--collect-all",
+        "pypdfium2_raw",
+        "--collect-all",
+        "pypdfium2",
         *win_collect_flags,
         "--hidden-import",
         "cryptography.hazmat.primitives.kdf.argon2",
@@ -636,6 +648,8 @@ def build() -> int:
         "runnote.vault_codec",
         "--hidden-import",
         "runnote.ocr_client",
+        "--hidden-import",
+        "runnote.pdf_tools",
         str(entry_script),
     ]
     print("Running:", " ".join(cmd))
