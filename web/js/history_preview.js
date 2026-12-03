@@ -296,6 +296,12 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
 }
 
 export function toggleHistoryDrawer(force) {
+  if (!state?.activeNote) {
+    if (state) state.historyOpen = false;
+    els?.btnToggleHistory?.classList.remove('active');
+    els?.historyDrawer?.classList.add('hidden');
+    return;
+  }
   const next = typeof force === 'boolean' ? force : !state.historyOpen;
   state.historyOpen = next;
   els.btnToggleHistory.classList.toggle('active', next);
