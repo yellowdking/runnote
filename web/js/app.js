@@ -2,6 +2,7 @@ import api, { clearAssetCache } from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import {
   bindOcrSettingsControls,
+  bindSettingsSyncRelayControls,
   normalizeOcrConfig,
   renderOcrSettingGroupHtml,
 } from './ocr_settings.js';
@@ -66,6 +67,8 @@ const state = {
   idleInterval: null,
   idleBound: false,
   openSeq: 0,
+  confirmEmptyTrash: false,
+  confirmEmptyTimer: null,
 };
 
 /* ---------- DOM 引用 ---------- */
@@ -393,19 +396,32 @@ function renderNavSection() {
 }
 
 function renderNoteList() {
+  const isTrashView = state.filterView === 'trash';
+  const trashBannerHtml = isTrashView
+    ? `<div class="trash-banner"><span>30 天后自动清除</span>${
+        state.notes.length
+          ? `<button id="btn-empty-trash" class="btn ${state.confirmEmptyTrash ? 'btn-danger' : 'btn-soft'} btn-sm" type="button">${
+              state.confirmEmptyTrash ? '确定清空' : '清空回收站'
+            }</button>`
+          : ''
+      }</div>`
+    : '';
+
   if (!state.notes.length) {
-    els.noteList.innerHTML = `
+    els.noteList.innerHTML = `${trashBannerHtml}
       <div class="empty-state" style="padding:36px 14px;">
         <div style="font-size:12.5px;color:var(--text-muted);">${
-          state.filterView === 'trash' ? '回收站空空如也' : '暂无符合条件的笔记'
+          isTrashView ? '回收站空空如也' : '暂无符合条件的笔记'
         }</div>
       </div>
     `;
     return;
   }
 
-  els.noteList.innerHTML = state.notes
-    .map((n) => {
+  els.noteList.innerHTML =
+    trashBannerHtml +
+    state.notes
+      .map((n) => {
       const isActive = state.activeNote?.id === n.id;
       const tagsHtml = (n.tags || [])
         .slice(0, 2)
@@ -1145,167 +1161,14 @@ function openSettingsModal(focusPassword = false) {
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
   bindEyeToggles(backdrop);
 
-  // 设置页「同步中继」模式选择（官方默认 / 自定义中继）+ 自建中转命令说明
-  const setRelayBox = $('set-sync-relay-box');
-  let setRelayStatus = {
-    available: true,
-    configured: true,
-    relayMode: 'builtin',
-    hasBuiltinRelay: true,
-    deviceLabel: DEFAULT_DEVICE_LABEL,
-    statusText: '官方默认中继',
-  };
-  let setRelayChoice = 'builtin';
-  let setRelayPingText = '';
-  let setRelayPingOk = null;
-  let setRelayUriDraft = '';
-  let setRelayLabelDraft = DEFAULT_DEVICE_LABEL;
-
-  const renderSetRelayBox = () => {
-    if (!setRelayBox) return;
-    const isCustomSaved = setRelayStatus.relayMode === 'custom';
-    const dotCls = !setRelayStatus.available
-      ? 'err'
-      : setRelayPingOk === true
-      ? 'ok'
-      : setRelayPingOk === false
-      ? 'err'
-      : 'ok';
-    const statusLabel = !setRelayStatus.available
-      ? '未检测到同步组件'
-      : setRelayPingText
-      ? setRelayPingText
-      : setRelayStatus.statusText || (isCustomSaved ? '自定义中继' : '官方默认中继');
-
-    setRelayBox.innerHTML = `
-      <div class="relay-bar-head">
-        <span class="relay-status-chip">
-          <span class="relay-dot ${dotCls}"></span>
-          <span>同步中继：${escapeHtml(statusLabel)}</span>
-        </span>
-        <div class="relay-bar-controls">
-          <div class="pill-tabs pill-tabs-sm">
-            <button id="btn-set-relay-builtin" class="pill-tab${setRelayChoice === 'builtin' ? ' active' : ''}" type="button" ${setRelayStatus.available ? '' : 'disabled'}>官方默认</button>
-            <button id="btn-set-relay-custom" class="pill-tab${setRelayChoice === 'custom' ? ' active' : ''}" type="button" ${setRelayStatus.available ? '' : 'disabled'}>自定义中继</button>
-          </div>
-          <button id="btn-set-relay-ping" class="btn btn-soft btn-sm" type="button" ${setRelayStatus.available ? '' : 'disabled'}>测试</button>
-        </div>
-      </div>
-      ${
-        setRelayChoice === 'custom'
-          ? `
-            <div class="relay-custom-panel">
-              <input id="set-relay-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(setRelayLabelDraft || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL)}" autocomplete="off" />
-              <input id="set-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(setRelayUriDraft)}" autocomplete="off" />
-              <div style="display:flex;gap:8px;justify-content:flex-end;">
-                ${isCustomSaved ? `<button id="btn-set-relay-reset" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}
-                <button id="btn-set-relay-save" class="btn btn-primary btn-sm" type="button">保存</button>
-              </div>
-              ${renderRelayDeployGuideHtml('btn-set-copy-cmd')}
-            </div>
-          `
-          : ''
-      }
-    `;
-
-    $('set-relay-label')?.addEventListener('input', (e) => {
-      setRelayLabelDraft = e.target.value;
-    });
-    $('set-relay-uri')?.addEventListener('input', (e) => {
-      setRelayUriDraft = e.target.value;
-    });
-    $('btn-set-copy-cmd')?.addEventListener('click', () => {
-      copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
-    });
-
-    $('btn-set-relay-builtin')?.addEventListener('click', async () => {
-      setRelayChoice = 'builtin';
-      if (setRelayStatus.relayMode === 'custom') {
-        const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
-        const res = await api.sync_use_default_relay(lbl);
-        if (!res.ok) return notify(res.error || '切换失败', 'error');
-        setRelayPingText = '';
-        setRelayPingOk = null;
-        const st = await api.sync_get_status();
-        if (st.ok) {
-          setRelayStatus = st;
-          setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
-        }
-        notify('已切换为官方默认中继', 'info');
-      }
-      renderSetRelayBox();
-    });
-
-    $('btn-set-relay-custom')?.addEventListener('click', () => {
-      setRelayChoice = 'custom';
-      renderSetRelayBox();
-    });
-
-    $('btn-set-relay-ping')?.addEventListener('click', async () => {
-      setRelayPingText = '测试中…';
-      setRelayPingOk = null;
-      renderSetRelayBox();
-      const res = await api.sync_ping();
-      if (res.ok) {
-        setRelayPingOk = true;
-        setRelayPingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
-      } else {
-        setRelayPingOk = false;
-        setRelayPingText = res.error || '连接失败';
-      }
-      renderSetRelayBox();
-    });
-
-    $('btn-set-relay-reset')?.addEventListener('click', async () => {
-      const lbl = $('set-relay-label')?.value.trim() || setRelayStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
-      const res = await api.sync_use_default_relay(lbl);
-      if (!res.ok) return notify(res.error || '恢复失败', 'error');
-      setRelayPingText = '';
-      setRelayPingOk = null;
-      setRelayChoice = 'builtin';
-      const st = await api.sync_get_status();
-      if (st.ok) {
-        setRelayStatus = st;
-        setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
-      }
-      notify('已切换为官方默认中继', 'info');
-      renderSetRelayBox();
-    });
-
-    $('btn-set-relay-save')?.addEventListener('click', async () => {
-      const uri = $('set-relay-uri')?.value.trim() || '';
-      const lbl = $('set-relay-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
-      if (!uri && setRelayStatus.relayMode !== 'custom') {
-        return notify('请粘贴 synctool://relay 中继链接', 'warn');
-      }
-      if (uri && !/synctool:\/\/relay/i.test(uri)) {
-        return notify('中继链接需包含 synctool://relay', 'warn');
-      }
-      const res = await api.sync_configure_relay(uri, lbl);
-      if (!res.ok) return notify(res.error || '保存失败', 'error');
-      setRelayPingText = '';
-      setRelayPingOk = null;
-      setRelayUriDraft = '';
-      const st = await api.sync_get_status();
-      if (st.ok) {
-        setRelayStatus = st;
-        setRelayLabelDraft = st.deviceLabel || lbl;
-        setRelayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
-      }
-      notify(uri ? '已切换自定义中继' : '已保存', 'info');
-      renderSetRelayBox();
-    });
-  };
-
-  renderSetRelayBox();
-  api.sync_get_status().then((st) => {
-    if (!st?.ok) return;
-    setRelayStatus = st;
-    setRelayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
-    setRelayLabelDraft = st.deviceLabel || DEFAULT_DEVICE_LABEL;
-    renderSetRelayBox();
+  bindSettingsSyncRelayControls({
+    $,
+    escapeHtml,
+    notify,
+    defaultDeviceLabel: DEFAULT_DEVICE_LABEL,
+    renderRelayDeployGuideHtml,
+    relayDeployCmd: RELAY_DEPLOY_CMD,
   });
-
   bindOcrSettingsControls({ $, state, escapeHtml, notify });
 
   idleSelect.addEventListener('change', async () => {
@@ -1521,7 +1384,7 @@ function initStaticUI() {
   els.btnNoteDup.innerHTML = icons.ui('duplicate', 15);
   els.btnNoteTrash.innerHTML = icons.ui('trash', 15);
 
-  els.btnOpenSync.addEventListener('click', () => openSyncModal(state.inboxCount > 0 ? 'recv' : 'send'));
+  els.btnOpenSync.addEventListener('click', () => openSyncModal(state.inboxCount > 0 ? 'recv' : ''));
   els.btnToggleHistory.addEventListener('click', () => toggleHistoryDrawer());
 
   els.btnNotePushSync.addEventListener('click', async () => {
@@ -1614,6 +1477,11 @@ function initStaticUI() {
     }
     state.filterView = chip.dataset.view;
     state.filterNotebookId = chip.dataset.nb || null;
+    state.confirmEmptyTrash = false;
+    if (state.confirmEmptyTimer) {
+      clearTimeout(state.confirmEmptyTimer);
+      state.confirmEmptyTimer = null;
+    }
     renderNavSection();
     refreshNoteList();
   });
@@ -1621,6 +1489,39 @@ function initStaticUI() {
   // 笔记列表点击与快捷操作
   els.noteList.addEventListener('click', async (e) => {
     if (Date.now() - state.justDraggedTs < 240) return;
+    const emptyBtn = e.target.closest('#btn-empty-trash');
+    if (emptyBtn) {
+      e.stopPropagation();
+      if (!state.confirmEmptyTrash) {
+        state.confirmEmptyTrash = true;
+        if (state.confirmEmptyTimer) clearTimeout(state.confirmEmptyTimer);
+        state.confirmEmptyTimer = setTimeout(() => {
+          state.confirmEmptyTrash = false;
+          state.confirmEmptyTimer = null;
+          if (state.filterView === 'trash') renderNoteList();
+        }, 3500);
+        renderNoteList();
+        return;
+      }
+      state.confirmEmptyTrash = false;
+      if (state.confirmEmptyTimer) {
+        clearTimeout(state.confirmEmptyTimer);
+        state.confirmEmptyTimer = null;
+      }
+      if (state.activeNote?.trashed) {
+        if (state.saveTimer) {
+          clearTimeout(state.saveTimer);
+          state.saveTimer = null;
+        }
+        state.pendingSave = false;
+        renderEmptyStage();
+      }
+      const res = await api.empty_trash();
+      if (!res?.ok) return notify(res?.error || '清空失败', 'error');
+      await refreshNoteList();
+      notify('已清空回收站', 'info');
+      return;
+    }
     const card = e.target.closest('.note-card');
     if (!card) return;
     const noteId = card.dataset.noteId;
@@ -1629,6 +1530,13 @@ function initStaticUI() {
       e.stopPropagation();
       const act = actBtn.dataset.cardAct;
       if (act === 'trash') {
+        if (state.activeNote?.id === noteId) {
+          if (state.saveTimer) {
+            clearTimeout(state.saveTimer);
+            state.saveTimer = null;
+          }
+          state.pendingSave = false;
+        }
         await api.delete_note(noteId, false);
         if (state.activeNote?.id === noteId) state.activeNote = null;
         await refreshNoteList();
@@ -1734,6 +1642,11 @@ function initStaticUI() {
       notify('已还原', 'info');
       return;
     }
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.pendingSave = false;
     await api.delete_note(id, false);
     state.activeNote = null;
     await refreshNoteList();
