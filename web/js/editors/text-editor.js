@@ -4,6 +4,8 @@
  *       内嵌涂鸦/导图/拓扑圆角快照卡片（直达原图 + 刷新快照）、Markdown/PNG/SVG 导出。
  */
 
+import { openPdfZoneModal, openPerspectiveCropModal } from '../ocr_studio.js';
+
 function escapeHtml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -534,12 +536,13 @@ export function createEditor(container, note, ctx) {
   `;
   wrap.appendChild(selPill);
 
-  // 图片悬停悬浮操作胶囊 (识图 / 放大)
+  // 图片悬停悬浮操作胶囊 (放大 / 区域矫正 / 识图)
   const imgActionsPill = document.createElement('div');
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
-    <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
     <button type="button" class="text-tool-btn" data-img-act="zoom">${icons.ui('zoomIn', 13)}<span>放大</span></button>
+    <button type="button" class="text-tool-btn" data-img-act="crop"><span>区域矫正</span></button>
+    <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
   `;
   wrap.appendChild(imgActionsPill);
 
@@ -583,7 +586,34 @@ export function createEditor(container, note, ctx) {
   }
 
   const MAX_OCR_FILE_BYTES = 15 * 1024 * 1024;
+  const MAX_DROP_PDF_BYTES = 32 * 1024 * 1024;
   const isPdfFile = (f) => Boolean(f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')));
+  const hasGfmTableSeparator = (md = '') =>
+    /(?:^|\n)\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*(?:\n|$)/.test(String(md || ''));
+
+  let savedSelectionRange = null;
+
+  function captureEditableRange() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && editable.contains(sel.anchorNode)) {
+      savedSelectionRange = sel.getRangeAt(0).cloneRange();
+    }
+  }
+
+  function restoreEditableRange() {
+    editable.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    sel.removeAllRanges();
+    if (savedSelectionRange && editable.contains(savedSelectionRange.startContainer)) {
+      sel.addRange(savedSelectionRange);
+    } else {
+      const endRange = document.createRange();
+      endRange.selectNodeContents(editable);
+      endRange.collapse(false);
+      sel.addRange(endRange);
+    }
+  }
 
   function insertPlainTextParagraphsAfter(targetEl, text) {
     const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim() !== '');
@@ -600,9 +630,10 @@ export function createEditor(container, note, ctx) {
 
   function insertPlainTextAtCursor(text) {
     const lines = String(text || '').split(/\r?\n/);
-    editable.focus();
+    restoreEditableRange();
     const html = lines.map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`).join('');
     document.execCommand('insertHTML', false, html);
+    captureEditableRange();
     emitChange();
   }
 
@@ -624,27 +655,62 @@ export function createEditor(container, note, ctx) {
   function insertMarkdownAtCursor(mdText) {
     const clean = sanitizeHtml(markdownToHtml(String(mdText || '')));
     if (!clean) return;
-    editable.focus();
+    restoreEditableRange();
     document.execCommand('insertHTML', false, clean);
+    captureEditableRange();
     emitChange();
   }
 
+  const ZONE_TAB_LABELS = { merged: '合并', main: '正文', header: '页眉', footer: '页脚' };
+
   function showOcrResultCard(
     anchorRect,
-    { title = '识图结果', defaultFmt = 'text', targetFigure = null, runFormat = null } = {}
+    {
+      title = '识图结果',
+      defaultFmt = 'text',
+      targetFigure = null,
+      runFormat = null,
+      onRectify = null,
+      zonesData = null,
+    } = {}
   ) {
     closeOcrCard();
     let activeFmt = defaultFmt === 'markdown' ? 'markdown' : 'text';
+    const activeZones = Array.isArray(zonesData?.activeZones) && zonesData.activeZones.length
+      ? zonesData.activeZones
+      : ['main'];
+    const zoneTabKeys = zonesData && activeZones.length >= 2 ? ['merged', ...activeZones] : [];
+    let activeZone = zoneTabKeys.length ? 'merged' : activeZones[0] || 'main';
     const cache = {};
     let inFlight = false;
     let reqSeq = 0;
 
+    if (zonesData) {
+      for (const zk of ['merged', 'main', 'header', 'footer']) {
+        if (zonesData[zk]) {
+          cache[`${zk}:text`] = String(zonesData[zk].text || '');
+          cache[`${zk}:markdown`] = String(zonesData[zk].markdown ?? zonesData[zk].text ?? '');
+        }
+      }
+    }
+
+    const zoneTabsHtml = zoneTabKeys.length
+      ? `<div class="ocr-fmt-tabs" style="align-self:flex-start;" data-ocr-zone-tabs>${zoneTabKeys
+          .map(
+            (zk) =>
+              `<button type="button" class="ocr-fmt-btn${zk === activeZone ? ' active' : ''}" data-ocr-zone="${zk}">${ZONE_TAB_LABELS[zk] || zk}</button>`
+          )
+          .join('')}</div>`
+      : '';
+
     const card = document.createElement('div');
     card.className = 'ocr-result-card';
+    card.style.width = zoneTabKeys.length || onRectify ? '376px' : '340px';
     card.innerHTML = `
       <div class="ocr-result-head">
-        <span data-ocr-title>${escapeHtml(runFormat ? '识别中…' : title)}</span>
+        <span data-ocr-title>${escapeHtml(runFormat && !zonesData ? '识别中…' : title)}</span>
         <div style="display:flex;align-items:center;gap:6px;">
+          ${typeof onRectify === 'function' ? `<button type="button" class="ocr-rectify-pill" data-ocr-act="rectify">区域矫正</button>` : ''}
           <div class="ocr-fmt-tabs">
             <button type="button" class="ocr-fmt-btn${activeFmt === 'text' ? ' active' : ''}" data-ocr-fmt="text">文本</button>
             <button type="button" class="ocr-fmt-btn${activeFmt === 'markdown' ? ' active' : ''}" data-ocr-fmt="markdown">表格</button>
@@ -652,6 +718,7 @@ export function createEditor(container, note, ctx) {
           <button type="button" class="icon-btn" style="width:24px;height:24px;" data-ocr-act="close">${icons.ui('close', 14)}</button>
         </div>
       </div>
+      ${zoneTabsHtml}
       <textarea class="ocr-result-textarea" data-ocr-text placeholder="识别中…"></textarea>
       <div class="ocr-result-footer">
         <button type="button" class="btn btn-soft btn-sm" data-ocr-act="copy">复制</button>
@@ -661,8 +728,8 @@ export function createEditor(container, note, ctx) {
     document.body.appendChild(card);
     activeOcrCard = card;
 
-    const cw = card.offsetWidth || 340;
-    const ch = card.offsetHeight || 220;
+    const cw = card.offsetWidth || 360;
+    const ch = card.offsetHeight || 240;
     const left = Math.max(14, Math.min(window.innerWidth - cw - 14, (anchorRect?.left ?? window.innerWidth / 2 - cw / 2)));
     const top = Math.max(54, Math.min(window.innerHeight - ch - 14, (anchorRect?.bottom ?? 120) + 8));
     card.style.left = `${left}px`;
@@ -671,20 +738,29 @@ export function createEditor(container, note, ctx) {
     const titleEl = card.querySelector('[data-ocr-title]');
     const ta = card.querySelector('[data-ocr-text]');
     const fmtBtns = [...card.querySelectorAll('[data-ocr-fmt]')];
+    const zoneBtns = [...card.querySelectorAll('[data-ocr-zone]')];
+
+    const cacheKey = (zk = activeZone, fk = activeFmt) => `${zk}:${fk}`;
 
     const syncFmtUi = () => {
       for (const b of fmtBtns) {
         b.classList.toggle('active', b.dataset.ocrFmt === activeFmt);
         b.disabled = inFlight;
       }
+      for (const zb of zoneBtns) {
+        zb.classList.toggle('active', zb.dataset.ocrZone === activeZone);
+        zb.disabled = inFlight;
+      }
     };
 
-    const loadFmt = async (fmt) => {
+    const loadFmt = async (fmt, zk = activeZone) => {
       activeFmt = fmt === 'markdown' ? 'markdown' : 'text';
+      activeZone = zk;
       syncFmtUi();
-      if (Object.prototype.hasOwnProperty.call(cache, activeFmt)) {
+      const ck = cacheKey(activeZone, activeFmt);
+      if (Object.prototype.hasOwnProperty.call(cache, ck)) {
         titleEl.textContent = title;
-        ta.value = cache[activeFmt];
+        ta.value = cache[ck];
         return;
       }
       if (typeof runFormat !== 'function') return;
@@ -702,9 +778,9 @@ export function createEditor(container, note, ctx) {
           ctx.onNotify?.(res?.error || '识别失败', 'error');
         } else {
           const txt = res.text || '';
-          cache[activeFmt] = txt;
-          if (activeFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(cache, 'text')) {
-            cache.text = txt;
+          cache[ck] = txt;
+          if (activeFmt === 'markdown' && res.format === 'text' && !Object.prototype.hasOwnProperty.call(cache, cacheKey(activeZone, 'text'))) {
+            cache[cacheKey(activeZone, 'text')] = txt;
           }
           titleEl.textContent = title;
           ta.value = txt;
@@ -724,19 +800,31 @@ export function createEditor(container, note, ctx) {
     };
 
     card.addEventListener('click', async (e) => {
+      const zoneBtn = e.target.closest('[data-ocr-zone]');
+      if (zoneBtn) {
+        const nextZone = zoneBtn.dataset.ocrZone;
+        if (!inFlight && nextZone && nextZone !== activeZone) {
+          if (Object.prototype.hasOwnProperty.call(cache, cacheKey())) cache[cacheKey()] = ta.value;
+          await loadFmt(activeFmt, nextZone);
+        }
+        return;
+      }
       const fmtBtn = e.target.closest('[data-ocr-fmt]');
       if (fmtBtn) {
         const nextFmt = fmtBtn.dataset.ocrFmt;
         if (!inFlight && nextFmt && nextFmt !== activeFmt) {
-          if (Object.prototype.hasOwnProperty.call(cache, activeFmt)) {
-            cache[activeFmt] = ta.value;
-          }
-          await loadFmt(nextFmt);
+          if (Object.prototype.hasOwnProperty.call(cache, cacheKey())) cache[cacheKey()] = ta.value;
+          await loadFmt(nextFmt, activeZone);
         }
         return;
       }
       const act = e.target.closest('[data-ocr-act]')?.dataset.ocrAct;
       if (!act) return;
+      if (act === 'rectify' && typeof onRectify === 'function') {
+        closeOcrCard();
+        await onRectify(activeFmt);
+        return;
+      }
       const val = (ta?.value || '').trim();
       if (act === 'close') {
         closeOcrCard();
@@ -766,10 +854,67 @@ export function createEditor(container, note, ctx) {
       }
     });
 
-    if (runFormat) {
-      loadFmt(activeFmt);
-    }
+    loadFmt(activeFmt, activeZone);
     return card;
+  }
+
+  async function resolveFigureDataUrl(fig) {
+    const imgEl = fig?.querySelector('img');
+    const src = imgEl?.getAttribute('src') || '';
+    if (src.startsWith('data:')) return src;
+    const aid = fig?.dataset.assetId || imgEl?.dataset.assetId || '';
+    if (aid && ctx.getAssetUrl) {
+      return await ctx.getAssetUrl(aid);
+    }
+    return src;
+  }
+
+  async function runCropOnFigure(fig, preferredFmt = 'text') {
+    if (!fig) return;
+    const origDataUrl = await resolveFigureDataUrl(fig);
+    if (!origDataUrl) {
+      ctx.onNotify?.('图片读取失败', 'error');
+      return;
+    }
+    const oldAssetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
+    await openPerspectiveCropModal({
+      dataUrl: origDataUrl,
+      canReplaceAsset: Boolean(oldAssetId && ctx.api?.replace_note_asset),
+      onNotify: ctx.onNotify,
+      onConfirm: async ({ dataUrl: warpedUrl, replaceOriginal }) => {
+        if (replaceOriginal && oldAssetId && ctx.api?.replace_note_asset) {
+          commitHistoryNow();
+          ctx.onChange(getContent());
+          await ctx.onFlushSave?.();
+          const rep = await ctx.api.replace_note_asset(note.id, oldAssetId, warpedUrl, 'image/jpeg');
+          if (rep?.ok && rep.newAssetId) {
+            fig.dataset.assetId = rep.newAssetId;
+            const imgEl = fig.querySelector('img');
+            if (imgEl) {
+              imgEl.dataset.assetId = rep.newAssetId;
+              imgEl.setAttribute('src', warpedUrl);
+            }
+            emitChange({ immediateHistory: true });
+          } else {
+            ctx.onNotify?.(rep?.error || '替换失败', 'error');
+          }
+        }
+        let indexedOnce = false;
+        const rect = fig.getBoundingClientRect();
+        showOcrResultCard(rect, {
+          defaultFmt: preferredFmt,
+          targetFigure: fig,
+          onRectify: (curFmt) => runCropOnFigure(fig, curFmt),
+          runFormat: async (fmt) => {
+            if (!ctx.api?.ocr_recognize_data_url) return { ok: false, error: '未配置识别服务' };
+            const shouldIdx = !indexedOnce || fmt === 'text';
+            const res = await ctx.api.ocr_recognize_data_url(warpedUrl, note.id, shouldIdx, fmt);
+            if (res?.ok && shouldIdx) indexedOnce = true;
+            return res;
+          },
+        });
+      },
+    });
   }
 
   async function runOcrOnFigure(fig) {
@@ -780,6 +925,7 @@ export function createEditor(container, note, ctx) {
     showOcrResultCard(rect, {
       defaultFmt: 'text',
       targetFigure: fig,
+      onRectify: (curFmt) => runCropOnFigure(fig, curFmt),
       runFormat: async (fmt) => {
         if (assetId && ctx.api?.ocr_recognize_asset) {
           return await ctx.api.ocr_recognize_asset(assetId, note.id, fmt === 'text', fmt);
@@ -828,6 +974,8 @@ export function createEditor(container, note, ctx) {
     if (!act || !hoveredFigure) return;
     if (act === 'zoom') {
       openLightbox(hoveredFigure.querySelector('img')?.getAttribute('src'));
+    } else if (act === 'crop') {
+      runCropOnFigure(hoveredFigure);
     } else if (act === 'ocr') {
       runOcrOnFigure(hoveredFigure);
     }
@@ -1061,10 +1209,36 @@ export function createEditor(container, note, ctx) {
       case 'todo':
         insertTodoAtCursor('');
         return;
-      case 'ocr-file':
+      case 'ocr-file': {
+        captureEditableRange();
+        const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
+        if (ctx.api?.isDesktop?.() && ctx.api?.pdf_pick_and_open) {
+          ctx.api.pdf_pick_and_open().then((pick) => {
+            if (!pick?.ok) {
+              if (!pick?.cancelled) ctx.onNotify?.(pick?.error || '打开失败', 'error');
+              return;
+            }
+            if (pick.kind === 'pdf') {
+              openPdfZoneModal({
+                sessionInfo: pick,
+                api: ctx.api,
+                noteId: note.id,
+                onNotify: ctx.onNotify,
+                onResult: (zRes) => {
+                  const initFmt = hasGfmTableSeparator(zRes?.main?.markdown || zRes?.merged?.markdown || '') ? 'markdown' : 'text';
+                  showOcrResultCard(btnRect, { defaultFmt: initFmt, zonesData: zRes });
+                },
+              });
+            } else if (pick.dataUrl) {
+              runOcrOnImageDataUrl(pick.dataUrl, btnRect, pick.dataUrl);
+            }
+          });
+          return;
+        }
         ocrFileInput.value = '';
         ocrFileInput.click();
         return;
+      }
       case 'embed':
         if (typeof ctx.onRequestInsertEmbed === 'function') {
           ctx.onRequestInsertEmbed(async (embedMeta) => {
@@ -1249,28 +1423,63 @@ export function createEditor(container, note, ctx) {
     }
   }
 
-  async function runOcrOnFile(file, anchorRect) {
-    if (!file) return;
-    if (file.size > MAX_OCR_FILE_BYTES) {
-      ctx.onNotify?.('文件体积过大', 'error');
-      return;
-    }
-    let dataUrlPromise = null;
-    const getDataUrl = () => {
-      if (!dataUrlPromise) dataUrlPromise = readFileAsDataUrl(file);
-      return dataUrlPromise;
-    };
-    const pdf = isPdfFile(file);
+  function runOcrOnImageDataUrl(activeDataUrl, anchorRect, origDataUrl = activeDataUrl, preferredFmt = 'text') {
     showOcrResultCard(anchorRect, {
-      defaultFmt: pdf ? 'markdown' : 'text',
+      defaultFmt: preferredFmt,
+      onRectify: (curFmt) =>
+        openPerspectiveCropModal({
+          dataUrl: origDataUrl,
+          canReplaceAsset: false,
+          onNotify: ctx.onNotify,
+          onConfirm: ({ dataUrl: warpedUrl }) => runOcrOnImageDataUrl(warpedUrl, anchorRect, origDataUrl, curFmt),
+        }),
       runFormat: async (fmt) => {
         if (!ctx.api?.ocr_recognize_data_url) {
           return { ok: false, error: '未配置识别服务' };
         }
-        const dataUrl = await getDataUrl();
-        return await ctx.api.ocr_recognize_data_url(dataUrl, note.id, true, fmt);
+        return await ctx.api.ocr_recognize_data_url(activeDataUrl, note.id, true, fmt);
       },
     });
+  }
+
+  async function runOcrOnFile(file, anchorRect) {
+    if (!file) return;
+    captureEditableRange();
+    if (isPdfFile(file)) {
+      if (file.size > MAX_DROP_PDF_BYTES) {
+        ctx.onNotify?.('请通过工具栏「识图」打开大体积文件', 'warn');
+        return;
+      }
+      if (ctx.api?.pdf_open_data_url) {
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const sess = await ctx.api.pdf_open_data_url(dataUrl, file.name || '文档.pdf');
+          if (!sess?.ok) {
+            ctx.onNotify?.(sess?.error || '打开 PDF 失败', 'error');
+            return;
+          }
+          openPdfZoneModal({
+            sessionInfo: sess,
+            api: ctx.api,
+            noteId: note.id,
+            onNotify: ctx.onNotify,
+            onResult: (zRes) => {
+              const initFmt = hasGfmTableSeparator(zRes?.main?.markdown || zRes?.merged?.markdown || '') ? 'markdown' : 'text';
+              showOcrResultCard(anchorRect, { defaultFmt: initFmt, zonesData: zRes });
+            },
+          });
+        } catch {
+          ctx.onNotify?.('打开 PDF 失败', 'error');
+        }
+        return;
+      }
+    }
+    if (file.size > MAX_OCR_FILE_BYTES) {
+      ctx.onNotify?.('文件体积过大', 'error');
+      return;
+    }
+    const dataUrl = await readFileAsDataUrl(file);
+    runOcrOnImageDataUrl(dataUrl, anchorRect, dataUrl, 'text');
   }
 
   ocrFileInput.addEventListener('change', async () => {
@@ -1403,7 +1612,14 @@ export function createEditor(container, note, ctx) {
   };
 
   const onInput = () => emitChange({ immediateHistory: false });
-  const onSelectionChange = () => updateSelectionPill();
+  const onSelectionChange = () => {
+    captureEditableRange();
+    updateSelectionPill();
+  };
+  const onForceCloseOverlays = () => {
+    closeOcrCard();
+    closeLightbox();
+  };
 
   editable.addEventListener('keydown', handleMarkdownShortcuts);
   editable.addEventListener('paste', handlePaste);
@@ -1417,6 +1633,7 @@ export function createEditor(container, note, ctx) {
   wrap.addEventListener('drop', onDrop);
   document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('keydown', onDocKeyDown);
+  window.addEventListener('runnote:close-modals', onForceCloseOverlays);
   scrollArea.addEventListener('scroll', () => {
     hideSelectionPill();
     imgActionsPill.classList.add('hidden');
@@ -1542,6 +1759,7 @@ export function createEditor(container, note, ctx) {
       closeLightbox();
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('keydown', onDocKeyDown);
+      window.removeEventListener('runnote:close-modals', onForceCloseOverlays);
       editable.removeEventListener('keydown', handleMarkdownShortcuts);
       editable.removeEventListener('paste', handlePaste);
       editable.removeEventListener('click', onEditableClick);
