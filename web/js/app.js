@@ -1,7 +1,3 @@
-/**
- * 润记 (RunNote) — 主应用控制器 (App Shell, Security Lifecycle, 4-Mode Mounting)
- */
-
 import api, { clearAssetCache } from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import {
@@ -185,6 +181,7 @@ function closeModals() {
     state.activeModalCleanup = null;
   }
   els.modalRoot.innerHTML = '';
+  window.dispatchEvent(new CustomEvent('runnote:close-modals'));
 }
 
 function openPopoverNear(anchorEl, html, onBind) {
@@ -581,6 +578,9 @@ function buildEditorContext(noteId) {
       if (!state.activeNote || state.activeNote.id !== noteId) return;
       state.activeNote.content = newContent;
       scheduleSave();
+    },
+    async onFlushSave() {
+      await flushPendingSave();
     },
     onNotify: notify,
     onOpenNote(targetId, jumpMeta) {
