@@ -749,7 +749,7 @@ async function openSyncModal(initialTab = '') {
 
   await loadSyncData(true);
   if (!activeTab) {
-    activeTab = inboxItems.length > 0 ? 'recv' : 'send';
+    activeTab = inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';
   }
   renderSyncBody();
 }
@@ -926,8 +926,8 @@ window.__runnoteFlushSave = () => {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
-  if (!state.pendingSave || !state.activeNote) return Promise.resolve(true);
-  return flushPendingSave().then(() => true).catch(() => false);
+  if (!state.pendingSave && !state.saveInFlight) return Promise.resolve(true);
+  return flushPendingSave().then((ok) => ok !== false).catch(() => false);
 };
 
 function updateInboxBadge(count) {
