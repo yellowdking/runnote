@@ -44,9 +44,11 @@ __all__ = [
     "is_builtin_ocr_host",
     "is_long_screenshot_bytes",
     "make_tiny_png",
+    "ocr_capabilities",
     "ocr_ping",
     "ocr_recognize_bytes",
     "ocr_recognize_data_url",
+    "ocr_recognize_zones_bytes",
     "parse_image_dimensions",
     "parse_ocr_endpoint",
     "redact_builtin_ocr",
@@ -532,10 +534,15 @@ def _map_network_error(exc: BaseException) -> dict[str, Any]:
     return {"ok": False, "error": "无法连接识别服务", "code": "CONNECTION_ERROR"}
 
 
+_CAPS_CACHE: dict[str, tuple[float, set[str]]] = {}
+_CAPABILITIES_CACHE = _CAPS_CACHE
+
+
 def clear_session_cache() -> None:
-    """Clear cached `OHP-v1` tickets (used by tests or endpoint switches)."""
+    """Clear cached `OHP-v1` tickets and capabilities (used by tests or endpoint switches)."""
     with _SESSION_LOCK:
         _SESSION_CACHE.clear()
+        _CAPS_CACHE.clear()
 
 
 def _invalidate_session(base_url: str) -> None:
@@ -858,3 +865,165 @@ def ocr_recognize_data_url(
         fmt=fmt,
         timeout=timeout,
     )
+
+
+_UNRESERVED_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def ocr_capabilities(
+    host: str = "",
+    port: int | str = DEFAULT_OCR_PORT,
+    timeout: float = 8.0,
+    *,
+    mode: str = "",
+) -> set[str]:
+    """Query `/v1/models` `capabilities` list (e.g. `{'zones_v1', 'pages_v1', 'dual_markdown'}`)."""
+    eff_host, eff_port = host, port
+    if str(mode or "").strip().lower() == "builtin":
+        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
+
+    try:
+        ep = parse_ocr_endpoint(eff_host, eff_port)
+    except ValueError:
+        return set()
+    if not ep.base_url:
+        return set()
+
+    now_mono = time.monotonic()
+    with _SESSION_LOCK:
+        cached = _CAPS_CACHE.get(ep.base_url)
+        if cached is not None and cached[0] > now_mono:
+            return set(cached[1])
+
+    try:
+        resp_bytes, _ = _execute_ohp_request(
+            ep.base_url,
+            "/v1/models",
+            method="GET",
+            body=b"",
+            headers={"Accept": "application/json"},
+            timeout=max(1.0, float(timeout)),
+        )
+        data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+        caps_raw = data.get("capabilities") if isinstance(data, dict) else None
+        caps = {str(x).strip() for x in (caps_raw or []) if str(x).strip()}
+        with _SESSION_LOCK:
+            _CAPS_CACHE[ep.base_url] = (time.monotonic() + 300.0, set(caps))
+        return caps
+    except Exception:
+        return set()
+
+
+def _sanitize_unreserved_token(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if _UNRESERVED_RE.match(s):
+        return s
+    return urllib.parse.quote(s, safe="._-")
+
+
+def ocr_recognize_zones_bytes(
+    payload_bytes: bytes,
+    mime: str = "application/pdf",
+    *,
+    host: str = "",
+    port: int | str = DEFAULT_OCR_PORT,
+    mode: str = "",
+    pages: str = "",
+    page_map: str = "",
+    z_main: str = "",
+    z_header: str = "",
+    z_footer: str = "",
+    mirror: bool = False,
+    include_markdown: bool = True,
+    timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Call `ocr-hub v0.6.0` multi-zone `/v1/ocr` using strictly RFC-3986 unreserved query parameters."""
+    eff_host, eff_port = host, port
+    if str(mode or "").strip().lower() == "builtin":
+        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
+
+    try:
+        ep = parse_ocr_endpoint(eff_host, eff_port)
+    except ValueError:
+        return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
+    if not ep.base_url:
+        return {"ok": False, "error": "未配置识别服务", "code": "NOT_CONFIGURED"}
+    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)) or len(payload_bytes) == 0:
+        return {"ok": False, "error": "文件数据无效", "code": "INVALID_IMAGE"}
+
+    raw_body = bytes(payload_bytes)
+    if len(raw_body) > MAX_OCR_UPLOAD_BYTES:
+        return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
+
+    q_pairs: list[tuple[str, str]] = [
+        ("format", "json"),
+        ("include_markdown", "1" if include_markdown else "0"),
+    ]
+    for key, raw_val in (
+        ("pages", pages),
+        ("page_map", page_map),
+        ("z_main", z_main),
+        ("z_header", z_header),
+        ("z_footer", z_footer),
+    ):
+        tok = _sanitize_unreserved_token(raw_val)
+        if tok:
+            q_pairs.append((key, tok))
+    if mirror:
+        q_pairs.append(("mirror", "1"))
+
+    query_str = "&".join(f"{k}={v}" for k, v in q_pairs)
+    path_with_query = f"/v1/ocr?{query_str}"
+    content_type = (mime or "application/pdf").strip() or "application/pdf"
+    eff_timeout = max(1.0, float(timeout))
+
+    t0 = time.perf_counter()
+    try:
+        resp_bytes, _resp_ct = _execute_ohp_request(
+            ep.base_url,
+            path_with_query,
+            method="POST",
+            body=raw_body,
+            headers={"Content-Type": content_type, "Accept": "application/json"},
+            timeout=eff_timeout,
+        )
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        with contextlib.suppress(Exception):
+            exc.close()
+        return _map_http_error(code)
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        return _map_network_error(exc)
+    except Exception:
+        return {"ok": False, "error": "识别请求失败", "code": "OCR_ERROR"}
+
+    elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
+    decoded = resp_bytes.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(decoded)
+    except json.JSONDecodeError:
+        return {
+            "ok": True,
+            "text": decoded.replace("\r\n", "\n").strip(),
+            "markdown": decoded.replace("\r\n", "\n").strip(),
+            "zones": {},
+            "elapsedMs": elapsed_ms,
+        }
+
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "识别结果格式异常", "code": "OCR_ERROR"}
+
+    top_text = str(payload.get("text") or "").replace("\r\n", "\n").strip()
+    top_md = str(payload.get("markdown") or top_text).replace("\r\n", "\n").strip()
+    zones = payload.get("zones") if isinstance(payload.get("zones"), dict) else {}
+    return {
+        "ok": True,
+        "text": top_text,
+        "markdown": top_md,
+        "zones": zones,
+        "lines": payload.get("lines", []),
+        "meta": payload.get("meta", {}),
+        "elapsedMs": elapsed_ms,
+    }
