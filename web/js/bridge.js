@@ -273,8 +273,16 @@ function browserFallback(method, ...args) {
     }
     case 'restore_note': {
       const n = _fb.notes.find((x) => x.id === args[0]);
-      if (n) n.trashed = false;
+      if (n) {
+        n.trashed = false;
+        delete n.trashedAt;
+      }
       return { ok: true, summary: n ? _fbSummary(n) : null };
+    }
+    case 'empty_trash': {
+      const before = _fb.notes.length;
+      _fb.notes = _fb.notes.filter((n) => !n.trashed);
+      return { ok: true, removedCount: before - _fb.notes.length };
     }
     case 'duplicate_note': {
       const orig = _fb.notes.find((x) => x.id === args[0]);
@@ -324,6 +332,17 @@ function browserFallback(method, ...args) {
         deviceId: '',
         deviceCount: 0,
         statusText: isCustom ? '自定义中继' : '官方默认中继',
+      };
+    }
+    case 'sync_set_device_label': {
+      const [label = ''] = args;
+      const clean = String(label || '').trim().slice(0, 64) || _fb.sync.deviceLabel || '润记 Windows';
+      _fb.sync.deviceLabel = clean;
+      return {
+        ok: true,
+        relayMode: _fb.sync.relayMode,
+        deviceLabel: clean,
+        status: browserFallback('sync_get_status'),
       };
     }
     case 'sync_configure_relay': {
@@ -503,6 +522,7 @@ export const api = {
   create_note: (payload) => callPy('create_note', payload),
   save_note: (note) => callPy('save_note', note),
   delete_note: (noteId, permanent = false) => callPy('delete_note', noteId, permanent),
+  empty_trash: () => callPy('empty_trash'),
   restore_note: (noteId) => callPy('restore_note', noteId),
   duplicate_note: (noteId) => callPy('duplicate_note', noteId),
   search_notes: (query) => callPy('search_notes', query),
@@ -563,6 +583,7 @@ export const api = {
 
   /* ---------- v2 多端同步 ---------- */
   sync_get_status: () => callPy('sync_get_status'),
+  sync_set_device_label: (label = '') => callPy('sync_set_device_label', label),
   sync_configure_relay: (uri = '', label = '润记 Windows') => callPy('sync_configure_relay', uri, label),
   sync_use_default_relay: (label = '') => callPy('sync_use_default_relay', label),
   sync_ping: () => callPy('sync_ping'),
