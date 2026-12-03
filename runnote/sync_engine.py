@@ -107,38 +107,18 @@ def _has_builtin_relay() -> bool:
 
 
 from .qr_codec import (
-    _ASSET_ID_RE,
-    _ERROR_CODE_MAP,
-    _EXT_TO_MIME,
-    _GF_EXP,
-    _GF_LOG,
-    _HTML_ASSET_RE,
-    _MIME_TO_EXT,
-    _PAIR_URI_EXTRACT_RE,
-    _QR_ALIGN_COORDS,
-    _QR_M_SPECS,
-    _RELAY_URI_EXTRACT_RE,
-    _SECRET_FRAG_RE,
-    _SECRET_URI_RE,
-    _URI_TRIM_CHARS,
-    _extract_relay_host,
-    _extract_uri_endpoint,
-    _gf_mul,
-    _map_sync_error,
-    _qr_format_bits,
-    _qr_version_bits,
-    _rs_generator_poly,
-    _rs_remainder,
-    _secure_delete_dir,
-    _ts_to_iso,
-    detect_pair_input_purpose,
-    encode_qr_matrix,
-    encode_qr_svg,
-    extract_pair_input,
-    extract_relay_uri,
-    generate_qr_svg,
-    parse_ndjson_output,
-    redact_secrets,
+    INACTIVE_DEVICE_TTL_SEC, INACTIVE_PRUNE_THROTTLE_SEC, MIN_VALID_CLOCK_SEC,
+    SYNCTOOL_PROFILE_SCHEMA, _ASSET_ID_RE, _ERROR_CODE_MAP, _EXT_TO_MIME, _GF_EXP, _GF_LOG,
+    _HTML_ASSET_RE, _MIME_TO_EXT, _PAIR_URI_EXTRACT_RE, _QR_ALIGN_COORDS, _QR_M_SPECS,
+    _RELAY_URI_EXTRACT_RE, _SECRET_FRAG_RE, _SECRET_URI_RE, _URI_TRIM_CHARS,
+    _extract_relay_host, _extract_uri_endpoint, _gf_mul, _map_sync_error, _qr_format_bits,
+    _qr_version_bits, _rs_generator_poly, _rs_remainder, _secure_delete_dir, _ts_to_iso,
+    broadcast_device_rename_on_engine, burn_profile_items_on_engine, clamp_device_label,
+    collect_note_asset_ids, detect_pair_input_purpose, encode_qr_matrix, encode_qr_svg,
+    extract_manifest_peer_info, extract_pair_input, extract_relay_uri, generate_qr_svg,
+    list_inbox_on_engine, observe_verified_manifest_on_engine, pack_state_zip_bytes,
+    parse_ndjson_output, prune_inactive_devices_on_engine, pull_inbox_on_engine,
+    push_note_on_engine, redact_secrets, share_note_on_engine, unpack_state_zip,
 )
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
@@ -293,6 +273,11 @@ class _SyncSession:
     expires_at: int = 0
     sas: str = ""
     role: str = ""
+    sas_attempts: int = 0
+    responder_acked: bool = False
+    transfer_stage: str = ""
+    bytes_done: int = 0
+    bytes_total: int = 0
     device: dict[str, Any] | None = None
     result: Any = None
     imported: list[dict[str, Any]] = field(default_factory=list)
@@ -325,6 +310,8 @@ class SyncEngine:
         self._hydrated: bool = False
         self._closed_epoch: int = 0
         self._sessions: dict[str, _SyncSession] = {}
+        self._last_device_prune_mono: float = 0.0
+        self._burning_items: set[str] = set()
         atexit.register(self._atexit_cleanup)
 
     @property
@@ -366,29 +353,7 @@ class SyncEngine:
 
     @staticmethod
     def _unpack_state_zip(blob: bytes, dest_dir: Path) -> bool:
-        dest_resolved = dest_dir.resolve()
-        try:
-            with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    rel = Path(info.filename)
-                    if rel.is_absolute() or ".." in rel.parts:
-                        continue
-                    target = (dest_dir / rel).resolve()
-                    if dest_resolved not in target.parents and target != dest_resolved:
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(zf.read(info.filename))
-            return True
-        except (zipfile.BadZipFile, OSError):
-            for child in list(dest_dir.iterdir()):
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    with contextlib.suppress(OSError):
-                        child.unlink()
-            return False
+        return unpack_state_zip(blob, dest_dir)
 
     def _persist_state(self) -> None:
         with self._lock:
@@ -398,16 +363,7 @@ class SyncEngine:
                 return
             if not hasattr(self._vault, "save_sync_state"):
                 return
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for root, dirs, files in os.walk(self._ephemeral_dir):
-                    # Never persist synctool's scratch tmp/ staging directory
-                    dirs[:] = [d for d in dirs if d != "tmp"]
-                    for fname in files:
-                        fpath = Path(root) / fname
-                        rel = fpath.relative_to(self._ephemeral_dir).as_posix()
-                        zf.write(fpath, arcname=rel)
-            self._vault.save_sync_state(buf.getvalue())
+            self._vault.save_sync_state(pack_state_zip_bytes(self._ephemeral_dir))
 
     def lock(self) -> None:
         """Terminate active sync sessions and wipe ephemeral decrypted state."""
@@ -418,6 +374,8 @@ class SyncEngine:
             _secure_delete_dir(self._ephemeral_dir)
             self._ephemeral_dir = None
             self._hydrated = False
+            self._last_device_prune_mono = 0.0
+            self._burning_items.clear()
 
     def _prune_stale_sessions(self, max_age_sec: float = 120.0) -> None:
         now = time.monotonic()
@@ -651,14 +609,22 @@ class SyncEngine:
                 except Exception:
                     pass
 
-    def _terminate_session(self, sess: _SyncSession) -> None:
+    def _terminate_session(self, sess: _SyncSession, *, graceful_eof: bool = False) -> None:
+        with sess.lock:
+            try_eof = graceful_eof or (sess.state == "awaiting_sas" and sess.role == "initiator")
         try:
             if sess.proc.poll() is None:
-                sess.proc.terminate()
-                try:
-                    sess.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    sess.proc.kill()
+                if try_eof and sess.proc.stdin is not None and not sess.proc.stdin.closed:
+                    with contextlib.suppress(Exception):
+                        sess.proc.stdin.close()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        sess.proc.wait(timeout=0.8)
+                if sess.proc.poll() is None:
+                    sess.proc.terminate()
+                    try:
+                        sess.proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        sess.proc.kill()
         except Exception:
             pass
         self._close_proc_pipes(sess.proc)
@@ -732,40 +698,33 @@ class SyncEngine:
         except Exception as exc:
             return {"ok": False, "error": redact_secrets(str(exc)) or "获取同步状态失败"}
 
-    def configure_relay(self, relay_uri: str = "", device_label: str = "") -> dict[str, Any]:
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
-        raw_uri = (relay_uri or "").strip()
+    def set_device_label(
+        self,
+        label: str,
+        *,
+        broadcast: bool = True,
+        _sync_broadcast: bool = False,
+    ) -> dict[str, Any]:
+        """Update local device label (1..64 chars) without resetting master_seed or relay URI, and fan-out profile update."""
         try:
             cfg_dir = self._ensure_hydrated()
         except PermissionError as exc:
             return {"ok": False, "error": str(exc)}
 
-        label = self._resolve_device_label(cfg_dir, device_label)
-        if raw_uri:
-            clean_uri = extract_relay_uri(raw_uri)
-            if not clean_uri:
-                return {"ok": False, "error": "请粘贴有效的中继链接"}
-            return self._init_with_relay_uri(clean_uri, label, relay_mode="custom")
-
-        # Empty URI: keep current relay mode and update only the local device label
+        prev_label = self._resolve_device_label(cfg_dir)
+        clean = clamp_device_label(label, prev_label or DEFAULT_DEVICE_LABEL)
         ks = self._read_keystore_dict(cfg_dir)
         meta = self._read_sync_meta(cfg_dir)
         info = self._extract_status_from_keystore(ks)
+
         if not info["configured"]:
             builtin_uri = _unseal_builtin_relay_uri()
-            if builtin_uri:
-                init_res = self._init_with_relay_uri(builtin_uri, label, relay_mode="builtin")
+            if builtin_uri and self.bin_path is not None:
+                init_res = self._init_with_relay_uri(builtin_uri, clean, relay_mode="builtin")
                 if init_res.get("ok"):
                     return init_res
-            # Offline fallback: still persist label locally for next lazy init
-            self._write_sync_meta(
-                cfg_dir,
-                {
-                    "relayMode": "builtin" if _has_builtin_relay() else "custom",
-                    "deviceLabel": label,
-                },
-            )
+            relay_mode = self._resolve_relay_mode(ks, meta)
+            self._write_sync_meta(cfg_dir, {"relayMode": relay_mode, "deviceLabel": clean})
             self._persist_state()
             st = self.get_status()
             return {
@@ -773,31 +732,73 @@ class SyncEngine:
                 "relayMode": st["relayMode"],
                 "hasBuiltinRelay": st["hasBuiltinRelay"],
                 "deviceId": st["deviceId"],
-                "deviceLabel": label,
+                "deviceLabel": clean,
                 "relayHost": "",
                 "status": st,
             }
 
         relay_mode = self._resolve_relay_mode(ks, meta)
-        self._update_keystore_local_label(cfg_dir, label)
-        self._write_sync_meta(
-            cfg_dir,
-            {
-                "relayMode": relay_mode,
-                "deviceLabel": label,
-            },
-        )
+        self._update_keystore_local_label(cfg_dir, clean)
+        self._write_sync_meta(cfg_dir, {"relayMode": relay_mode, "deviceLabel": clean})
         self._persist_state()
         st = self.get_status()
+
+        if broadcast and clean != prev_label and self.bin_path is not None:
+            devices_map = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+            peer_ids = [
+                str(did)
+                for did, card in devices_map.items()
+                if did and isinstance(card, dict) and not card.get("revoked", False)
+            ]
+            local_id = str(st.get("deviceId") or ks.get("device_id") or "")
+            if peer_ids:
+                with self._lock:
+                    ep = self._closed_epoch
+                if _sync_broadcast:
+                    self._broadcast_device_rename(clean, peer_ids, local_id, ep)
+                else:
+                    threading.Thread(
+                        target=self._broadcast_device_rename,
+                        args=(clean, peer_ids, local_id, ep),
+                        daemon=True,
+                    ).start()
+
         return {
             "ok": True,
             "relayMode": relay_mode,
             "hasBuiltinRelay": st["hasBuiltinRelay"],
             "deviceId": st["deviceId"],
-            "deviceLabel": label,
+            "deviceLabel": clean,
             "relayHost": "",
             "status": st,
         }
+
+    def _broadcast_device_rename(self, new_label: str, peer_ids: list[str], local_id: str, epoch: int) -> int:
+        return broadcast_device_rename_on_engine(
+            self,
+            new_label,
+            peer_ids,
+            local_id,
+            epoch,
+            app_id=SYNCTOOL_APP_ID,
+            platform_name="macos" if sys.platform == "darwin" else "windows",
+        )
+
+    def configure_relay(self, relay_uri: str = "", device_label: str = "") -> dict[str, Any]:
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        raw_uri = (relay_uri or "").strip()
+        if not raw_uri:
+            return self.set_device_label(device_label)
+        try:
+            cfg_dir = self._ensure_hydrated()
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        label = self._resolve_device_label(cfg_dir, device_label)
+        clean_uri = extract_relay_uri(raw_uri)
+        if not clean_uri:
+            return {"ok": False, "error": "请粘贴有效的中继链接"}
+        return self._init_with_relay_uri(clean_uri, label, relay_mode="custom")
 
     def use_default_relay(self, device_label: str = "") -> dict[str, Any]:
         if self.bin_path is None:
@@ -930,7 +931,7 @@ class SyncEngine:
         auto_note_id = ""
 
         with sess.lock:
-            if sess.state in ("starting", "waiting", "awaiting_sas", "sending"):
+            if sess.state in ("starting", "waiting", "awaiting_sas", "sending", "receiving"):
                 if rc == 0:
                     if sess.kind == "pair_offer" and sess.pending_note_id and sess.device and sess.device.get("id"):
                         sess.state = "sending"
@@ -1009,27 +1010,60 @@ class SyncEngine:
             elif ev_name == "sas_ready":
                 with sess.lock:
                     sess.sas = str(msg.get("sas") or "")
+                    if not sess.role:
+                        sess.role = "responder"
                     sess.state = "awaiting_sas"
                     sess.ready_event.set()
             elif ev_name == "awaiting_sas":
+                role = str(msg.get("role") or "")
+                auto_ack = False
                 with sess.lock:
                     if msg.get("sas"):
                         sess.sas = str(msg.get("sas") or "")
-                    sess.role = str(msg.get("role") or "")
+                    if role:
+                        sess.role = role
+                    eff_role = sess.role
                     sess.state = "awaiting_sas"
+                    if eff_role == "responder" and not sess.responder_acked:
+                        sess.responder_acked = True
+                        auto_ack = True
+                    elif eff_role == "initiator":
+                        sess.sas_attempts += 1
                     sess.ready_event.set()
+                if auto_ack and sess.proc.poll() is None and sess.proc.stdin is not None and not sess.proc.stdin.closed:
+                    with contextlib.suppress(OSError):
+                        sess.proc.stdin.write("y\n")
+                        sess.proc.stdin.flush()
+            elif ev_name == "transfer_progress":
+                with sess.lock:
+                    sess.transfer_stage = str(msg.get("stage") or "transferring")
+                    sess.bytes_done = int(msg.get("bytes_done") or 0)
+                    sess.bytes_total = int(msg.get("bytes_total") or 0)
+                    if sess.kind == "recv" and sess.state in ("waiting", "awaiting_sas"):
+                        sess.state = "receiving"
+                    elif sess.kind == "oneshot" and sess.state in ("waiting", "awaiting_sas"):
+                        sess.state = "sending"
         elif mtype == "result":
             data = msg.get("data")
             imported: list[dict[str, Any]] = []
             if sess.kind == "recv" and isinstance(data, dict):
-                try:
-                    imported = self._import_pulled_parcel(data.get("manifest"), data.get("files") or [])
-                except Exception as exc:
-                    with sess.lock:
-                        sess.state = "failed"
-                        sess.error = redact_secrets(str(exc)) or "导入笔记失败"
-                        sess.ready_event.set()
-                    return
+                manifest = data.get("manifest")
+                minfo = self._observe_verified_manifest(
+                    manifest,
+                    is_note_transfer=not bool(extract_manifest_peer_info(manifest)["isProfile"]),
+                )
+                if not minfo["isProfile"]:
+                    try:
+                        imported = self._import_pulled_parcel(manifest, data.get("files") or [])
+                    except Exception as exc:
+                        with sess.lock:
+                            sess.state = "failed"
+                            sess.error = redact_secrets(str(exc)) or "导入笔记失败"
+                            sess.ready_event.set()
+                        return
+            elif sess.kind in ("pair_offer", "pair_accept") and isinstance(data, dict) and data.get("device_id"):
+                pts = int(data.get("paired_at") or int(time.time()))
+                self._record_peer_activity(str(data["device_id"]), transfer_ts=pts, label_ts=pts)
             with sess.lock:
                 sess.result = data
                 if sess.kind in ("pair_offer", "pair_accept"):
@@ -1075,6 +1109,10 @@ class SyncEngine:
                 "expiresAt": sess.expires_at,
                 "sas": sess.sas,
                 "role": sess.role,
+                "sasAttempts": sess.sas_attempts,
+                "transferStage": sess.transfer_stage,
+                "bytesDone": sess.bytes_done,
+                "bytesTotal": sess.bytes_total,
                 "peerLabel": str((sess.device or {}).get("label") or ""),
                 "device": sess.device,
                 "imported": list(sess.imported),
@@ -1179,11 +1217,87 @@ class SyncEngine:
         if sess is None:
             return {"ok": True, "sessionId": session_id, "state": "cancelled"}
         with sess.lock:
+            was_init_sas = sess.state == "awaiting_sas" and sess.role == "initiator"
             sess.state = "cancelled"
-        self._terminate_session(sess)
+        self._terminate_session(sess, graceful_eof=was_init_sas)
         return {"ok": True, "sessionId": session_id, "state": "cancelled"}
 
-    # ---- Device Management ----
+    # ---- Device Management & Lifecycle ----
+
+    def _has_active_session(self) -> bool:
+        terminal = {"paired", "sent", "received", "failed", "cancelled"}
+        with self._lock:
+            return any(s.finished_at == 0.0 and s.state not in terminal for s in self._sessions.values())
+
+    def _record_peer_activity(
+        self,
+        dev_id: str,
+        *,
+        transfer_ts: int | None = None,
+        label_ts: int | None = None,
+    ) -> None:
+        did = (dev_id or "").strip()
+        if not did or not getattr(self._vault, "is_unlocked", False):
+            return
+        try:
+            cfg_dir = self._ensure_hydrated()
+            meta = self._read_sync_meta(cfg_dir)
+            updates: dict[str, Any] = {}
+            if transfer_ts is not None:
+                tx_map = dict(meta.get("deviceLastTransferAt") or {})
+                tx_map[did] = max(int(tx_map.get(did) or 0), int(transfer_ts))
+                updates["deviceLastTransferAt"] = tx_map
+            if label_ts is not None:
+                lbl_map = dict(meta.get("deviceLabelUpdatedAt") or {})
+                lbl_map[did] = max(int(lbl_map.get(did) or 0), int(label_ts))
+                updates["deviceLabelUpdatedAt"] = lbl_map
+            if updates:
+                self._write_sync_meta(cfg_dir, updates)
+        except Exception:
+            pass
+
+    def _rename_paired_device_in_keystore(self, cfg_dir: Path, dev_id: str, new_label: str) -> None:
+        clean = (new_label or "").strip()[:64]
+        if not clean:
+            return
+        ks_path = cfg_dir / "keystore.json"
+        ks = self._read_keystore_dict(cfg_dir)
+        devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+        card = devices.get(dev_id)
+        if isinstance(card, dict) and card.get("label") != clean:
+            card["label"] = clean
+            tmp = cfg_dir / f"keystore.{secrets.token_hex(4)}.tmp"
+            tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, ks_path)
+
+    def _observe_verified_manifest(
+        self,
+        manifest: Any,
+        *,
+        fallback_ts: Any = 0,
+        is_note_transfer: bool = False,
+    ) -> dict[str, Any]:
+        return observe_verified_manifest_on_engine(
+            self, manifest, fallback_ts=fallback_ts, is_note_transfer=is_note_transfer
+        )
+
+    def _burn_profile_items(self, item_ids: list[str], epoch: int) -> None:
+        burn_profile_items_on_engine(self, item_ids, epoch, SYNCTOOL_APP_ID)
+
+    def prune_inactive_devices(
+        self,
+        *,
+        force: bool = False,
+        now_sec: int | None = None,
+        pending_inbox_senders: set[str] | None = None,
+    ) -> list[str]:
+        return prune_inactive_devices_on_engine(
+            self,
+            app_id=SYNCTOOL_APP_ID,
+            force=force,
+            now_sec=now_sec,
+            pending_inbox_senders=pending_inbox_senders,
+        )
 
     def list_devices(self) -> dict[str, Any]:
         if self.bin_path is None:
@@ -1191,6 +1305,7 @@ class SyncEngine:
         init_res = self._ensure_relay_initialized()
         if not init_res.get("ok"):
             return init_res
+        self.prune_inactive_devices(force=True)
         try:
             rc, _, data, err_obj = self._run_cli(["device", "list"], timeout=15.0)
             if rc != 0 or err_obj is not None:
@@ -1223,6 +1338,17 @@ class SyncEngine:
             rc, _, _, err_obj = self._run_cli(["device", "revoke", dev_id], timeout=20.0)
             if rc != 0 or err_obj is not None:
                 return {"ok": False, "error": _map_sync_error(err_obj, "移除设备失败")}
+            with contextlib.suppress(Exception):
+                cfg_dir = self._ensure_hydrated()
+                meta = self._read_sync_meta(cfg_dir)
+                tx_map = dict(meta.get("deviceLastTransferAt") or {})
+                lbl_map = dict(meta.get("deviceLabelUpdatedAt") or {})
+                tx_map.pop(dev_id, None)
+                lbl_map.pop(dev_id, None)
+                self._write_sync_meta(cfg_dir, {"deviceLastTransferAt": tx_map, "deviceLabelUpdatedAt": lbl_map})
+            if hasattr(self._vault, "clear_peer_autopush"):
+                with contextlib.suppress(Exception):
+                    self._vault.clear_peer_autopush(dev_id)
             self._persist_state()
             return {"ok": True, "deviceId": dev_id}
         except PermissionError as exc:
@@ -1233,31 +1359,7 @@ class SyncEngine:
     # ---- Note Packing & Unpacking ----
 
     def _collect_note_asset_ids(self, note: dict[str, Any]) -> list[str]:
-        found: list[str] = []
-        seen: set[str] = set()
-
-        def _add(aid: Any) -> None:
-            s = str(aid or "").strip().lower()
-            if _ASSET_ID_RE.match(s) and s not in seen:
-                seen.add(s)
-                found.append(s)
-
-        def _walk(obj: Any) -> None:
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    if k in ("assetId", "asset_id", "snapshotAssetId"):
-                        _add(v)
-                    else:
-                        _walk(v)
-            elif isinstance(obj, list):
-                for item in obj:
-                    _walk(item)
-            elif isinstance(obj, str) and "data-asset-id" in obj:
-                for m in _HTML_ASSET_RE.findall(obj):
-                    _add(m)
-
-        _walk(note.get("content"))
-        return found
+        return collect_note_asset_ids(note)
 
     def _stage_note_for_send(self, note_id: str) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
         """Decrypt note + referenced assets into a private temp dir for `synctool send` (runnote.note.v2)."""
@@ -1337,6 +1439,7 @@ class SyncEngine:
             rc, _, data, err_obj = self._run_cli(args, timeout=120.0)
             if rc != 0 or err_obj is not None or not isinstance(data, dict):
                 return {"ok": False, "error": _map_sync_error(err_obj, "发送笔记失败")}
+            self._record_peer_activity(dev_id, transfer_ts=int(time.time()))
             self._persist_state()
 
             ks_label, ks_platform = self._lookup_device_meta(dev_id)
@@ -1381,105 +1484,10 @@ class SyncEngine:
             _secure_delete_dir(stage_dir)
 
     def share_note(self, note_id: str, device_id: str = "", mode: str = "qr") -> dict[str, Any]:
-        """Unified 'Match-First -> Auto-Send' entry for the right-side share drop dock."""
-        if not note_id:
-            return {"ok": False, "error": "请选择要分享的笔记"}
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
-        init_res = self._ensure_relay_initialized()
-        if not init_res.get("ok"):
-            return init_res
-
-        # Ensure note exists before matching/sending
-        try:
-            self._vault.get_note(note_id)
-        except FileNotFoundError:
-            return {"ok": False, "error": "找不到该笔记"}
-
-        dev_id = (device_id or "").strip()
-        if dev_id:
-            # Paired device: fast match/reachability verification -> immediate v2 send
-            ping_res = self.ping()
-            if not ping_res.get("ok"):
-                return {"ok": False, "error": ping_res.get("error") or "无法连接中继服务"}
-
-            ks_label, ks_platform = self._lookup_device_meta(dev_id)
-            send_res = self.send_note(dev_id, note_id, peer_label=ks_label, peer_platform=ks_platform)
-            if not send_res.get("ok"):
-                return send_res
-            return {
-                "ok": True,
-                "state": "completed",
-                "phase": "sent",
-                "noteId": note_id,
-                "deviceId": dev_id,
-                "peerLabel": send_res.get("peerLabel") or ks_label or "已配对设备",
-                "latencyMs": int(ping_res.get("latencyMs") or 0),
-                "summary": send_res.get("summary"),
-            }
-
-        # Unpaired / New device: start pair offer (--include-relay) bound to pending_note_id
-        m = (mode or "qr").strip().lower()
-        if m not in ("qr", "sas"):
-            m = "qr"
-        args = ["pair", "offer", "--mode", m, "--include-relay"]
-        try:
-            sess = self._spawn_session(
-                kind="pair_offer",
-                mode=m,
-                sub_args=args,
-                pending_note_id=note_id,
-                phase="matching",
-                wait_ready_sec=10.0,
-            )
-            return self._serialize_session(sess)
-        except PermissionError as exc:
-            return {"ok": False, "error": str(exc)}
-        except Exception:
-            return {"ok": False, "error": "发起匹配失败"}
+        return share_note_on_engine(self, note_id, device_id=device_id, mode=mode)
 
     def push_note(self, note_id: str, device_id: str = "") -> dict[str, Any]:
-        """Push updated revision of a synced note to its paired peer(s)."""
-        if not note_id:
-            return {"ok": False, "error": "请选择笔记"}
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
-        try:
-            note = self._vault.get_note(note_id)
-        except FileNotFoundError:
-            return {"ok": False, "error": "找不到该笔记"}
-
-        dev_id = (device_id or "").strip()
-        sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-        peers = sync_meta.get("peers") if isinstance(sync_meta.get("peers"), dict) else {}
-
-        targets: list[tuple[str, str, str]] = []
-        if dev_id:
-            pinfo = peers.get(dev_id) or {}
-            targets.append((dev_id, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
-        else:
-            for pid, pinfo in peers.items():
-                if pid and not pid.startswith("peer:") and isinstance(pinfo, dict):
-                    targets.append((pid, str(pinfo.get("label") or ""), str(pinfo.get("platform") or "")))
-
-        if not targets:
-            return {"ok": False, "error": "该笔记尚未关联设备"}
-
-        pushed = 0
-        last_err = ""
-        latest_summary = None
-        for pid, plabel, pplat in targets:
-            res = self.send_note(pid, note_id, peer_label=plabel, peer_platform=pplat)
-            if res.get("ok"):
-                pushed += 1
-                if res.get("summary"):
-                    latest_summary = res["summary"]
-            else:
-                last_err = str(res.get("error") or "发送失败")
-
-        if pushed == 0:
-            return {"ok": False, "error": last_err or "同步失败"}
-        return {"ok": True, "pushedCount": pushed, "summary": latest_summary}
+        return push_note_on_engine(self, note_id, device_id=device_id)
 
     def check_inbox(self) -> dict[str, Any]:
         """Quiet inbox check for topbar badge polling (never noisy when unconfigured or unpaired)."""
@@ -1498,6 +1506,8 @@ class SyncEngine:
         if not res.get("ok"):
             return {"ok": True, "count": 0, "items": []}
         items = res.get("items") or []
+        pending_senders = {str(it.get("senderDeviceId") or "") for it in items if it.get("senderDeviceId")}
+        self.prune_inactive_devices(force=False, pending_inbox_senders=pending_senders)
         return {"ok": True, "count": len(items), "items": items}
 
     def send_oneshot(self, note_id: str, mode: str = "qr") -> dict[str, Any]:
@@ -1585,77 +1595,7 @@ class SyncEngine:
                 _secure_delete_dir(out_dir)
 
     def list_inbox(self) -> dict[str, Any]:
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
-        init_res = self._ensure_relay_initialized()
-        if not init_res.get("ok"):
-            return init_res
-        try:
-            rc, _, data, err_obj = self._run_cli(["inbox", "list", "--app", SYNCTOOL_APP_ID], timeout=25.0)
-            if rc != 0 or err_obj is not None:
-                return {"ok": False, "error": _map_sync_error(err_obj, "获取收件箱失败")}
-            self._persist_state()
-            items: list[dict[str, Any]] = []
-            for entry in data or []:
-                if not isinstance(entry, dict):
-                    continue
-                manifest = entry.get("manifest") if isinstance(entry.get("manifest"), dict) else {}
-                inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
-                sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
-                items.append(
-                    {
-                        "itemId": str(entry.get("item_id") or ""),
-                        "title": str(inline.get("title") or "未命名笔记"),
-                        "noteType": str(inline.get("noteType") or "text"),
-                        "senderLabel": str(sender.get("label") or "已配对设备"),
-                        "createdAt": _ts_to_iso(entry.get("created_at") or manifest.get("created_at")),
-                        "size": int(entry.get("total_bytes") or 0),
-                    }
-                )
-            return {"ok": True, "items": items}
-        except PermissionError as exc:
-            return {"ok": False, "error": str(exc)}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "刷新收件箱超时"}
-        except Exception:
-            return {"ok": False, "error": "获取收件箱失败"}
+        return list_inbox_on_engine(self, SYNCTOOL_APP_ID)
 
     def pull_inbox(self, item_id: str | None = None) -> dict[str, Any]:
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
-        init_res = self._ensure_relay_initialized()
-        if not init_res.get("ok"):
-            return init_res
-        out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
-        try:
-            os.chmod(out_dir, 0o700)
-        except OSError:
-            pass
-        try:
-            self._ensure_hydrated()
-            args = ["inbox", "pull", "--app", SYNCTOOL_APP_ID, "--out", str(out_dir)]
-            if item_id and str(item_id).strip():
-                args.extend(["--item", str(item_id).strip()])
-            else:
-                args.append("--all")
-
-            rc, _, data, err_obj = self._run_cli(args, timeout=120.0)
-            if rc != 0 or err_obj is not None:
-                return {"ok": False, "error": _map_sync_error(err_obj, "接收笔记失败")}
-
-            imported: list[dict[str, Any]] = []
-            for item in data or []:
-                if not isinstance(item, dict):
-                    continue
-                imported.extend(self._import_pulled_parcel(item.get("manifest"), item.get("files") or []))
-
-            self._persist_state()
-            return {"ok": True, "imported": imported, "count": len(imported)}
-        except PermissionError as exc:
-            return {"ok": False, "error": str(exc)}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "接收笔记超时"}
-        except Exception:
-            return {"ok": False, "error": "接收笔记失败"}
-        finally:
-            _secure_delete_dir(out_dir)
+        return pull_inbox_on_engine(self, SYNCTOOL_APP_ID, item_id=item_id)
