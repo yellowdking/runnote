@@ -30,6 +30,7 @@ SYNC_STATE_MAP = {
     "awaiting_sas": "sas_required",
     "sas_required": "sas_required",
     "sending": "sending",
+    "receiving": "receiving",
     "paired": "completed",
     "sent": "completed",
     "received": "completed",
@@ -113,6 +114,13 @@ class RunNoteApi:
 
                 self._sync_engine = SyncEngine(self._vault)
             return self._sync_engine
+
+    def _cancel_autopush_timer(self, note_id: str) -> None:
+        with self._lock:
+            prev = self._autopush_timers.pop(note_id, None)
+            if prev is not None:
+                with contextlib.suppress(Exception):
+                    prev.cancel()
 
     def _cancel_all_autopush_timers(self) -> None:
         with self._lock:
@@ -259,7 +267,15 @@ class RunNoteApi:
             self._apply_tray_from_config(cfg)
             return {"ok": True, **data}
 
-        return self._safe_call(_run)
+        res = self._safe_call(_run)
+        if res.get("ok") and self._vault.sync_state_path.is_file():
+            threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
+        return res
+
+    def _prune_sync_devices_bg(self) -> None:
+        with contextlib.suppress(Exception):
+            if self._vault.is_unlocked:
+                self._get_sync_engine().prune_inactive_devices(force=True)
 
     def lock_vault(self) -> dict[str, Any]:
         def _run():
@@ -365,6 +381,7 @@ class RunNoteApi:
 
     def delete_note(self, note_id: str, permanent: bool = False) -> dict[str, Any]:
         def _run():
+            self._cancel_autopush_timer(note_id)
             self._vault.delete_note(note_id, permanent=bool(permanent))
             if permanent:
                 try:
@@ -375,8 +392,23 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
+    def empty_trash(self) -> dict[str, Any]:
+        def _run():
+            for nid, entry in list(self._vault._index.items()):
+                if entry.get("trashed"):
+                    self._cancel_autopush_timer(nid)
+            removed = self._vault.empty_trash()
+            return {"ok": True, "removedCount": removed}
+
+        return self._safe_call(_run)
+
     def restore_note(self, note_id: str) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "summary": self._vault.restore_note(note_id)})
+        def _run():
+            summary = self._vault.restore_note(note_id)
+            self._schedule_autopush_if_needed(note_id, summary)
+            return {"ok": True, "summary": summary}
+
+        return self._safe_call(_run)
 
     def duplicate_note(self, note_id: str) -> dict[str, Any]:
         def _run():
@@ -404,6 +436,7 @@ class RunNoteApi:
     def restore_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
         def _run():
             note, summary = self._vault.restore_note_version(note_id, version_id)
+            self._schedule_autopush_if_needed(note_id, summary)
             return {"ok": True, "note": note, "summary": summary}
 
         return self._safe_call(_run)
@@ -813,6 +846,9 @@ class RunNoteApi:
 
     def sync_get_status(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.get_status())
+
+    def sync_set_device_label(self, label: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.set_device_label(label or ""))
 
     def sync_configure_relay(self, uri: str = "", label: str = "") -> dict[str, Any]:
         def _do(e):
