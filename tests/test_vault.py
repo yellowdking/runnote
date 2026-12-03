@@ -897,6 +897,7 @@ class TestPortableVault(unittest.TestCase):
         mf = json.loads(vm_android.manifest_path.read_text(encoding="utf-8"))
         mf["kdf"]["keyLen"] = mf["kdf"].pop("key_len")
         vm_android.manifest_path.write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")
+
         android_bak = self.root / "android_export.rnbak"
         vm_android.export_backup(android_bak)
 
