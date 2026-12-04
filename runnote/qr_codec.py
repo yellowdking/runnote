@@ -1225,7 +1225,7 @@ def handle_session_message_on_engine(engine: Any, sess: Any, msg: dict[str, Any]
                 elif eff_role == "initiator":
                     sess.sas_attempts += 1
                 sess.ready_event.set()
-            if auto_ack and sess.proc.poll() is None and sess.proc.stdin is not None and not sess.proc.stdin.closed:
+            if auto_ack and sess.proc is not None and sess.proc.poll() is None and sess.proc.stdin is not None and not sess.proc.stdin.closed:
                 with contextlib.suppress(OSError):
                     sess.proc.stdin.write("y\n")
                     sess.proc.stdin.flush()
