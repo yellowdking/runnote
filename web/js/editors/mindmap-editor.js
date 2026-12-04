@@ -15,6 +15,9 @@ const STYLE_ID = 'runnote-mindmap-editor-styles';
 const MAX_HISTORY = 60;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 3.0;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif';
+const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 const MORANDI_BRANCH_COLORS = [
   { id: '#4B8B78', name: '青瓷', light: '#4B8B78', dark: '#6BB39B' },
@@ -61,7 +64,7 @@ function injectStyles() {
   background-image: radial-gradient(rgba(45, 58, 52, 0.09) 1px, transparent 1px);
   background-size: 24px 24px;
   border-radius: var(--radius-canvas, 18px);
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   color: var(--text-primary, #232B27);
   outline: none;
 }
@@ -501,7 +504,7 @@ function injectStyles() {
   padding: 1px 6px;
   border-radius: 6px;
   font-size: 11px;
-  font-family: var(--font-mono, 'Cascadia Mono', Consolas, monospace);
+  font-family: var(--font-mono, 'SF Mono', Menlo, 'Cascadia Mono', Consolas, monospace);
   background: var(--bg-inset, #F0EFE9);
   color: var(--text-primary, #232B27);
   margin-right: 4px;
@@ -718,10 +721,10 @@ function wrapText(text, font, maxTextWidth) {
 function measureNodeBox(text, depth) {
   const cfg =
     depth === 0
-      ? { font: '600 16.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 16.5, lh: 23.5, padX: 46, padY: 26, minW: 126, maxTextW: 214, extraDot: 0, radius: 16 }
+      ? { font: `600 16.5px ${CANVAS_FONT_SANS}`, fontSize: 16.5, lh: 23.5, padX: 46, padY: 26, minW: 126, maxTextW: 214, extraDot: 0, radius: 16 }
       : depth === 1
-      ? { font: '500 14.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 14.5, lh: 21, padX: 34, padY: 18, minW: 92, maxTextW: 184, extraDot: 15, radius: 13 }
-      : { font: '400 13.5px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif', fontSize: 13.5, lh: 19.6, padX: 28, padY: 13, minW: 72, maxTextW: 176, extraDot: 14, radius: 12 };
+      ? { font: `500 14.5px ${CANVAS_FONT_SANS}`, fontSize: 14.5, lh: 21, padX: 34, padY: 18, minW: 92, maxTextW: 184, extraDot: 15, radius: 13 }
+      : { font: `400 13.5px ${CANVAS_FONT_SANS}`, fontSize: 13.5, lh: 19.6, padX: 28, padY: 13, minW: 72, maxTextW: 176, extraDot: 14, radius: 12 };
 
   const { lines, maxLineWidth } = wrapText(text || '新主题', cfg.font, cfg.maxTextW);
   const w = Math.ceil(Math.max(cfg.minW, maxLineWidth + cfg.padX + cfg.extraDot));
@@ -793,7 +796,10 @@ export function createEditor(container, note, ctx = {}) {
   let selectedId = state.rootId;
   let editingId = null;
   let editingPrevText = '';
+  let editingInputEl = null;
+  let editingDirty = false;
   let openPopover = null; // null | 'color' | 'help'
+  let destroyed = false;
 
   // Layout cache
   let layoutMap = new Map(); // id -> { id, node, x, y, w, h, cx, cy, depth, side, colorId, visibleChildren, totalChildren, hiddenDescendantCount, metrics }
@@ -889,7 +895,7 @@ export function createEditor(container, note, ctx = {}) {
     <div><span class="rn-mm-kbd">Enter</span>添加同级节点</div>
     <div><span class="rn-mm-kbd">Space</span>或双击编辑文字</div>
     <div><span class="rn-mm-kbd">方向键</span>在节点间导航</div>
-    <div><span class="rn-mm-kbd">Del</span>删除选中分支</div>
+    <div><span class="rn-mm-kbd">${IS_MAC ? '⌫' : 'Del'}</span>删除选中分支</div>
     <div><span class="rn-mm-kbd">拖拽节点</span>重挂父节点</div>
   `;
   root.appendChild(helpPopover);
@@ -924,11 +930,11 @@ export function createEditor(container, note, ctx = {}) {
   toolbar.appendChild(sep());
   toolbar.appendChild(makeBtn('color', ICONS.palette, '配色', '分支配色'));
   toolbar.appendChild(makeBtn('layout', ICONS.layoutBalanced, '左右均衡', '切换排版：左右均衡 / 向右树'));
-  toolbar.appendChild(makeBtn('fit', ICONS.fit, '', '居中适配视图 (Ctrl+0)'));
+  toolbar.appendChild(makeBtn('fit', ICONS.fit, '', IS_MAC ? '居中适配视图 (⌘0)' : '居中适配视图 (Ctrl+0)'));
   toolbar.appendChild(sep());
-  toolbar.appendChild(makeBtn('undo', ICONS.undo, '', '撤销 (Ctrl+Z)'));
-  toolbar.appendChild(makeBtn('redo', ICONS.redo, '', '重做 (Ctrl+Y)'));
-  toolbar.appendChild(makeBtn('delete', ICONS.trash, '', '删除选中分支 (Del)', 'is-danger'));
+  toolbar.appendChild(makeBtn('undo', ICONS.undo, '', IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'));
+  toolbar.appendChild(makeBtn('redo', ICONS.redo, '', IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'));
+  toolbar.appendChild(makeBtn('delete', ICONS.trash, '', IS_MAC ? '删除选中分支 (⌫)' : '删除选中分支 (Del)', 'is-danger'));
 
   // Color popover chips
   const colorChips = [];
@@ -1240,6 +1246,7 @@ export function createEditor(container, note, ctx = {}) {
 
     // Render HTML pill nodes
     worldLayer.innerHTML = '';
+    editingInputEl = null;
     for (const info of layoutMap.values()) {
       const el = document.createElement('div');
       const depthClass = info.depth === 0 ? 'is-root' : info.depth === 1 ? 'is-depth-1' : 'is-depth-2';
@@ -1273,8 +1280,31 @@ export function createEditor(container, note, ctx = {}) {
         ta.className = 'rn-mm-edit-input';
         ta.value = info.node.text;
         ta.rows = Math.max(1, info.metrics.lines.length);
+        editingInputEl = ta;
         ta.addEventListener('pointerdown', (e) => e.stopPropagation());
+        ta.addEventListener('input', (e) => {
+          if (!e.isComposing && !destroyed && editingId === info.id) {
+            editingDirty = true;
+            ctx.onChange?.(getContent());
+          }
+        });
+        ta.addEventListener('compositionend', () => {
+          if (!destroyed && editingId === info.id) {
+            editingDirty = true;
+            ctx.onChange?.(getContent());
+          }
+        });
         ta.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) {
+            e.stopPropagation();
+            return;
+          }
+          if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+            const k = e.key.toLowerCase();
+            if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
+              return;
+            }
+          }
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             e.stopPropagation();
@@ -1293,12 +1323,13 @@ export function createEditor(container, note, ctx = {}) {
           }
         });
         ta.addEventListener('blur', () => {
-          if (editingId === info.id) {
+          if (editingId === info.id && !destroyed) {
             commitInlineEdit(ta.value);
           }
         });
         el.appendChild(ta);
         requestAnimationFrame(() => {
+          if (destroyed || editingId !== info.id) return;
           ta.focus();
           ta.select();
         });
@@ -1358,33 +1389,44 @@ export function createEditor(container, note, ctx = {}) {
     selectedId = id;
     editingId = id;
     editingPrevText = state.nodes[id].text;
+    editingDirty = false;
     setPopover(null);
     rebuildAndRender();
   }
 
-  function commitInlineEdit(newText) {
+  function commitInlineEdit(newText, emitChange = true, restoreFocus = true) {
     if (!editingId) return;
     const id = editingId;
     editingId = null;
+    editingInputEl = null;
+    editingDirty = false;
     const node = state.nodes[id];
     if (node) {
       const cleaned = String(newText ?? '').trim();
       const finalText = cleaned || editingPrevText || '新主题';
       const changed = finalText !== editingPrevText;
       node.text = finalText;
-      if (changed) pushHistory(true);
+      if (changed) pushHistory(emitChange);
     }
-    rebuildAndRender();
-    stage.focus({ preventScroll: true });
+    if (!destroyed) {
+      rebuildAndRender();
+      if (restoreFocus) stage.focus({ preventScroll: true });
+    }
   }
 
   function cancelInlineEdit() {
     if (!editingId) return;
+    const wasDirty = editingDirty;
     const node = state.nodes[editingId];
     if (node) node.text = editingPrevText;
     editingId = null;
-    rebuildAndRender();
-    stage.focus({ preventScroll: true });
+    editingInputEl = null;
+    editingDirty = false;
+    if (!destroyed) {
+      rebuildAndRender();
+      if (wasDirty) ctx.onChange?.(getContent());
+      stage.focus({ preventScroll: true });
+    }
   }
 
   function addChildNode(parentId) {
@@ -1649,8 +1691,21 @@ export function createEditor(container, note, ctx = {}) {
     }
   };
 
+  const onWindowPointerCancel = () => {
+    if (isPanning) {
+      isPanning = false;
+      panStart = null;
+      stage.classList.remove('is-panning');
+    }
+    if (dragNode) {
+      cleanupDrag();
+    }
+  };
+
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+  window.addEventListener('blur', onWindowPointerCancel);
 
   // Smooth Wheel pan & Ctrl+wheel zoom
   stage.addEventListener(
@@ -1794,7 +1849,8 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   const onKeyDown = (e) => {
-    if (!container.isConnected) return;
+    if (!container.isConnected || destroyed) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (editingId) return;
     if (isExternalInputFocused()) return;
@@ -1932,7 +1988,7 @@ export function createEditor(container, note, ctx = {}) {
         .map((ln, idx) => `<tspan x="${round1(tx)}" y="${round1(startY + idx * info.metrics.lh)}">${escapeXml(ln)}</tspan>`)
         .join('');
       parts.push(
-        `<text fill="${textFill}" font-size="${info.metrics.fontSize}" font-weight="${fw}" text-anchor="${anchor}" font-family="Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif">${tspans}</text>`
+        `<text fill="${textFill}" font-size="${info.metrics.fontSize}" font-weight="${fw}" text-anchor="${anchor}" font-family="${SVG_FONT_SANS}">${tspans}</text>`
       );
 
       // Collapsed badge
@@ -1941,7 +1997,7 @@ export function createEditor(container, note, ctx = {}) {
         const by = info.cy - 10;
         parts.push(`<rect x="${round1(bx)}" y="${round1(by)}" width="24" height="20" rx="10" fill="${col}"/>`);
         parts.push(
-          `<text x="${round1(bx + 12)}" y="${round1(info.cy + 4)}" fill="#FCFBF8" font-size="11" font-weight="600" text-anchor="middle" font-family="Microsoft YaHei UI, Segoe UI, sans-serif">+${info.hiddenDescendantCount}</text>`
+          `<text x="${round1(bx + 12)}" y="${round1(info.cy + 4)}" fill="#FCFBF8" font-size="11" font-weight="600" text-anchor="middle" font-family="${SVG_FONT_SANS}">+${info.hiddenDescendantCount}</text>`
         );
       }
     }
@@ -2065,7 +2121,7 @@ export function createEditor(container, note, ctx = {}) {
         c.fillStyle = col;
         c.fill();
         c.fillStyle = '#FCFBF8';
-        c.font = '600 11px "Microsoft YaHei UI", "Segoe UI", sans-serif';
+        c.font = `600 11px ${CANVAS_FONT_SANS}`;
         c.textAlign = 'center';
         c.textBaseline = 'middle';
         c.fillText(`+${info.hiddenDescendantCount}`, bx + 12, info.cy + 0.5);
@@ -2127,6 +2183,12 @@ export function createEditor(container, note, ctx = {}) {
   /* ---------- Public Contract Methods ---------- */
 
   function getContent() {
+    const nodesOut = deepClone(state.nodes);
+    if (editingId && nodesOut[editingId]) {
+      const liveVal = editingInputEl ? editingInputEl.value : state.nodes[editingId]?.text;
+      const cleaned = String(liveVal ?? '').trim();
+      nodesOut[editingId].text = cleaned || editingPrevText || '新主题';
+    }
     return {
       layout: state.layout,
       viewport: {
@@ -2135,7 +2197,7 @@ export function createEditor(container, note, ctx = {}) {
         zoom: round2(state.viewport.zoom),
       },
       rootId: state.rootId,
-      nodes: deepClone(state.nodes),
+      nodes: nodesOut,
     };
   }
 
@@ -2156,10 +2218,16 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   function destroy() {
+    if (editingId) {
+      commitInlineEdit(editingInputEl ? editingInputEl.value : editingPrevText, false, false);
+    }
+    destroyed = true;
     cleanupDrag();
     resizeObserver.disconnect();
     window.removeEventListener('pointermove', onWindowPointerMove);
     window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+    window.removeEventListener('blur', onWindowPointerCancel);
     window.removeEventListener('keydown', onKeyDown);
     document.removeEventListener('click', onDocClick);
     container.innerHTML = '';
@@ -2183,6 +2251,7 @@ export function createEditor(container, note, ctx = {}) {
   rebuildAndRender();
   updateCompactLayout();
   requestAnimationFrame(() => {
+    if (destroyed) return;
     updateCompactLayout();
     if (state.viewport.x === 0 && state.viewport.y === 0 && state.viewport.zoom === 1) {
       fitToView();
