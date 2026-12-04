@@ -1248,6 +1248,8 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self.assertEqual(found, fw_bin.resolve())
 
     def test_v050_keystore_fields_and_tombstone_revocation_preservation(self) -> None:
+        now_ts = int(time.time())
+        seen_expected = {"msg_1": now_ts - 20, "msg_2": now_ts - 10}
         engine = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
         try:
             cfg_dir = engine._ensure_hydrated()
@@ -1265,7 +1267,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
                         "pending_token_delete": True,
                     },
                 },
-                "seen_msg_ids": {"msg_1": 1700000010, "msg_2": 1700000020},
+                "seen_msgs": seen_expected,
                 "pending_token_deletes": ["tok_revoked_1"],
             }
             (cfg_dir / "keystore.json").write_text(json.dumps(ks_initial), encoding="utf-8")
@@ -1278,7 +1280,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             self.assertEqual(st["deviceCount"], 1)
             self.assertEqual(st["deviceLabel"], "桌面乙")
 
-            # Rehydrate in fresh SyncEngine and verify v0.5.0 seen_msg_ids & pending_token_deletes survive intact
+            # Rehydrate in fresh SyncEngine and verify v0.5.0 seen_msgs & pending_token_deletes survive intact
             engine.lock()
             engine2 = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
             try:
@@ -1287,12 +1289,111 @@ class TestRealSynctoolBinary(unittest.TestCase):
                 self.assertEqual(reloaded["local_label"], "桌面乙")
                 self.assertEqual(reloaded["devices"]["dev_active"]["label"], "新平板")
                 self.assertTrue(reloaded["devices"]["dev_tombstone"]["revoked"])
-                self.assertEqual(reloaded["seen_msg_ids"], {"msg_1": 1700000010, "msg_2": 1700000020})
+                self.assertEqual(reloaded["seen_msgs"], seen_expected)
                 self.assertEqual(reloaded["pending_token_deletes"], ["tok_revoked_1"])
             finally:
                 engine2.close()
         finally:
             engine.close()
+
+    def test_v300_lts_pair_poll_idempotent_devnull_stderr_tmp_filter_and_darwin_dl(self) -> None:
+        import io
+        from runnote.qr_codec import pack_state_zip_bytes, unpack_state_zip
+        from runnote.sync_engine import download_synctool_binary
+
+        # 1. pack_state_zip_bytes & unpack_state_zip exclude *.tmp and *.lock files
+        src_dir = Path(self._tmp.name) / "zip_src"
+        dst_dir = Path(self._tmp.name) / "zip_dst"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "keystore.json").write_text('{"local_label":"ok"}', encoding="utf-8")
+        (src_dir / "keystore.abcd.tmp").write_text('{"master_seed_b64u":"LEAK"}', encoding="utf-8")
+        (src_dir / ".keystore.lock").write_text("lock", encoding="utf-8")
+        packed = pack_state_zip_bytes(src_dir)
+        self.assertNotIn(b"LEAK", packed)
+        self.assertTrue(unpack_state_zip(packed, dst_dir))
+        self.assertTrue((dst_dir / "keystore.json").is_file())
+        self.assertFalse((dst_dir / "keystore.abcd.tmp").exists())
+        self.assertFalse((dst_dir / ".keystore.lock").exists())
+
+        # 2. _spawn_session binds stderr=DEVNULL & pair_poll keeps terminal state across repeated polls
+        seen_stderr = []
+
+        class _DummyProc:
+            def __init__(self, stderr_opt):
+                seen_stderr.append(stderr_opt)
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(
+                    json.dumps({"type": "result", "data": {"device_id": "d1", "label": "Pad", "platform": "ios"}}) + "\n"
+                )
+                self.stderr = None
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        engine = SyncEngine(self.vault, bin_path=Path(__file__))
+        try:
+            cfg = engine._ensure_hydrated()
+            (cfg / "keystore.json").write_text('{"relays":{"r":{"endpoint":"https://1.2.3.4:443","is_default":true}}}', encoding="utf-8")
+            with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=lambda *a, **kw: _DummyProc(kw.get("stderr"))):
+                offer = engine.pair_offer("qr")
+            self.assertEqual(seen_stderr, [subprocess.DEVNULL])
+            sid = offer["sessionId"]
+            for _ in range(20):
+                p1 = engine.pair_poll(sid)
+                if p1.get("state") == "paired":
+                    break
+                time.sleep(0.02)
+            p2 = engine.pair_poll(sid)
+            self.assertTrue(p1["ok"])
+            self.assertEqual(p1["state"], "paired")
+            self.assertTrue(p2["ok"], f"Second terminal pair_poll unexpectedly popped session: {p2}")
+            self.assertEqual(p2["state"], "paired")
+
+            # 3. rename_paired_device invokes `synctool device rename` under _cli_lock
+            cli_calls = []
+
+            def fake_rename_cli(cmd, **kw):
+                cli_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"result","data":{"ok":true}}\n', stderr="")
+
+            with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_rename_cli):
+                ren = engine.rename_paired_device("dev_peer_1", "书房平板")
+            self.assertTrue(ren["ok"])
+            self.assertTrue(any("device" in c and "rename" in c and "dev_peer_1" in c for c in cli_calls))
+        finally:
+            engine.close()
+
+        # 4. Frozen macOS download_synctool_binary writes to ~/Library/Application Support/RunNote/bin & codesigns
+        fake_home = Path(self._tmp.name) / "mac_home"
+        codesign_cmds = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch("runnote.sync_engine._app_root_dir", return_value=Path("/Applications/RunNote.app/Contents/MacOS")),
+            mock.patch("runnote.sync_engine.Path.home", return_value=fake_home),
+            mock.patch("runnote.sync_engine.urllib.request.urlopen", return_value=_FakeResp(b"M" * 120_000)),
+            mock.patch("runnote.sync_engine.subprocess.run", side_effect=lambda cmd, **kw: codesign_cmds.append(cmd)),
+        ):
+            dl_target = download_synctool_binary(force=True)
+        self.assertEqual(dl_target.parts[-5:], ("Library", "Application Support", "RunNote", "bin", "synctool"))
+        self.assertTrue(any(cmd[:4] == ["/usr/bin/codesign", "-f", "-s", "-"] for cmd in codesign_cmds))
 
 
 if __name__ == "__main__":
