@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .crypto import VaultAuthError, VaultCorruptionError
+from .crypto import VaultAuthError, VaultCorruptionError, atomic_write_bytes
 from .mac_window import apply_macos_window_theme
 from .ocr_client import MAX_OCR_UPLOAD_BYTES
 from .pdf_tools import NormalizedRect, PdfSessionManager
@@ -97,8 +97,10 @@ class RunNoteApi:
         self._sync_engine: Any = None
         self._autopush_timers: dict[str, threading.Timer] = {}
         self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
+        self._auto_ocr_inflight: set[tuple[int, str, str]] = set()
         self._auto_ocr_epoch: int = 0
         self._auto_ocr_worker: threading.Thread | None = None
+        self._window_size_restored: bool = False
         self._pdf_sessions = PdfSessionManager()
 
     def attach_window(self, window: Any) -> None:
@@ -157,6 +159,7 @@ class RunNoteApi:
     def _clear_auto_ocr_queue(self, *, stop_worker: bool = False) -> None:
         with self._lock:
             self._auto_ocr_epoch += 1
+            self._auto_ocr_inflight.clear()
             while True:
                 try:
                     self._auto_ocr_queue.get_nowait()
@@ -180,11 +183,15 @@ class RunNoteApi:
                 if item is None:
                     return
                 epoch, asset_id, note_id = item
-                with self._lock:
-                    if epoch != self._auto_ocr_epoch or not self._vault.is_unlocked:
-                        continue
-                with contextlib.suppress(Exception):
-                    self.ocr_recognize_asset(asset_id, note_id, True, fmt="text")
+                try:
+                    with self._lock:
+                        if epoch != self._auto_ocr_epoch or not self._vault.is_unlocked:
+                            continue
+                    with contextlib.suppress(Exception):
+                        self.ocr_recognize_asset(asset_id, note_id, True, fmt="text")
+                finally:
+                    with self._lock:
+                        self._auto_ocr_inflight.discard((epoch, asset_id, note_id))
             finally:
                 self._auto_ocr_queue.task_done()
 
@@ -258,6 +265,20 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
+    def _restore_window_size_once(self, cfg: dict[str, Any] | None) -> None:
+        with self._lock:
+            if self._window_size_restored or self._window is None or not isinstance(cfg, dict):
+                return
+            self._window_size_restored = True
+            win = self._window
+        try:
+            sw = int(cfg.get("windowWidth") or 1280)
+            sh = int(cfg.get("windowHeight") or 820)
+            if 960 <= sw <= 2560 and 640 <= sh <= 1600 and (sw != 1280 or sh != 820):
+                win.resize(sw, sh)
+        except Exception:
+            pass
+
     def unlock_vault(self, password: str = "") -> dict[str, Any]:
         def _run():
             data = self._vault.unlock(password=password or "")
@@ -268,8 +289,10 @@ class RunNoteApi:
             return {"ok": True, **data}
 
         res = self._safe_call(_run)
-        if res.get("ok") and self._vault.sync_state_path.is_file():
-            threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
+        if res.get("ok"):
+            self._restore_window_size_once(res.get("config"))
+            if self._vault.sync_state_path.is_file():
+                threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
         return res
 
     def _prune_sync_devices_bg(self) -> None:
@@ -373,9 +396,9 @@ class RunNoteApi:
 
     def save_note(self, note: dict[str, Any]) -> dict[str, Any]:
         def _run():
-            updated_at, summary = self._vault.save_note(note)
+            updated_at, summary, sync_meta = self._vault.save_note_full(note)
             self._schedule_autopush_if_needed(summary["id"], summary)
-            return {"ok": True, "updatedAt": updated_at, "summary": summary}
+            return {"ok": True, "updatedAt": updated_at, "summary": summary, "syncMeta": sync_meta}
 
         return self._safe_call(_run)
 
@@ -394,9 +417,8 @@ class RunNoteApi:
 
     def empty_trash(self) -> dict[str, Any]:
         def _run():
-            for nid, entry in list(self._vault._index.items()):
-                if entry.get("trashed"):
-                    self._cancel_autopush_timer(nid)
+            for nid in self._vault.list_trashed_note_ids():
+                self._cancel_autopush_timer(nid)
             removed = self._vault.empty_trash()
             return {"ok": True, "removedCount": removed}
 
@@ -599,7 +621,7 @@ class RunNoteApi:
         updated = False
         if update_index and note_id and text:
             with self._lock:
-                if self._vault.is_unlocked and note_id in self._vault._index:
+                if self._vault.is_unlocked and self._vault.has_note(note_id):
                     idx_res = self._vault.update_note_ocr_text(note_id, text, append=append)
                     updated = bool(idx_res.get("updated", False))
                     if asset_id:
@@ -614,7 +636,7 @@ class RunNoteApi:
         }
 
     def ocr_enqueue_auto_index(self, asset_id: str, note_id: str) -> dict[str, Any]:
-        aid = str(asset_id or "").strip()
+        aid = str(asset_id or "").strip().lower()
         nid = str(note_id or "").strip()
         if not aid or not nid:
             return _err("参数无效", code="INVALID_ARGUMENT")
@@ -624,9 +646,12 @@ class RunNoteApi:
             ocr_pub = self._vault.get_ocr_public_config()
             if not (ocr_pub.get("autoIndex") and ocr_pub.get("configured")):
                 return {"ok": True, "queued": False}
-            epoch = self._auto_ocr_epoch
+            item = (self._auto_ocr_epoch, aid, nid)
+            if item in self._auto_ocr_inflight:
+                return {"ok": True, "queued": False, "deduped": True}
+            self._auto_ocr_inflight.add(item)
             self._ensure_auto_ocr_worker()
-            self._auto_ocr_queue.put((epoch, aid, nid))
+            self._auto_ocr_queue.put(item)
         return {"ok": True, "queued": True}
 
     def ocr_recognize_asset(
@@ -668,7 +693,7 @@ class RunNoteApi:
         with self._lock:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
-            note_type = (self._vault._index.get(note_id) or {}).get("type", "text") if note_id else "text"
+            note_type = self._vault.get_note_type(note_id, "text") if note_id else "text"
 
         if isinstance(data_url, str) and len(data_url) > (MAX_OCR_UPLOAD_BYTES * 4 // 3) + 65536:
             return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
@@ -799,7 +824,7 @@ class RunNoteApi:
         updated = False
         if note_id and index_text:
             with self._lock:
-                if self._vault.is_unlocked and note_id in self._vault._index:
+                if self._vault.is_unlocked and self._vault.has_note(note_id):
                     idx_res = self._vault.update_note_ocr_text(note_id, index_text, append=True)
                     updated = bool(idx_res.get("updated", False))
 
@@ -1083,53 +1108,69 @@ class RunNoteApi:
         content_or_data_url: str,
         is_base64: bool = False,
     ) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+
+        ext = Path(default_name).suffix.lower()
+        if ext == ".png":
+            ftypes = ("PNG 图片 (*.png)", "所有文件 (*.*)")
+        elif ext == ".svg":
+            ftypes = ("SVG 矢量图 (*.svg)", "所有文件 (*.*)")
+        elif ext == ".md":
+            ftypes = ("Markdown 文档 (*.md)", "所有文件 (*.*)")
+        else:
+            ftypes = ("所有文件 (*.*)",)
+
+        chosen = self._pick_save_path(default_name, ftypes)
+        if not chosen:
+            return _err("已取消导出", code="CANCELLED", cancelled=True)
+
         def _run():
-            ext = Path(default_name).suffix.lower()
-            if ext == ".png":
-                ftypes = ("PNG 图片 (*.png)", "所有文件 (*.*)")
-            elif ext == ".svg":
-                ftypes = ("SVG 矢量图 (*.svg)", "所有文件 (*.*)")
-            elif ext == ".md":
-                ftypes = ("Markdown 文档 (*.md)", "所有文件 (*.*)")
-            else:
-                ftypes = ("所有文件 (*.*)",)
-
-            chosen = self._pick_save_path(default_name, ftypes)
-            if not chosen:
-                return _err("已取消导出", code="CANCELLED", cancelled=True)
-
+            if not self._vault.is_unlocked:
+                raise VaultLockedError("尚未解锁")
             target = Path(chosen)
-            target.parent.mkdir(parents=True, exist_ok=True)
             if is_base64 or content_or_data_url.startswith("data:"):
                 b64_part = content_or_data_url
                 if b64_part.startswith("data:"):
                     _, _, b64_part = b64_part.partition(",")
-                target.write_bytes(base64.b64decode(b64_part))
+                raw_bytes = base64.b64decode(b64_part)
             else:
-                target.write_text(content_or_data_url, encoding="utf-8")
+                raw_bytes = content_or_data_url.encode("utf-8")
+            atomic_write_bytes(target, raw_bytes)
             return {"ok": True, "path": str(target)}
 
         return self._safe_call(_run)
 
     def export_backup(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.exists:
+                return _err("尚未初始化数据目录", code="NOT_FOUND")
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        chosen = self._pick_save_path(
+            f"RunNote_Backup_{ts}.rnbak",
+            ("润记备份 (*.rnbak)", "所有文件 (*.*)"),
+        )
+        if not chosen:
+            return _err("已取消备份", code="CANCELLED", cancelled=True)
+
         def _run():
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            chosen = self._pick_save_path(
-                f"RunNote_Backup_{ts}.rnbak",
-                ("润记备份 (*.rnbak)", "所有文件 (*.*)"),
-            )
-            if not chosen:
-                return _err("已取消备份", code="CANCELLED", cancelled=True)
+            if not self._vault.is_unlocked:
+                raise VaultLockedError("尚未解锁")
             count = self._vault.export_backup(chosen)
             return {"ok": True, "path": chosen, "fileCount": count}
 
         return self._safe_call(_run)
 
     def restore_backup(self) -> dict[str, Any]:
+        chosen = self._pick_open_path(("润记备份 (*.rnbak)", "所有文件 (*.*)"))
+        if not chosen:
+            return _err("已取消恢复", code="CANCELLED", cancelled=True)
+
         def _run():
-            chosen = self._pick_open_path(("润记备份 (*.rnbak)", "所有文件 (*.*)"))
-            if not chosen:
-                return _err("已取消恢复", code="CANCELLED", cancelled=True)
             # Validate & restore first; only tear down sync/timers once restore succeeds
             res = self._vault.restore_backup(chosen)
             self._cancel_all_autopush_timers()
