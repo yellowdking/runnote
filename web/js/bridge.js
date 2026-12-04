@@ -74,6 +74,9 @@ async function callPy(method, ...args) {
 }
 
 /* ---------- 轻量浏览器预览回退（仅当 window.pywebview 不存在时生效） ---------- */
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+
 const _fb = {
   exists: false,
   unlocked: false,
@@ -96,7 +99,7 @@ const _fb = {
   assets: new Map(),
   sync: {
     relayMode: 'builtin',
-    deviceLabel: '润记 Windows',
+    deviceLabel: DEFAULT_DEVICE_LABEL,
   },
 };
 
@@ -133,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '1.0.0',
+        appVersion: '3.0.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -328,7 +331,7 @@ function browserFallback(method, ...args) {
         configured: true,
         relayMode: _fb.sync.relayMode,
         hasBuiltinRelay: true,
-        deviceLabel: _fb.sync.deviceLabel || '润记 Windows',
+        deviceLabel: _fb.sync.deviceLabel || DEFAULT_DEVICE_LABEL,
         deviceId: '',
         deviceCount: 0,
         statusText: isCustom ? '自定义中继' : '官方默认中继',
@@ -336,7 +339,7 @@ function browserFallback(method, ...args) {
     }
     case 'sync_set_device_label': {
       const [label = ''] = args;
-      const clean = String(label || '').trim().slice(0, 64) || _fb.sync.deviceLabel || '润记 Windows';
+      const clean = String(label || '').trim().slice(0, 64) || _fb.sync.deviceLabel || DEFAULT_DEVICE_LABEL;
       _fb.sync.deviceLabel = clean;
       return {
         ok: true,
@@ -531,8 +534,8 @@ export const api = {
   create_from_template: (templateId, notebookId = null) =>
     callPy('create_from_template', templateId, notebookId),
 
-  async save_asset(dataUrl, mime = 'image/png') {
-    const res = await callPy('save_asset', dataUrl, mime);
+  async save_asset(dataUrl, mime = 'image/png', noteId = null) {
+    const res = await callPy('save_asset', dataUrl, mime, noteId);
     if (res.ok && res.assetId) {
       putAssetCache(res.assetId, dataUrl, res.mime || mime || 'image/png');
     }
@@ -584,7 +587,7 @@ export const api = {
   /* ---------- v2 多端同步 ---------- */
   sync_get_status: () => callPy('sync_get_status'),
   sync_set_device_label: (label = '') => callPy('sync_set_device_label', label),
-  sync_configure_relay: (uri = '', label = '润记 Windows') => callPy('sync_configure_relay', uri, label),
+  sync_configure_relay: (uri = '', label = DEFAULT_DEVICE_LABEL) => callPy('sync_configure_relay', uri, label),
   sync_use_default_relay: (label = '') => callPy('sync_use_default_relay', label),
   sync_ping: () => callPy('sync_ping'),
   sync_pair_offer: (mode = 'qr') => callPy('sync_pair_offer', mode),
