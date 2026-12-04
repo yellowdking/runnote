@@ -429,6 +429,72 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             self.assertLessEqual(len(mgr._jobs), 16)
             mgr.close_all()
 
+    def test_open_bytes_spools_large_pdf_and_marks_failed_job_status(self) -> None:
+        from unittest import mock
+        import runnote.pdf_tools as pdf_tools_mod
+
+        pdf_bytes = _make_multipage_pdf(3)
+        mgr = PdfSessionManager()
+        try:
+            with mock.patch.object(pdf_tools_mod, "PDF_SPOOL_THRESHOLD_BYTES", 512):
+                opened = mgr.open_bytes(pdf_bytes, "spooled_lecture.pdf")
+            sid = opened["sessionId"]
+            sess = mgr._get_session(sid)
+            self.assertTrue(sess.owns_temp_file)
+            self.assertIsNone(sess.raw_bytes)
+            self.assertIsNotNone(sess.file_path)
+            assert sess.file_path is not None
+            spooled_file = sess.file_path
+            self.assertTrue(spooled_file.is_file())
+            self.assertTrue(spooled_file.name.startswith("RunNote_pdf_"))
+
+            p2 = mgr.render_page(sid, 2, max_side=600)
+            self.assertTrue(p2["dataUrl"].startswith("data:image/png;base64,"))
+
+            # Verify recognize_zones sets job status to 'failed' (never 'done') on error return or exception
+            with mock.patch(
+                "runnote.ocr_client.ocr_recognize_zones_bytes",
+                return_value={"ok": False, "error": "模拟节点错误"},
+            ):
+                err_res = mgr.recognize_zones(
+                    sid,
+                    host="127.0.0.1",
+                    port=self.port,
+                    z_main=NormalizedRect(0.1, 0.1, 0.8, 0.8),
+                    z_header=None,
+                    z_footer=None,
+                    page_spec="1",
+                    job_id="job-err-ret",
+                )
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(mgr.get_job("job-err-ret")["status"], "failed")
+
+            with mock.patch(
+                "runnote.ocr_client.ocr_recognize_zones_bytes",
+                side_effect=RuntimeError("boom"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mgr.recognize_zones(
+                        sid,
+                        host="127.0.0.1",
+                        port=self.port,
+                        z_main=NormalizedRect(0.1, 0.1, 0.8, 0.8),
+                        z_header=None,
+                        z_footer=None,
+                        page_spec="1",
+                        job_id="job-err-exc",
+                    )
+            self.assertEqual(mgr.get_job("job-err-exc")["status"], "failed")
+
+            mgr.close_session(sid)
+            self.assertFalse(spooled_file.exists())
+
+            with mock.patch.object(pdf_tools_mod, "MAX_PDF_OPEN_BYTES", 256):
+                with self.assertRaises(ValueError):
+                    mgr.open_bytes(pdf_bytes, "too_large.pdf")
+        finally:
+            mgr.close_all()
+
     def test_replace_note_asset_immutability_and_api_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vm = VaultManager(data_dir=Path(tmp) / "vault", kdf_params=FAST_KDF)
