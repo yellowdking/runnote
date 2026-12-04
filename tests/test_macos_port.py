@@ -201,7 +201,7 @@ class TestMacOsWindowAndTray(unittest.TestCase):
 
 class TestMacOsPackagingAndSelfTest(unittest.TestCase):
     def test_synctool_target_resolution_and_version_tag(self):
-        self.assertEqual(SYNCTOOL_FALLBACK_TAG, "v0.4.2")
+        self.assertEqual(SYNCTOOL_FALLBACK_TAG, "v0.5.0")
         self.assertEqual(
             resolve_synctool_target("darwin", "arm64"),
             ("synctool_darwin_arm64", "synctool", "arm64"),
