@@ -336,13 +336,21 @@ jobs:
         run: |
           set -euo pipefail
           VER="$(tr -d '[:space:]' < VERSION)"
+          VER="${VER#v}"
           if [ -z "$VER" ]; then
             echo "VERSION file is empty" >&2
             exit 1
           fi
           TAG="v${VER}"
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists on origin; skipping auto-release on main."
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Tag ${TAG} and GitHub Release already exist; skipping auto-release on main."
+              exit 0
+            fi
+            echo "Tag ${TAG} exists on origin without a GitHub Release; creating missing release..."
+            gh release create "$TAG" release-assets/* \
+              --title "润记 RunNote $TAG" \
+              --generate-notes
             exit 0
           fi
           git config user.name "github-actions[bot]"
