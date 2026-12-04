@@ -83,6 +83,7 @@ class VaultManager:
         self.config_path = self.data_dir / "config.enc"
         self.index_path = self.data_dir / "index.enc"
         self.sync_state_path = self.data_dir / "sync_state.enc"
+        self._tighten_posix_perms()
 
         self._kdf_params = dict(kdf_params or DEFAULT_KDF_PARAMS)
         self._history_min_interval_sec = float(history_min_interval_sec)
@@ -137,10 +138,50 @@ class VaultManager:
             raise VaultCorruptionError("清单文件格式无效")
         return data
 
-    def _require_unlocked(self) -> bytes:
+    def _require_unlocked(self) -> bytearray:
         if self._dek is None:
             raise VaultLockedError("尚未解锁")
-        return bytes(self._dek)
+        return self._dek
+
+    def _tighten_posix_perms(self) -> None:
+        if os.name == "nt":
+            return
+        for d in (self.data_dir, self.notes_dir, self.history_dir, self.assets_dir, self.backups_dir):
+            if d.is_dir():
+                try:
+                    os.chmod(d, 0o700)
+                except OSError:
+                    pass
+        if self.manifest_path.is_file():
+            try:
+                os.chmod(self.manifest_path, 0o600)
+            except OSError:
+                pass
+
+    def _sweep_orphan_tmp_files(self) -> int:
+        removed = 0
+        dirs = [self.data_dir, self.notes_dir, self.assets_dir, self.backups_dir]
+        if self.history_dir.is_dir():
+            dirs.append(self.history_dir)
+            try:
+                dirs.extend(p for p in self.history_dir.iterdir() if p.is_dir())
+            except OSError:
+                pass
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            try:
+                entries = list(d.iterdir())
+            except OSError:
+                continue
+            for item in entries:
+                if item.name.startswith(".") and item.name.endswith(".tmp") and item.is_file():
+                    try:
+                        item.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
 
     def _ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +189,7 @@ class VaultManager:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self._tighten_posix_perms()
 
     def _migrate_ocr_config_dict(self, loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
         """Migrate legacy OCR config to `{mode, host, port, autoIndex}` without leaking builtin IP."""
@@ -230,10 +272,12 @@ class VaultManager:
         except VaultCorruptionError:
             manifest = None
             corrupt = True
+        auth_mode = manifest.get("authMode") if manifest else None
         out: dict[str, Any] = {
             "exists": manifest is not None or self.manifest_path.is_file(),
             "unlocked": self.is_unlocked,
-            "authMode": manifest.get("authMode") if manifest else None,
+            "authMode": auth_mode,
+            "hasPassword": auth_mode == "password",
             "dataDir": str(self.data_dir),
             "appVersion": __version__,
             "isPortable": True,
@@ -253,37 +297,42 @@ class VaultManager:
             raise ValueError("密码至少需要 4 位字符")
 
         self._ensure_dirs()
+        self._sweep_orphan_tmp_files()
         vault_id = str(uuid.uuid4())
-        dek = generate_dek()
+        dek_buf = bytearray(generate_dek())
+        kek_buf: bytearray | None = None
+        try:
+            if eff_mode == "password":
+                salt = generate_salt(16)
+                kdf_entry = {**self._kdf_params, "salt": b64e(salt)}
+                kek_buf = bytearray(derive_kek_from_params(password, kdf_entry))
+                wrapped = wrap_dek(dek_buf, kek_buf, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
+                manifest = {
+                    "formatVersion": FORMAT_VERSION,
+                    "vaultId": vault_id,
+                    "authMode": "password",
+                    "createdAt": utc_now_iso(),
+                    "kdf": kdf_entry,
+                    "wrappedDek": wrapped,
+                }
+            else:
+                kek_buf = bytearray(generate_dek())
+                wrapped = wrap_dek(dek_buf, kek_buf, vault_id=vault_id, auth_mode="local", version=FORMAT_VERSION)
+                manifest = {
+                    "formatVersion": FORMAT_VERSION,
+                    "vaultId": vault_id,
+                    "authMode": "local",
+                    "createdAt": utc_now_iso(),
+                    "localKey": b64e(bytes(kek_buf)),
+                    "wrappedDek": wrapped,
+                }
 
-        if eff_mode == "password":
-            salt = generate_salt(16)
-            kdf_entry = {**self._kdf_params, "salt": b64e(salt)}
-            kek = derive_kek_from_params(password, kdf_entry)
-            wrapped = wrap_dek(dek, kek, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
-            manifest = {
-                "formatVersion": FORMAT_VERSION,
-                "vaultId": vault_id,
-                "authMode": "password",
-                "createdAt": utc_now_iso(),
-                "kdf": kdf_entry,
-                "wrappedDek": wrapped,
-            }
-        else:
-            local_key = generate_dek()
-            wrapped = wrap_dek(dek, local_key, vault_id=vault_id, auth_mode="local", version=FORMAT_VERSION)
-            manifest = {
-                "formatVersion": FORMAT_VERSION,
-                "vaultId": vault_id,
-                "authMode": "local",
-                "createdAt": utc_now_iso(),
-                "localKey": b64e(local_key),
-                "wrappedDek": wrapped,
-            }
-
-        atomic_write_json(self.manifest_path, manifest)
-        self._manifest = manifest
-        self._dek = bytearray(dek)
+            atomic_write_json(self.manifest_path, manifest, mode=0o600)
+            self._manifest = manifest
+            self._dek = bytearray(dek_buf)
+        finally:
+            zero_bytearray(dek_buf)
+            zero_bytearray(kek_buf)
         self._config = default_config()
         self._index = {}
         self._last_snapshot_meta = {}
@@ -321,29 +370,37 @@ class VaultManager:
         if manifest is None:
             raise FileNotFoundError("尚未初始化数据目录")
 
+        kek_buf: bytearray | None = None
+        dek_buf: bytearray | None = None
         try:
-            vault_id = str(manifest["vaultId"])
-            auth_mode = manifest.get("authMode", "password")
-            version = int(manifest.get("formatVersion", FORMAT_VERSION))
+            try:
+                vault_id = str(manifest["vaultId"])
+                auth_mode = manifest.get("authMode", "password")
+                version = int(manifest.get("formatVersion", FORMAT_VERSION))
 
-            if auth_mode == "password":
-                kek = derive_kek_from_params(password, manifest["kdf"])
-            elif auth_mode == "local":
-                kek = b64d(manifest["localKey"])
-            else:
-                raise VaultCorruptionError(f"未知的认证模式: {auth_mode}")
-            wrapped_dek = manifest["wrappedDek"]
-        except VaultCorruptionError:
-            raise
-        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
-            raise VaultCorruptionError("清单结构无效") from exc
+                if auth_mode == "password":
+                    kek_buf = bytearray(derive_kek_from_params(password, manifest["kdf"]))
+                elif auth_mode == "local":
+                    kek_buf = bytearray(b64d(manifest["localKey"]))
+                else:
+                    raise VaultCorruptionError(f"未知的认证模式: {auth_mode}")
+                wrapped_dek = manifest["wrappedDek"]
+            except VaultCorruptionError:
+                raise
+            except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+                raise VaultCorruptionError("清单结构无效") from exc
 
-        dek = unwrap_dek(wrapped_dek, kek, vault_id=vault_id, auth_mode=auth_mode, version=version)
-
-        self._ensure_dirs()
-        self._manifest = manifest
-        self._dek = bytearray(dek)
+            dek_buf = bytearray(unwrap_dek(wrapped_dek, kek_buf, vault_id=vault_id, auth_mode=auth_mode, version=version))
+            self._ensure_dirs()
+            self._sweep_orphan_tmp_files()
+            zero_bytearray(self._dek)
+            self._manifest = manifest
+            self._dek = bytearray(dek_buf)
+        finally:
+            zero_bytearray(kek_buf)
+            zero_bytearray(dek_buf)
         self._last_snapshot_meta = {}
+        dek = self._dek
 
         cfg_migrated = False
         if self.config_path.is_file():
@@ -462,40 +519,55 @@ class VaultManager:
         vault_id = manifest["vaultId"]
         version = int(manifest.get("formatVersion", FORMAT_VERSION))
 
-        if auth_mode == "password":
-            cur_kek = derive_kek_from_params(current_password, manifest["kdf"])
-            unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
+        cur_kek_buf: bytearray | None = None
+        new_kek_buf: bytearray | None = None
+        chk_dek_buf: bytearray | None = None
+        try:
+            if auth_mode == "password":
+                cur_kek_buf = bytearray(derive_kek_from_params(current_password, manifest["kdf"]))
+                chk_dek_buf = bytearray(
+                    unwrap_dek(manifest["wrappedDek"], cur_kek_buf, vault_id=vault_id, auth_mode="password", version=version)
+                )
 
-        self._ensure_dirs()
-        if auth_mode == "password":
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_manifest = self.backups_dir / f"vault_{ts}.json.bak"
-            if self.manifest_path.is_file():
-                shutil.copy2(self.manifest_path, backup_manifest)
-                self._prune_manifest_backups(keep=5)
-        else:
-            for bak in self.backups_dir.glob("vault_*.json.bak"):
-                try:
-                    if '"localKey"' in bak.read_text(encoding="utf-8", errors="ignore"):
-                        bak.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        new_salt = generate_salt(16)
-        new_kdf = {**self._kdf_params, "salt": b64e(new_salt)}
-        new_kek = derive_kek_from_params(new_password, new_kdf)
-        new_wrapped = wrap_dek(dek, new_kek, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
-        new_manifest = {
-            "formatVersion": FORMAT_VERSION,
-            "vaultId": vault_id,
-            "authMode": "password",
-            "createdAt": manifest.get("createdAt", utc_now_iso()),
-            "updatedAt": utc_now_iso(),
-            "kdf": new_kdf,
-            "wrappedDek": new_wrapped,
-        }
-        atomic_write_json(self.manifest_path, new_manifest)
-        self._manifest = new_manifest
-        return self.status()
+            self._ensure_dirs()
+            if auth_mode == "password":
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                backup_manifest = self.backups_dir / f"vault_{ts}.json.bak"
+                if self.manifest_path.is_file():
+                    shutil.copy2(self.manifest_path, backup_manifest)
+                    if os.name != "nt":
+                        try:
+                            os.chmod(backup_manifest, 0o600)
+                        except OSError:
+                            pass
+                    self._prune_manifest_backups(keep=5)
+            else:
+                for bak in self.backups_dir.glob("vault_*.json.bak"):
+                    try:
+                        if '"localKey"' in bak.read_text(encoding="utf-8", errors="ignore"):
+                            bak.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            new_salt = generate_salt(16)
+            new_kdf = {**self._kdf_params, "salt": b64e(new_salt)}
+            new_kek_buf = bytearray(derive_kek_from_params(new_password, new_kdf))
+            new_wrapped = wrap_dek(dek, new_kek_buf, vault_id=vault_id, auth_mode="password", version=FORMAT_VERSION)
+            new_manifest = {
+                "formatVersion": FORMAT_VERSION,
+                "vaultId": vault_id,
+                "authMode": "password",
+                "createdAt": manifest.get("createdAt", utc_now_iso()),
+                "updatedAt": utc_now_iso(),
+                "kdf": new_kdf,
+                "wrappedDek": new_wrapped,
+            }
+            atomic_write_json(self.manifest_path, new_manifest, mode=0o600)
+            self._manifest = new_manifest
+            return self.status()
+        finally:
+            zero_bytearray(cur_kek_buf)
+            zero_bytearray(new_kek_buf)
+            zero_bytearray(chk_dek_buf)
 
     @_synchronized
     def remove_password(self, current_password: str = "") -> dict[str, Any]:
@@ -513,22 +585,32 @@ class VaultManager:
 
         vault_id = str(manifest["vaultId"])
         version = int(manifest.get("formatVersion", FORMAT_VERSION))
-        cur_kek = derive_kek_from_params(current_password, manifest["kdf"])
-        unwrap_dek(manifest["wrappedDek"], cur_kek, vault_id=vault_id, auth_mode="password", version=version)
+        cur_kek_buf: bytearray | None = None
+        local_key_buf: bytearray | None = None
+        chk_dek_buf: bytearray | None = None
+        try:
+            cur_kek_buf = bytearray(derive_kek_from_params(current_password, manifest["kdf"]))
+            chk_dek_buf = bytearray(
+                unwrap_dek(manifest["wrappedDek"], cur_kek_buf, vault_id=vault_id, auth_mode="password", version=version)
+            )
 
-        local_key = generate_dek()
-        new_wrapped = wrap_dek(dek, local_key, vault_id=vault_id, auth_mode="local", version=FORMAT_VERSION)
-        new_manifest = {
-            "formatVersion": FORMAT_VERSION,
-            "vaultId": vault_id,
-            "authMode": "local",
-            "createdAt": manifest.get("createdAt", utc_now_iso()),
-            "updatedAt": utc_now_iso(),
-            "localKey": b64e(local_key),
-            "wrappedDek": new_wrapped,
-        }
-        atomic_write_json(self.manifest_path, new_manifest)
-        self._manifest = new_manifest
+            local_key_buf = bytearray(generate_dek())
+            new_wrapped = wrap_dek(dek, local_key_buf, vault_id=vault_id, auth_mode="local", version=FORMAT_VERSION)
+            new_manifest = {
+                "formatVersion": FORMAT_VERSION,
+                "vaultId": vault_id,
+                "authMode": "local",
+                "createdAt": manifest.get("createdAt", utc_now_iso()),
+                "updatedAt": utc_now_iso(),
+                "localKey": b64e(bytes(local_key_buf)),
+                "wrappedDek": new_wrapped,
+            }
+            atomic_write_json(self.manifest_path, new_manifest, mode=0o600)
+            self._manifest = new_manifest
+        finally:
+            zero_bytearray(cur_kek_buf)
+            zero_bytearray(local_key_buf)
+            zero_bytearray(chk_dek_buf)
 
         self._config["idleLockMin"] = 0
         self._persist_config()
@@ -829,6 +911,23 @@ class VaultManager:
         note = self._create_note_internal(payload, persist_index=True)
         return note, public_summary(self._index[note["id"]])
 
+    @_synchronized
+    def has_note(self, note_id: str) -> bool:
+        return bool(self._dek is not None and str(note_id or "") in self._index)
+
+    @_synchronized
+    def get_note_type(self, note_id: str, default: str = "text") -> str:
+        if self._dek is None:
+            return default
+        entry = self._index.get(str(note_id or ""))
+        return str(entry.get("type") or default) if entry else default
+
+    @_synchronized
+    def list_trashed_note_ids(self) -> list[str]:
+        self._require_unlocked()
+        return [nid for nid, entry in self._index.items() if entry.get("trashed")]
+
+    @_synchronized
     def import_markdown_note(
         self,
         title: str = "",
@@ -865,6 +964,7 @@ class VaultManager:
             }
         )
 
+    @_synchronized
     def create_from_template(self, template_id: str, notebook_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         tpl = get_template_by_id(template_id)
         if tpl is None:
@@ -1028,7 +1128,12 @@ class VaultManager:
         return self.get_note(note_id), summary
 
     @_synchronized
-    def save_note(self, note: dict[str, Any], *, skip_auto_history: bool = False) -> tuple[str, dict[str, Any]]:
+    def save_note_full(
+        self,
+        note: dict[str, Any],
+        *,
+        skip_auto_history: bool = False,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         dek = self._require_unlocked()
         if not isinstance(note, dict) or not note.get("id"):
             raise ValueError("笔记数据缺少有效 id")
@@ -1081,16 +1186,19 @@ class VaultManager:
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
 
-        prev_sync = _normalize_sync_meta(
-            note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else (existing_disk or {}).get("syncMeta"),
-            existing_disk or clean_note,
-        )
-        if existing_disk is not None and isinstance(existing_disk.get("syncMeta"), dict):
+        if existing_disk is not None:
             disk_sync = _normalize_sync_meta(existing_disk.get("syncMeta"), existing_disk)
-            prev_sync["ocrAssetIds"] = list(dict.fromkeys([*disk_sync["ocrAssetIds"], *prev_sync["ocrAssetIds"]]))
-            if disk_sync["rev"] > prev_sync["rev"]:
-                prev_sync["rev"] = disk_sync["rev"]
-                prev_sync["contentHash"] = disk_sync["contentHash"]
+            if isinstance(note.get("syncMeta"), dict):
+                client_sync = _normalize_sync_meta(note.get("syncMeta"), existing_disk)
+                disk_sync["ocrAssetIds"] = list(dict.fromkeys([*disk_sync["ocrAssetIds"], *client_sync["ocrAssetIds"]]))
+                if client_sync["rev"] > disk_sync["rev"]:
+                    disk_sync["rev"] = client_sync["rev"]
+            prev_sync = disk_sync
+        else:
+            prev_sync = _normalize_sync_meta(
+                note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else None,
+                clean_note,
+            )
         new_hash = compute_note_content_hash(clean_note)
         if existing_disk is not None and new_hash != prev_sync["contentHash"]:
             prev_sync["rev"] = int(prev_sync.get("rev", 1)) + 1
@@ -1108,7 +1216,12 @@ class VaultManager:
         if not skip_auto_history and not clean_note["trashed"]:
             self._maybe_auto_snapshot(clean_note)
 
-        return now, public_summary(self._index[note_id])
+        return now, public_summary(self._index[note_id]), copy.deepcopy(prev_sync)
+
+    @_synchronized
+    def save_note(self, note: dict[str, Any], *, skip_auto_history: bool = False) -> tuple[str, dict[str, Any]]:
+        now, summary, _ = self.save_note_full(note, skip_auto_history=skip_auto_history)
+        return now, summary
 
     # ---- Causal Sync Helpers ----
 
@@ -1209,6 +1322,7 @@ class VaultManager:
             snapshot_cb=snapshot_cb,
         )
 
+    @_synchronized
     def get_note_ocr_text(self, note_id: str) -> str:
         self._require_unlocked()
         entry = self._index.get(note_id)
@@ -1240,6 +1354,7 @@ class VaultManager:
             "summary": public_summary(entry),
         }
 
+    @_synchronized
     def update_note_ocr(self, note_id: str, text: str, *, append: bool = False) -> bool:
         """Backward-compatible wrapper around update_note_ocr_text."""
         self._require_unlocked()
@@ -1317,6 +1432,7 @@ class VaultManager:
         self._require_unlocked()
         return max_peer_sync_epoch_in_vault(self, peer_id)
 
+    @_synchronized
     def duplicate_note(self, note_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         src = self.get_note(note_id)
         return self.create_note(
@@ -1460,8 +1576,20 @@ class VaultManager:
             if p.is_file():
                 p.unlink()
 
+        manifest_resolved = self.manifest_path.resolve()
+        manifest_items: list[tuple[Path, bytes]] = []
+        body_items: list[tuple[Path, bytes]] = []
         for target, blob in staged_files:
+            if target.resolve() == manifest_resolved:
+                manifest_items.append((target, blob))
+            else:
+                body_items.append((target, blob))
+
+        for target, blob in body_items:
             atomic_write_bytes(target, blob)
+        for target, blob in manifest_items:
+            atomic_write_bytes(target, blob, mode=0o600)
+        self._tighten_posix_perms()
 
         self.force_clear_memory()
         status = self.status()
