@@ -6,7 +6,7 @@ import api from './bridge.js';
 import icons from './icons.js';
 import { copyToClipboard } from './sync_modal.js';
 
-export const OCR_DEPLOY_CMD = `# 1. 启动文字识别服务（放行 TCP 18620）
+export const OCR_DEPLOY_CMD = `# 1. 启动文字识别服务
 docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest
 
 # 2. 验证服务状态
@@ -60,11 +60,10 @@ function renderOcrDeployGuideHtml(escapeHtml, copyBtnId) {
   return `
     <div class="relay-deploy-guide">
       <div class="relay-deploy-head">
-        <span class="relay-deploy-title">自建中继部署命令（Docker，放行 TCP 18620）</span>
+        <span class="relay-deploy-title">自建部署命令</span>
         <button id="${escapeHtml(copyBtnId)}" class="btn btn-soft btn-sm relay-copy-btn" type="button">${icons.ui('copy', 12)}<span>复制命令</span></button>
       </div>
       <pre class="relay-deploy-code"><code>${escapeHtml(OCR_DEPLOY_CMD)}</code></pre>
-      <div class="relay-deploy-hint">部署完成后在上方填入服务器 IP 与端口保存即可。</div>
     </div>
   `;
 }
@@ -246,6 +245,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
         choice === 'builtin'
           ? await api.ocr_ping('', 18620, 'builtin')
           : await api.ocr_ping(hostDraft.trim(), Number(portDraft) || 18620, 'custom');
+      if (!boxEl.isConnected) return;
       if (res?.ok) {
         pingOk = true;
         pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
@@ -376,7 +376,7 @@ export function bindSettingsSyncRelayControls({
         setRelayChoice === 'custom'
           ? `
             <div class="relay-custom-panel">
-              <input id="set-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(setRelayUriDraft)}" autocomplete="off" />
+              <input id="set-relay-uri" class="run-input" type="text" placeholder="粘贴中继链接" value="${escapeHtml(setRelayUriDraft)}" autocomplete="off" />
               <div style="display:flex;gap:8px;justify-content:flex-end;">
                 ${isCustomSaved ? `<button id="btn-set-relay-reset" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}
                 <button id="btn-set-relay-save" class="btn btn-primary btn-sm" type="button">保存</button>
@@ -414,6 +414,7 @@ export function bindSettingsSyncRelayControls({
 
     $('btn-set-save-label')?.addEventListener('click', saveLocalLabel);
     $('set-relay-label')?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         saveLocalLabel();
@@ -448,6 +449,7 @@ export function bindSettingsSyncRelayControls({
       setRelayPingOk = null;
       renderSetRelayBox();
       const res = await api.sync_ping();
+      if (!setRelayBox.isConnected) return;
       if (res.ok) {
         setRelayPingOk = true;
         setRelayPingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
@@ -478,10 +480,10 @@ export function bindSettingsSyncRelayControls({
       const uri = $('set-relay-uri')?.value.trim() || '';
       const lbl = ($('set-relay-label')?.value || '').trim().slice(0, 64) || defaultDeviceLabel;
       if (!uri) {
-        return notify('请粘贴 synctool://relay 中继链接', 'warn');
+        return notify('请粘贴中继链接', 'warn');
       }
       if (!/synctool:\/\/relay/i.test(uri)) {
-        return notify('中继链接需包含 synctool://relay', 'warn');
+        return notify('中继链接无效', 'warn');
       }
       const res = await api.sync_configure_relay(uri, lbl);
       if (!res.ok) return notify(res.error || '保存失败', 'error');
