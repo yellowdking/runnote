@@ -279,7 +279,7 @@ class _SyncSession:
     session_id: str
     kind: str  # "pair_offer" | "pair_accept" | "oneshot" | "recv"
     mode: str  # "qr" | "sas"
-    proc: subprocess.Popen[str]
+    proc: subprocess.Popen[str] | None = None
     state: str = "starting"  # starting | waiting | awaiting_sas | paired | sent | received | failed | cancelled
     uri: str = ""
     code: str = ""
@@ -297,6 +297,7 @@ class _SyncSession:
     imported: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
     cleanup_dir: Path | None = None
+    cancel_fn: Any = None
     pending_note_id: str = ""
     phase: str = ""
     sent_summary: dict[str, Any] | None = None
@@ -632,7 +633,9 @@ class SyncEngine:
         return proc.returncode, events, result_data, error_obj
 
     @staticmethod
-    def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    def _close_proc_pipes(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None and not stream.closed:
                 try:
@@ -643,22 +646,28 @@ class SyncEngine:
     def _terminate_session(self, sess: _SyncSession, *, graceful_eof: bool = False) -> None:
         with sess.lock:
             try_eof = graceful_eof or (sess.state == "awaiting_sas" and sess.role == "initiator")
-        try:
-            if sess.proc.poll() is None:
-                if try_eof and sess.proc.stdin is not None and not sess.proc.stdin.closed:
-                    with contextlib.suppress(Exception):
-                        sess.proc.stdin.close()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        sess.proc.wait(timeout=0.8)
+            cfn = sess.cancel_fn
+            sess.cancel_fn = None
+        if callable(cfn):
+            with contextlib.suppress(Exception):
+                cfn()
+        if sess.proc is not None:
+            try:
                 if sess.proc.poll() is None:
-                    sess.proc.terminate()
-                    try:
-                        sess.proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        sess.proc.kill()
-        except Exception:
-            pass
-        self._close_proc_pipes(sess.proc)
+                    if try_eof and sess.proc.stdin is not None and not sess.proc.stdin.closed:
+                        with contextlib.suppress(Exception):
+                            sess.proc.stdin.close()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            sess.proc.wait(timeout=0.8)
+                    if sess.proc.poll() is None:
+                        sess.proc.terminate()
+                        try:
+                            sess.proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            sess.proc.kill()
+            except Exception:
+                pass
+            self._close_proc_pipes(sess.proc)
         if sess.cleanup_dir:
             _secure_delete_dir(sess.cleanup_dir)
             sess.cleanup_dir = None
@@ -876,6 +885,30 @@ class SyncEngine:
 
     # ---- Async Pairing & One-Shot Session Management ----
 
+    def _register_custom_session(
+        self,
+        *,
+        kind: str,
+        mode: str,
+        cancel_fn: Any = None,
+    ) -> _SyncSession:
+        self._prune_stale_sessions()
+        sid = uuid.uuid4().hex[:16]
+        with self._lock:
+            cur_epoch = self._closed_epoch
+        sess = _SyncSession(
+            session_id=sid,
+            kind=kind,
+            mode=mode,
+            proc=None,
+            state="waiting",
+            cancel_fn=cancel_fn,
+            epoch=cur_epoch,
+        )
+        with self._lock:
+            self._sessions[sid] = sess
+        return sess
+
     def _spawn_session(
         self,
         *,
@@ -884,6 +917,8 @@ class SyncEngine:
         sub_args: list[str],
         initial_stdin: str | None = None,
         cleanup_dir: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+        cancel_fn: Any = None,
         pending_note_id: str = "",
         phase: str = "",
         wait_ready_sec: float = 8.0,
@@ -893,7 +928,7 @@ class SyncEngine:
             raise FileNotFoundError("未检测到同步组件")
         cfg_dir = self._ensure_hydrated()
         cmd = self._build_cmd(binary, cfg_dir, sub_args)
-        env = self._build_env(cfg_dir)
+        env = self._build_env(cfg_dir, extra_env)
 
         proc = subprocess.Popen(
             cmd,
@@ -918,6 +953,7 @@ class SyncEngine:
             proc=proc,
             state="waiting",
             cleanup_dir=cleanup_dir,
+            cancel_fn=cancel_fn,
             pending_note_id=pending_note_id,
             phase=phase,
             epoch=cur_epoch,
@@ -954,10 +990,16 @@ class SyncEngine:
                     self._handle_session_message(sess, msg)
 
         try:
-            rc = sess.proc.wait()
+            rc = sess.proc.wait() if sess.proc is not None else -1
         except Exception:
             rc = -1
         self._close_proc_pipes(sess.proc)
+        with sess.lock:
+            cfn = sess.cancel_fn
+            sess.cancel_fn = None
+        if callable(cfn):
+            with contextlib.suppress(Exception):
+                cfn()
 
         should_auto_send = False
         auto_dev_id = ""
@@ -1058,6 +1100,22 @@ class SyncEngine:
         init_res = self._ensure_relay_initialized(label or "")
         if not init_res.get("ok"):
             return init_res
+        if (
+            _allow_redirect
+            and not purpose
+            and not raw.lower().startswith("synctool://")
+            and getattr(subprocess.Popen, "__module__", "") == "subprocess"
+        ):
+            from .sync_room_bridge import accept_bare_room_code_on_engine
+
+            smart_res = accept_bare_room_code_on_engine(
+                self,
+                raw,
+                label=label or "",
+                fallback_default="接受配对失败",
+            )
+            if smart_res is not None:
+                return smart_res
         inferred_mode = "qr" if raw.lower().startswith("synctool://") else "sas"
         args = ["pair", "accept", "--stdin"]
         if label and label.strip():
@@ -1101,7 +1159,7 @@ class SyncEngine:
         ans = (sas or "").strip()
         if not ans:
             return {"ok": False, "error": "请输入 6 位核验码"}
-        if sess.proc.poll() is not None or sess.proc.stdin is None or sess.proc.stdin.closed:
+        if sess.proc is None or sess.proc.poll() is not None or sess.proc.stdin is None or sess.proc.stdin.closed:
             return {"ok": False, "error": "会话已结束"}
         try:
             sess.proc.stdin.write(ans + "\n")
@@ -1517,6 +1575,21 @@ class SyncEngine:
         init_res = self._ensure_relay_initialized()
         if not init_res.get("ok"):
             return init_res
+        if (
+            _allow_redirect
+            and not purpose
+            and not raw.lower().startswith("synctool://")
+            and getattr(subprocess.Popen, "__module__", "") == "subprocess"
+        ):
+            from .sync_room_bridge import accept_bare_room_code_on_engine
+
+            smart_res = accept_bare_room_code_on_engine(
+                self,
+                raw,
+                fallback_default="接收失败",
+            )
+            if smart_res is not None:
+                return smart_res
         out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_recv_{os.getpid()}_"))
         try:
             os.chmod(out_dir, 0o700)
