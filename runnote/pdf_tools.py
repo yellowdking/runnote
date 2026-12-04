@@ -9,9 +9,12 @@ from __future__ import annotations
 import base64
 import io
 import math
+import os
 import re
 import secrets
 import struct
+import sys
+import tempfile
 import threading
 import zlib
 from dataclasses import dataclass, field
@@ -21,6 +24,9 @@ from typing import Any, Callable
 __all__ = [
     "MAX_BATCH_BYTES",
     "MAX_BATCH_PAGES",
+    "MAX_PDF_OPEN_BYTES",
+    "PDF_SPOOL_THRESHOLD_BYTES",
+    "PDF_TEMP_PREFIX",
     "NormalizedRect",
     "PdfSessionManager",
     "compose_merged_zones",
@@ -40,6 +46,10 @@ __all__ = [
 MAX_BATCH_PAGES = 10
 MAX_BATCH_BYTES = int(9.5 * 1024 * 1024)
 MAX_SINGLE_SUBPDF_BYTES = 14 * 1024 * 1024
+MAX_PDF_OPEN_BYTES = 256 * 1024 * 1024
+PDF_SPOOL_THRESHOLD_BYTES = 4 * 1024 * 1024
+PDF_TEMP_PREFIX = "RunNote_pdf_"
+_ZERO_WIPE_BUF = b"\x00" * 65536
 
 _SENTENCE_END_CHARS = set("。！？；：.!?;:”’）)】』]|")
 _BLOCK_START_RE = re.compile(
@@ -593,6 +603,8 @@ class PdfSessionManager:
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError("找不到该 PDF 文件")
+        if p.stat().st_size > MAX_PDF_OPEN_BYTES:
+            raise ValueError("PDF 文件过大（上限 256 MB）")
 
         import pypdfium2 as pdfium
 
@@ -633,21 +645,67 @@ class PdfSessionManager:
             "firstPage": first_preview,
         }
 
+    @staticmethod
+    def _secure_unlink_temp(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            if path.is_file() and not path.is_symlink():
+                sz = min(path.stat().st_size, 64 * 1024 * 1024)
+                if sz > 0:
+                    with open(path, "r+b") as f:
+                        rem = sz
+                        while rem > 0:
+                            step = min(len(_ZERO_WIPE_BUF), rem)
+                            f.write(_ZERO_WIPE_BUF[:step])
+                            rem -= step
+                        f.flush()
+        except OSError:
+            pass
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def open_bytes(self, pdf_bytes: bytes, file_name: str = "文档.pdf") -> dict[str, Any]:
         if not pdf_bytes or not bytes(pdf_bytes[:5]).startswith(b"%PDF-"):
             raise ValueError("无效的 PDF 文件")
+        if len(pdf_bytes) > MAX_PDF_OPEN_BYTES:
+            raise ValueError("PDF 文件过大（上限 256 MB）")
 
         import pypdfium2 as pdfium
 
-        raw = bytes(pdf_bytes)
-        doc = pdfium.PdfDocument(raw)
+        spooled_path: Path | None = None
+        raw_mem: bytes | None = None
+        if len(pdf_bytes) > PDF_SPOOL_THRESHOLD_BYTES:
+            fd, tmp_name = tempfile.mkstemp(prefix=f"{PDF_TEMP_PREFIX}{os.getpid()}_", suffix=".pdf")
+            spooled_path = Path(tmp_name)
+            try:
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(spooled_path, 0o600)
+                    except OSError:
+                        pass
+                with os.fdopen(fd, "wb") as f:
+                    f.write(pdf_bytes)
+            except Exception:
+                self._secure_unlink_temp(spooled_path)
+                raise
+        else:
+            raw_mem = bytes(pdf_bytes)
+
         try:
-            page_count = len(doc)
-            if page_count <= 0:
-                raise ValueError("PDF 无有效页面")
-            sizes = [tuple(float(v) for v in doc.get_page_size(i)) for i in range(page_count)]
-        finally:
-            doc.close()
+            doc = pdfium.PdfDocument(str(spooled_path)) if spooled_path is not None else pdfium.PdfDocument(raw_mem)
+            try:
+                page_count = len(doc)
+                if page_count <= 0:
+                    raise ValueError("PDF 无有效页面")
+                sizes = [tuple(float(v) for v in doc.get_page_size(i)) for i in range(page_count)]
+            finally:
+                doc.close()
+        except Exception:
+            self._secure_unlink_temp(spooled_path)
+            raise
 
         sid = secrets.token_hex(12)
         sess = _PdfSession(
@@ -655,8 +713,9 @@ class PdfSessionManager:
             file_name=file_name or "文档.pdf",
             page_count=page_count,
             page_sizes=sizes,
-            file_path=None,
-            raw_bytes=raw,
+            file_path=spooled_path,
+            raw_bytes=raw_mem,
+            owns_temp_file=(spooled_path is not None),
         )
         with self._lock:
             while len(self._sessions) >= 6:
@@ -686,10 +745,7 @@ class PdfSessionManager:
     def _cleanup_session_unlocked(self, session_id: str) -> None:
         sess = self._sessions.pop(session_id, None)
         if sess and sess.owns_temp_file and sess.file_path:
-            try:
-                sess.file_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._secure_unlink_temp(sess.file_path)
 
     def close_session(self, session_id: str) -> None:
         with self._lock:
@@ -882,6 +938,7 @@ class PdfSessionManager:
                 done_count = 0
                 for batch_pages, payload_bytes, mime in batches:
                     if job.cancelled.is_set():
+                        job.status = "cancelled"
                         return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
 
                     pmap_tok = format_page_spec_unreserved(batch_pages)
@@ -898,6 +955,7 @@ class PdfSessionManager:
                         include_markdown=(z_main is not None),
                     )
                     if not res.get("ok"):
+                        job.status = "failed"
                         return res
 
                     zones_obj = res.get("zones") if isinstance(res.get("zones"), dict) else {}
@@ -967,6 +1025,7 @@ class PdfSessionManager:
                 done_count = 0
                 for p1 in selected_pages:
                     if job.cancelled.is_set():
+                        job.status = "cancelled"
                         return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
 
                     raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, p1, max_side=2000)
@@ -977,6 +1036,7 @@ class PdfSessionManager:
                         crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
                         r_txt = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="text")
                         if not r_txt.get("ok"):
+                            job.status = "failed"
                             return r_txt
                         r_md = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="markdown")
                         m_txt = str(r_txt.get("text") or "")
@@ -989,6 +1049,7 @@ class PdfSessionManager:
                         crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
                         r_h = ocr_client.ocr_recognize_bytes(crop_h, mime="image/png", host=host, port=port, fmt="text")
                         if not r_h.get("ok"):
+                            job.status = "failed"
                             return r_h
                         header_pages.append((p1, str(r_h.get("text") or "")))
 
@@ -997,6 +1058,7 @@ class PdfSessionManager:
                         crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
                         r_f = ocr_client.ocr_recognize_bytes(crop_f, mime="image/png", host=host, port=port, fmt="text")
                         if not r_f.get("ok"):
+                            job.status = "failed"
                             return r_f
                         footer_pages.append((p1, str(r_f.get("text") or "")))
 
@@ -1023,4 +1085,4 @@ class PdfSessionManager:
             }
         finally:
             if job.status == "running":
-                job.status = "done"
+                job.status = "cancelled" if job.cancelled.is_set() else "failed"
