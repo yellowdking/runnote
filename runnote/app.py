@@ -7,6 +7,8 @@ import atexit
 import ctypes
 import os
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,11 +24,26 @@ from .mac_window import (
     call_on_main_thread,
     ensure_macos_edit_menu,
     install_macos_dock_reopen_handler,
+    install_macos_quit_handler,
+    install_macos_sleep_wake_observer,
+    stop_macos_event_loop,
 )
 from .vault import VaultManager, resolve_app_dir
 from .win_dwm import apply_window_theme, get_webview_hwnd
 
 TEMP_PREFIX = "RunNote_wv2_"
+STALE_TEMP_PREFIXES: tuple[str, ...] = (
+    "RunNote_wv2_",
+    "RunNote_sync_",
+    "RunNote_send_",
+    "RunNote_recv_",
+    "RunNote_pull_",
+    "RunNote_prof_",
+    "RunNote_burn_",
+    "RunNote_pdf_",
+)
+_ZERO_WIPE_CHUNK = b"\x00" * 65536
+_MAX_WIPE_FILE_BYTES = 64 * 1024 * 1024
 
 
 def resolve_web_dir() -> Path:
@@ -48,8 +65,8 @@ def resolve_web_dir() -> Path:
 
 
 def resolve_icon_path() -> Path | None:
-    """Locate bundled tray icon (`runnote.ico` on Windows, `runnote_tray.png` on macOS)."""
-    names = ("runnote_tray.png", "runnote.icns") if sys.platform == "darwin" else ("runnote.ico",)
+    """Locate bundled tray icon (`runnote.ico` on Windows, monochrome `runnote_tray.png` on macOS)."""
+    names = ("runnote_tray.png",) if sys.platform == "darwin" else ("runnote.ico",)
     candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     app_dir = resolve_app_dir()
@@ -69,6 +86,24 @@ def resolve_icon_path() -> Path | None:
         if c.is_file():
             return c
     return None
+
+
+def _raise_posix_nofile_limit(target_soft: int = 4096) -> int | None:
+    """Raise POSIX soft RLIMIT_NOFILE (default 256 in macOS Finder apps) up to `min(hard, target_soft)`."""
+    if sys.platform == "win32":
+        return None
+    try:
+        import resource  # type: ignore[import-not-found]
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        inf = getattr(resource, "RLIM_INFINITY", -1)
+        desired = target_soft if (hard < 0 or hard == inf) else min(hard, target_soft)
+        if soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            return int(desired)
+        return int(soft)
+    except Exception:
+        return None
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -96,28 +131,88 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def sweep_stale_webview_temps() -> None:
-    """Remove leftover temp `RunNote_wv2_<pid>` folders from prior crashed runs."""
-    temp_root = Path(tempfile.gettempdir())
-    my_pid = os.getpid()
-    for item in temp_root.glob(f"{TEMP_PREFIX}*"):
-        if not item.is_dir():
-            continue
-        suffix = item.name[len(TEMP_PREFIX) :]
-        pid_str = suffix.split("_")[0]
+def _secure_wipe_file(file_path: Path) -> None:
+    """Best-effort zero-overwrite and unlink of a single stale temporary file."""
+    try:
+        if file_path.is_symlink() or not file_path.is_file():
+            file_path.unlink(missing_ok=True)
+            return
         try:
-            pid = int(pid_str)
-        except ValueError:
-            pid = -1
-        if pid == my_pid:
-            continue
-        if pid < 0 or not _pid_is_alive(pid):
-            shutil.rmtree(item, ignore_errors=True)
+            os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        size = min(file_path.stat().st_size, _MAX_WIPE_FILE_BYTES)
+        if size > 0:
+            with open(file_path, "r+b") as f:
+                remaining = size
+                while remaining > 0:
+                    step = min(len(_ZERO_WIPE_CHUNK), remaining)
+                    f.write(_ZERO_WIPE_CHUNK[:step])
+                    remaining -= step
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    try:
+        file_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _secure_remove_path(target: Path) -> None:
+    """Securely wipe files inside a stale temp directory/file before removal."""
+    try:
+        if target.is_symlink() or target.is_file():
+            _secure_wipe_file(target)
+            return
+        if not target.is_dir():
+            return
+        for root_str, _dirs, files in os.walk(target, topdown=False):
+            root_p = Path(root_str)
+            for fn in files:
+                _secure_wipe_file(root_p / fn)
+    except OSError:
+        pass
+    shutil.rmtree(target, ignore_errors=True)
+
+
+def sweep_stale_webview_temps(temp_root: Path | None = None) -> None:
+    """Securely wipe leftover `RunNote_{wv2,sync,send,recv,pull,prof,burn,pdf}_<pid>*` items from dead runs."""
+    root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    my_pid = os.getpid()
+    now_ts = time.time()
+    for prefix in STALE_TEMP_PREFIXES:
+        for item in root.glob(f"{prefix}*"):
+            suffix = item.name[len(prefix) :]
+            pid_token = suffix.split("_", 1)[0].split(".", 1)[0]
+            try:
+                pid = int(pid_token)
+            except ValueError:
+                pid = -1
+            if pid == my_pid:
+                continue
+            if pid > 0:
+                if not _pid_is_alive(pid):
+                    _secure_remove_path(item)
+            else:
+                try:
+                    if now_ts - item.stat().st_mtime > 21600:
+                        _secure_remove_path(item)
+                except OSError:
+                    pass
 
 
 def create_ephemeral_webview_dir() -> Path:
     path = Path(tempfile.gettempdir()) / f"{TEMP_PREFIX}{os.getpid()}"
     path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
     return path
 
 
@@ -226,6 +321,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="Run headless self-test and exit")
     args = parser.parse_args(argv)
 
+    _raise_posix_nofile_limit(4096)
+
     if args.self_test:
         return run_self_test()
 
@@ -240,10 +337,12 @@ def main(argv: list[str] | None = None) -> int:
         "closing_flushed": False,
         "tray": None,
         "tray_started": False,
+        "size_restored": False,
         "last_size": (1280, 820),
     }
     cleaned = threading.Event()
     close_lock = threading.Lock()
+    lock_guard = threading.Lock()
 
     def _cleanup():
         if cleaned.is_set():
@@ -257,9 +356,30 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         api.shutdown()
         vault.force_clear_memory()
-        shutil.rmtree(ephemeral_dir, ignore_errors=True)
+        _secure_remove_path(ephemeral_dir)
 
     atexit.register(_cleanup)
+
+    prev_signals: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _on_signal(signum, _frame):
+            with close_lock:
+                tray_state["quitting"] = True
+                tray_state["closing_flushed"] = True
+            _cleanup()
+            if sys.platform == "darwin":
+                stop_macos_event_loop()
+            raise SystemExit(128 + int(signum))
+
+        for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is None:
+                continue
+            try:
+                prev_signals[sig_num] = signal.getsignal(sig_num)
+                signal.signal(sig_num, _on_signal)
+            except (OSError, ValueError):
+                pass
 
     web_dir = resolve_web_dir()
     index_html = web_dir / "index.html"
@@ -280,22 +400,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     api.attach_window(window)
 
-    def _flush_frontend_save(timeout: float = 0.6) -> None:
-        """Run frontend flush off the UI thread with a strict timeout."""
+    def _flush_frontend_save(timeout: float = 1.5) -> None:
+        """Await frontend async save Promise off the UI thread with a strict timeout."""
         done = threading.Event()
 
-        def _invoke():
+        def _on_settled(_result=None) -> None:
+            done.set()
+
+        def _invoke() -> None:
             try:
-                window.evaluate_js("window.__runnoteFlushSave && window.__runnoteFlushSave()")
+                window.evaluate_js(
+                    "Promise.resolve(window.__runnoteFlushSave ? window.__runnoteFlushSave() : true)",
+                    callback=_on_settled,
+                )
+            except TypeError:
+                try:
+                    window.evaluate_js("window.__runnoteFlushSave && window.__runnoteFlushSave()")
+                except Exception:
+                    pass
+                done.set()
             except Exception:
-                pass
-            finally:
                 done.set()
 
         t = threading.Thread(target=_invoke, daemon=True)
         t.start()
         done.wait(timeout=timeout)
-        time.sleep(0.05)
 
     def _capture_and_persist_window_size() -> None:
         try:
@@ -308,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     def _finish_close_async() -> None:
-        _flush_frontend_save(timeout=0.6)
+        _flush_frontend_save(timeout=1.5)
         _capture_and_persist_window_size()
         tray = tray_state.get("tray")
         if tray is not None:
@@ -317,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
         _ui_call(window.destroy)
+        if sys.platform == "darwin":
+            stop_macos_event_loop()
 
     def _on_tray_show():
         _bring_window_to_front(window)
@@ -328,11 +459,59 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    def _on_tray_lock():
+    def _lock_vault_safely(bring_front_if_no_password: bool = False) -> None:
+        if not lock_guard.acquire(blocking=False):
+            return
         try:
-            window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
+            has_password = False
+            try:
+                st = vault.status()
+                has_password = st.get("authMode") == "password" or bool(st.get("hasPassword"))
+            except Exception:
+                has_password = False
+
+            if vault.is_unlocked and has_password:
+                _flush_frontend_save(timeout=0.4)
+                try:
+                    api.lock_vault()
+                except Exception:
+                    pass
+                try:
+                    window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
+                except Exception:
+                    pass
+            else:
+                if bring_front_if_no_password:
+                    _bring_window_to_front(window)
+                try:
+                    window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
+                except Exception:
+                    pass
+        finally:
+            lock_guard.release()
+
+    def _on_tray_lock():
+        _lock_vault_safely(bring_front_if_no_password=True)
+
+    def _on_macos_sleep_or_lock(event_kind: str, elapsed_sec: float) -> None:
+        if not vault.is_unlocked:
+            return
+        try:
+            st = vault.status()
+            if not (st.get("authMode") == "password" or bool(st.get("hasPassword"))):
+                return
+            cfg = vault.get_config()
+            idle_min = int(cfg.get("idleLockMin") or 0)
         except Exception:
-            pass
+            return
+        if idle_min <= 0:
+            return
+        if event_kind == "screen_locked" or (event_kind == "wake" and elapsed_sec >= idle_min * 60.0):
+            threading.Thread(target=_lock_vault_safely, daemon=True).start()
+
+    def _mark_macos_quitting() -> None:
+        with close_lock:
+            tray_state["quitting"] = True
 
     def _on_tray_quit():
         with close_lock:
@@ -365,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
                 _ui_call(window.hide)
                 threading.Thread(
-                    target=lambda: (_flush_frontend_save(timeout=0.6), _capture_and_persist_window_size()),
+                    target=lambda: (_flush_frontend_save(timeout=1.5), _capture_and_persist_window_size()),
                     daemon=True,
                 ).start()
                 return False
@@ -413,9 +592,12 @@ def main(argv: list[str] | None = None) -> int:
             apply_macos_window_theme(window, api._current_theme)
             ensure_macos_edit_menu()
             install_macos_dock_reopen_handler(lambda: _bring_window_to_front(window))
+            install_macos_quit_handler(_mark_macos_quitting)
+            install_macos_sleep_wake_observer(_on_macos_sleep_or_lock)
             _start_macos_tray_once()
 
-        if vault.is_unlocked:
+        if not tray_state["size_restored"] and vault.is_unlocked:
+            tray_state["size_restored"] = True
             try:
                 cfg = vault.get_config()
                 sw = int(cfg.get("windowWidth") or 1280)
@@ -455,6 +637,11 @@ def main(argv: list[str] | None = None) -> int:
             storage_path=str(ephemeral_dir),
         )
     finally:
+        for sig_num, prev_handler in prev_signals.items():
+            try:
+                signal.signal(sig_num, prev_handler)  # type: ignore[arg-type]
+            except (OSError, ValueError, TypeError):
+                pass
         _cleanup()
     return 0
 
