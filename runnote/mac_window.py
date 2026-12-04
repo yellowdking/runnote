@@ -1,8 +1,9 @@
-"""macOS Cocoa NSWindow theme synchronization, main-thread dispatch, Edit menu, and Dock reopen."""
+"""macOS Cocoa NSWindow theme synchronization, main-thread dispatch, Edit menu, quit/sleep hooks, and Dock reopen."""
 
 from __future__ import annotations
 
 import sys
+import time
 from typing import Any, Callable
 
 THEME_MACOS_COLORS: dict[str, dict[str, Any]] = {
@@ -18,8 +19,28 @@ THEME_MACOS_COLORS: dict[str, dict[str, Any]] = {
     },
 }
 
+_REQUIRED_EDIT_ENTRIES: tuple[tuple[str, str, str] | None, ...] = (
+    ("撤销", "undo:", "z"),
+    ("重做", "redo:", "Z"),
+    None,
+    ("剪切", "cut:", "x"),
+    ("拷贝", "copy:", "c"),
+    ("粘贴", "paste:", "v"),
+    ("全选", "selectAll:", "a"),
+)
+_REQUIRED_EDIT_SELECTORS: frozenset[str] = frozenset(
+    entry[1] for entry in _REQUIRED_EDIT_ENTRIES if entry is not None
+)
+
 _DOCK_REOPEN_CALLBACKS: list[Callable[[], None]] = []
 _DOCK_HOOK_INSTALLED = False
+
+_QUIT_CALLBACKS: list[Callable[[], None]] = []
+_QUIT_HOOK_INSTALLED = False
+
+_SLEEP_WAKE_CALLBACKS: list[Callable[[str, float], None]] = []
+_SLEEP_OBSERVER_TARGET: Any = None
+_LAST_SLEEP_TS: float = 0.0
 
 
 def hex_to_srgb_tuple(hex_color: str) -> tuple[float, float, float, float]:
@@ -96,11 +117,44 @@ def _apply_nswindow_theme_now(ns_window: Any, theme: str) -> bool:
             color = AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
             if color is not None:
                 ns_window.setBackgroundColor_(color)
+                _sync_wkwebview_underpage_color(ns_window, color)
                 changed = True
     except Exception:
         pass
 
     return changed
+
+
+def _sync_wkwebview_underpage_color(ns_window: Any, color: Any) -> None:
+    """Sync WKWebView `underPageBackgroundColor` so live resize/overscroll never flashes white in Dark Mode."""
+    if ns_window is None or color is None:
+        return
+    try:
+        root_view = ns_window.contentView() if hasattr(ns_window, "contentView") else None
+    except Exception:
+        root_view = None
+    if root_view is None:
+        return
+
+    stack = [root_view]
+    visited: set[int] = set()
+    while stack:
+        view = stack.pop()
+        if view is None or id(view) in visited:
+            continue
+        visited.add(id(view))
+        try:
+            if hasattr(view, "setUnderPageBackgroundColor_"):
+                view.setUnderPageBackgroundColor_(color)
+        except Exception:
+            pass
+        try:
+            subs = view.subviews() if hasattr(view, "subviews") else None
+            if subs:
+                for child in subs:
+                    stack.append(child)
+        except Exception:
+            pass
 
 
 def apply_macos_window_theme(window_or_nswindow: Any, theme: str = "light") -> bool:
@@ -187,39 +241,64 @@ def ensure_macos_edit_menu() -> bool:
                 main_menu.addItem_(app_item)
                 app.setMainMenu_(main_menu)
 
-            # Check whether a submenu already exposes `copy:` and `paste:`
+            # Locate existing Edit submenu (if pywebview created a partial one without undo:/redo:)
+            # and verify all 6 Responder-Chain selectors exist across the menu bar.
+            existing_actions: set[str] = set()
+            target_edit_menu = None
             for i in range(main_menu.numberOfItems()):
                 sub = main_menu.itemAtIndex_(i).submenu()
                 if sub is None:
                     continue
+                sub_title = str(sub.title() or "").strip().lower()
+                sub_actions: set[str] = set()
                 for j in range(sub.numberOfItems()):
                     act = str(sub.itemAtIndex_(j).action() or "")
-                    if act in ("copy:", "paste:"):
-                        result[0] = True
-                        return
+                    if act:
+                        existing_actions.add(act)
+                        sub_actions.add(act)
+                if target_edit_menu is None and (
+                    sub_title in ("edit", "编辑") or bool(sub_actions & _REQUIRED_EDIT_SELECTORS)
+                ):
+                    target_edit_menu = sub
 
-            edit_item = AppKit.NSMenuItem.alloc().init()
-            edit_menu = AppKit.NSMenu.alloc().initWithTitle_("编辑")
-            entries = [
-                ("撤销", "undo:", "z"),
-                ("重做", "redo:", "Z"),
-                None,
-                ("剪切", "cut:", "x"),
-                ("拷贝", "copy:", "c"),
-                ("粘贴", "paste:", "v"),
-                ("全选", "selectAll:", "a"),
-            ]
-            for entry in entries:
-                if entry is None:
-                    edit_menu.addItem_(AppKit.NSMenuItem.separatorItem())
-                else:
+            if _REQUIRED_EDIT_SELECTORS.issubset(existing_actions):
+                result[0] = True
+                return
+
+            if target_edit_menu is None:
+                edit_item = AppKit.NSMenuItem.alloc().init()
+                edit_menu = AppKit.NSMenu.alloc().initWithTitle_("编辑")
+                for entry in _REQUIRED_EDIT_ENTRIES:
+                    if entry is None:
+                        edit_menu.addItem_(AppKit.NSMenuItem.separatorItem())
+                    else:
+                        title, selector, key_eq = entry
+                        mi = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, selector, key_eq)
+                        mi.setTarget_(None)  # nil target -> First Responder (WKWebView)
+                        edit_menu.addItem_(mi)
+                edit_item.setSubmenu_(edit_menu)
+                main_menu.addItem_(edit_item)
+            else:
+                # Prepend missing undo:/redo: at top of Edit menu, append any other missing selectors
+                prepend_idx = 0
+                added_top = False
+                for entry in _REQUIRED_EDIT_ENTRIES:
+                    if entry is None:
+                        continue
                     title, selector, key_eq = entry
+                    if selector in existing_actions:
+                        continue
                     mi = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, selector, key_eq)
-                    mi.setTarget_(None)  # nil target -> First Responder (WKWebView)
-                    edit_menu.addItem_(mi)
-
-            edit_item.setSubmenu_(edit_menu)
-            main_menu.addItem_(edit_item)
+                    mi.setTarget_(None)
+                    if selector in ("undo:", "redo:") and hasattr(target_edit_menu, "insertItem_atIndex_"):
+                        target_edit_menu.insertItem_atIndex_(mi, prepend_idx)
+                        prepend_idx += 1
+                        added_top = True
+                    else:
+                        target_edit_menu.addItem_(mi)
+                if added_top and hasattr(target_edit_menu, "insertItem_atIndex_"):
+                    if target_edit_menu.numberOfItems() > prepend_idx:
+                        target_edit_menu.insertItem_atIndex_(AppKit.NSMenuItem.separatorItem(), prepend_idx)
             result[0] = True
         except Exception:
             result[0] = False
@@ -273,3 +352,176 @@ def install_macos_dock_reopen_handler(on_reopen: Callable[[], None]) -> bool:
 
     call_on_main_thread(_hook)
     return _DOCK_HOOK_INSTALLED
+
+
+def install_macos_quit_handler(on_quit_requested: Callable[[], None]) -> bool:
+    """Hook `applicationShouldTerminate:` so Cmd+Q / Menu Quit / Dock Quit bypass minimize-to-tray."""
+    global _QUIT_HOOK_INSTALLED
+    if sys.platform != "darwin":
+        return False
+    if on_quit_requested not in _QUIT_CALLBACKS:
+        _QUIT_CALLBACKS.append(on_quit_requested)
+    if _QUIT_HOOK_INSTALLED:
+        return True
+
+    def _hook() -> None:
+        global _QUIT_HOOK_INSTALLED
+        if _QUIT_HOOK_INSTALLED:
+            return
+        try:
+            import AppKit  # type: ignore[import-not-found]
+            import objc  # type: ignore[import-not-found]
+
+            app = AppKit.NSApplication.sharedApplication()
+            delegate = app.delegate() if app is not None else None
+            if delegate is None:
+                return
+            cls = type(delegate)
+            if not getattr(cls, "_runnote_quit_hooked", False):
+                orig_method = getattr(cls, "applicationShouldTerminate_", None)
+
+                def _fire_quit_callbacks() -> None:
+                    for cb in list(_QUIT_CALLBACKS):
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+
+                if orig_method is not None:
+                    sig = getattr(orig_method, "signature", b"L@:@")
+
+                    def _wrapped_terminate(self, sender):
+                        _fire_quit_callbacks()
+                        return orig_method(self, sender)
+
+                    setattr(
+                        cls,
+                        "applicationShouldTerminate_",
+                        objc.selector(_wrapped_terminate, signature=sig),
+                    )
+                else:
+                    sel_name = b"applicationShouldTerminate:"
+
+                    def _fallback_terminate(self, sender):
+                        _fire_quit_callbacks()
+                        return 1  # NSTerminateNow
+
+                    objc.classAddMethod(
+                        cls,
+                        sel_name,
+                        objc.selector(_fallback_terminate, signature=b"L@:@"),
+                    )
+                setattr(cls, "_runnote_quit_hooked", True)
+            _QUIT_HOOK_INSTALLED = True
+        except Exception:
+            pass
+
+    call_on_main_thread(_hook)
+    return _QUIT_HOOK_INSTALLED
+
+
+def stop_macos_event_loop() -> None:
+    """Stop Cocoa `NSApp.run()` cleanly and post a synthetic wakeup event so main loop unblocks immediately."""
+    if sys.platform != "darwin":
+        return
+
+    def _stop() -> None:
+        try:
+            import AppKit  # type: ignore[import-not-found]
+
+            app = AppKit.NSApplication.sharedApplication()
+            if app is not None and app.isRunning():
+                app.stop_(None)
+                ev = AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                    15,  # NSEventTypeApplicationDefined
+                    (0.0, 0.0),
+                    0,
+                    0.0,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                )
+                if ev is not None:
+                    app.postEvent_atStart_(ev, True)
+        except Exception:
+            pass
+        try:
+            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+            AppHelper.stopEventLoop()
+        except Exception:
+            pass
+
+    call_on_main_thread(_stop)
+
+
+def install_macos_sleep_wake_observer(on_event: Callable[[str, float], None]) -> bool:
+    """Observe macOS system sleep/wake and screen-lock notifications using wall-clock elapsed duration."""
+    global _SLEEP_OBSERVER_TARGET
+    if sys.platform != "darwin":
+        return False
+    if on_event not in _SLEEP_WAKE_CALLBACKS:
+        _SLEEP_WAKE_CALLBACKS.append(on_event)
+    if _SLEEP_OBSERVER_TARGET is not None:
+        return True
+
+    def _install() -> None:
+        global _SLEEP_OBSERVER_TARGET
+        if _SLEEP_OBSERVER_TARGET is not None:
+            return
+        try:
+            import AppKit  # type: ignore[import-not-found]
+            import Foundation  # type: ignore[import-not-found]
+            import objc  # type: ignore[import-not-found]
+
+            def _notify(kind: str, elapsed: float) -> None:
+                for cb in list(_SLEEP_WAKE_CALLBACKS):
+                    try:
+                        cb(kind, elapsed)
+                    except Exception:
+                        pass
+
+            class RunNoteMacSleepObserver(Foundation.NSObject):  # type: ignore[misc]
+                @objc.IBAction
+                def onWillSleep_(self, notification):
+                    global _LAST_SLEEP_TS
+                    _LAST_SLEEP_TS = time.time()
+                    _notify("sleep", 0.0)
+
+                @objc.IBAction
+                def onDidWake_(self, notification):
+                    global _LAST_SLEEP_TS
+                    now = time.time()
+                    elapsed = max(0.0, now - _LAST_SLEEP_TS) if _LAST_SLEEP_TS > 0 else 0.0
+                    _LAST_SLEEP_TS = 0.0
+                    _notify("wake", elapsed)
+
+                @objc.IBAction
+                def onScreenLocked_(self, notification):
+                    _notify("screen_locked", 0.0)
+
+            observer = RunNoteMacSleepObserver.alloc().init()
+            ws = AppKit.NSWorkspace.sharedWorkspace()
+            ws_nc = ws.notificationCenter() if ws is not None else None
+            if ws_nc is not None:
+                sleep_name = getattr(AppKit, "NSWorkspaceWillSleepNotification", "NSWorkspaceWillSleepNotification")
+                wake_name = getattr(AppKit, "NSWorkspaceDidWakeNotification", "NSWorkspaceDidWakeNotification")
+                ws_nc.addObserver_selector_name_object_(observer, "onWillSleep:", sleep_name, None)
+                ws_nc.addObserver_selector_name_object_(observer, "onDidWake:", wake_name, None)
+
+            dist_nc = Foundation.NSDistributedNotificationCenter.defaultCenter()
+            if dist_nc is not None:
+                dist_nc.addObserver_selector_name_object_(
+                    observer,
+                    "onScreenLocked:",
+                    "com.apple.screenIsLocked",
+                    None,
+                )
+            _SLEEP_OBSERVER_TARGET = observer
+        except Exception:
+            pass
+
+    call_on_main_thread(_install)
+    return _SLEEP_OBSERVER_TARGET is not None
