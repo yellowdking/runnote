@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SYNCTOOL_VERSION = "v0.4.2"
+SYNCTOOL_VERSION = "v0.5.0"
 SYNCTOOL_FALLBACK_TAG = SYNCTOOL_VERSION
 
 
