@@ -22,6 +22,7 @@ let renderNavSection = () => {};
 let openNoteById = async () => {};
 
 let activePreviewCleanup = null;
+let previewReqSeq = 0;
 
 export function bindHistoryContext(ctx) {
   if (ctx.$) $ = ctx.$;
@@ -67,6 +68,7 @@ export function openNewNotebookModal() {
 }
 
 export function closeHistoryPreviewModal() {
+  previewReqSeq++;
   if (typeof activePreviewCleanup === 'function') {
     const fn = activePreviewCleanup;
     activePreviewCleanup = null;
@@ -78,7 +80,12 @@ export function closeHistoryPreviewModal() {
 
 export async function openHistoryPreviewModal(noteId, versionId, summaryHint = null) {
   closeHistoryPreviewModal();
+  const reqSeq = ++previewReqSeq;
+  const startOpenSeq = state?.openSeq ?? 0;
   const vRes = await api.get_note_version(noteId, versionId);
+  if (reqSeq !== previewReqSeq || !state?.status?.unlocked || state.openSeq !== startOpenSeq) {
+    return;
+  }
   if (!vRes?.ok || !vRes.version?.note) {
     notify(vRes?.error || '无法读取版本内容', 'error');
     return;
@@ -141,9 +148,17 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
   const WINDOW_BLOCKED_EVENTS = ['keydown', 'keyup', 'paste', 'cut'];
 
   const onWindowCapture = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.type === 'keydown' || e.type === 'keyup') {
       const k = String(e.key || '').toLowerCase();
       if (e.type === 'keydown' && e.key === 'Escape') {
+        const lightboxEl = document.querySelector('.lightbox-backdrop');
+        if (lightboxEl) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          lightboxEl.remove();
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         closeHistoryPreviewModal();
@@ -168,6 +183,7 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
       window.removeEventListener(ev, onWindowCapture, true);
     });
     window.removeEventListener('runnote:close-modals', onForceClose);
+    window.removeEventListener('runnote:note-switched', onForceClose);
     const sketchCanvas = stageEl.querySelector('.rn-sketch-canvas');
     sketchCanvas?.removeEventListener('pointerdown', onSketchLeftPan, true);
     ['keydown', 'dblclick', 'paste', 'drop', 'beforeinput', 'contextmenu'].forEach((ev) => {
@@ -184,6 +200,7 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
     window.addEventListener(ev, onWindowCapture, true);
   });
   window.addEventListener('runnote:close-modals', onForceClose);
+  window.addEventListener('runnote:note-switched', onForceClose);
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) closeHistoryPreviewModal();
   });
@@ -213,6 +230,11 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
           notify(rRes?.error || '恢复失败', 'error');
           return;
         }
+        if (state.saveTimer) {
+          clearTimeout(state.saveTimer);
+          state.saveTimer = null;
+        }
+        state.pendingSave = false;
         closeHistoryPreviewModal();
         await refreshNoteList();
         await openNoteById(noteId);
@@ -236,6 +258,8 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
   const previewApi = {
     ...api,
     save_note: async () => ({ ok: false }),
+    create_note: async () => ({ ok: false }),
+    import_markdown_note: async () => ({ ok: false }),
     save_asset: async () => ({ ok: false }),
     saveAsset: async () => ({ ok: false }),
     replace_note_asset: async () => ({ ok: false }),
@@ -244,6 +268,10 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
     ocr_recognize_asset: async () => ({ ok: false }),
     ocr_recognize_data_url: async () => ({ ok: false }),
     updateNoteOcr: async () => ({ ok: false }),
+    scan_lan_topology: async () => ({ ok: false, error: '只读预览' }),
+    pdf_pick_and_open: async () => ({ ok: false, cancelled: true }),
+    pdf_open_data_url: async () => ({ ok: false }),
+    export_file: async () => ({ ok: false, cancelled: true }),
   };
 
   try {
@@ -285,7 +313,11 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
       });
     } else if (noteType === 'sketch') {
       const sketchCanvas = stageEl.querySelector('.rn-sketch-canvas');
-      sketchCanvas?.addEventListener('pointerdown', onSketchLeftPan, true);
+      if (sketchCanvas) {
+        sketchCanvas.setPointerCapture = () => {};
+        sketchCanvas.releasePointerCapture = () => {};
+        sketchCanvas.addEventListener('pointerdown', onSketchLeftPan, true);
+      }
     }
   } catch (err) {
     console.error('History preview mount failed:', err);
