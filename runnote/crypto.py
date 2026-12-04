@@ -140,8 +140,8 @@ def _wrap_aad(vault_id: str, auth_mode: str, version: int) -> bytes:
 
 
 def wrap_dek(
-    dek: bytes,
-    kek: bytes,
+    dek: bytes | bytearray,
+    kek: bytes | bytearray,
     *,
     vault_id: str,
     auth_mode: str,
@@ -149,13 +149,13 @@ def wrap_dek(
 ) -> dict[str, str]:
     nonce = os.urandom(12)
     aad = _wrap_aad(vault_id, auth_mode, version)
-    ct = AESGCM(kek).encrypt(nonce, dek, aad)
+    ct = AESGCM(kek).encrypt(nonce, bytes(dek) if not isinstance(dek, (bytes, bytearray)) else dek, aad)
     return {"nonce": b64e(nonce), "ciphertext": b64e(ct)}
 
 
 def unwrap_dek(
     wrapped: dict[str, str],
-    kek: bytes,
+    kek: bytes | bytearray,
     *,
     vault_id: str,
     auth_mode: str,
@@ -175,7 +175,7 @@ def unwrap_dek(
 
 def encrypt_envelope(
     data: bytes,
-    dek: bytes,
+    dek: bytes | bytearray,
     *,
     kind: int,
     file_id: str,
@@ -192,7 +192,7 @@ def encrypt_envelope(
 
 def decrypt_envelope(
     blob: bytes,
-    dek: bytes,
+    dek: bytes | bytearray,
     *,
     expected_kind: int | None,
     file_id: str,
@@ -220,12 +220,12 @@ def decrypt_envelope(
     return payload
 
 
-def encrypt_json(obj: Any, dek: bytes, *, kind: int, file_id: str) -> bytes:
+def encrypt_json(obj: Any, dek: bytes | bytearray, *, kind: int, file_id: str) -> bytes:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return encrypt_envelope(raw, dek, kind=kind, file_id=file_id, compress=True)
 
 
-def decrypt_json(blob: bytes, dek: bytes, *, expected_kind: int | None, file_id: str) -> Any:
+def decrypt_json(blob: bytes, dek: bytes | bytearray, *, expected_kind: int | None, file_id: str) -> Any:
     raw = decrypt_envelope(blob, dek, expected_kind=expected_kind, file_id=file_id)
     try:
         return json.loads(raw.decode("utf-8"))
@@ -233,19 +233,13 @@ def decrypt_json(blob: bytes, dek: bytes, *, expected_kind: int | None, file_id:
         raise VaultCorruptionError("JSON 解析失败") from exc
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Atomically write bytes via sibling temp file + fsync + os.replace (with Windows AV retry)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+def replace_with_win_retry(tmp_path: Path, target_path: Path) -> None:
+    """Replace `target_path` with `tmp_path`, retrying transient Windows AV/Indexer sharing locks."""
+    last_exc: OSError | None = None
     try:
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        last_exc: OSError | None = None
         for attempt in range(6):
             try:
-                os.replace(tmp_path, path)
+                os.replace(tmp_path, target_path)
                 last_exc = None
                 break
             except PermissionError as exc:
@@ -268,9 +262,33 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def atomic_write_json(path: Path, obj: Any) -> None:
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Atomically write bytes via sibling temp file + fsync + os.replace (with Windows AV retry)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None and os.name != "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        replace_with_win_retry(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, obj: Any, *, mode: int | None = None) -> None:
     raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
-    atomic_write_bytes(path, raw)
+    atomic_write_bytes(path, raw, mode=mode)
 
 
 def zero_bytearray(buf: bytearray | None) -> None:
