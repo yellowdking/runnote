@@ -6,6 +6,10 @@
 
 import { openPdfZoneModal, openPerspectiveCropModal } from '../ocr_studio.js';
 
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
+const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI, sans-serif';
+
 function escapeHtml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -476,8 +480,8 @@ export function createEditor(container, note, ctx) {
       <div class="text-toolbar-group">
         <button class="text-tool-btn" data-cmd="h1" title="一级标题 (# )">H1</button>
         <button class="text-tool-btn" data-cmd="h2" title="二级标题 (## )">H2</button>
-        <button class="text-tool-btn" data-cmd="bold" title="粗体 (Ctrl+B)"><b>B</b></button>
-        <button class="text-tool-btn" data-cmd="italic" title="斜体 (Ctrl+I)"><i>I</i></button>
+        <button class="text-tool-btn" data-cmd="bold" title="粗体 (${IS_MAC ? '⌘B' : 'Ctrl+B'})"><b>B</b></button>
+        <button class="text-tool-btn" data-cmd="italic" title="斜体 (${IS_MAC ? '⌘I' : 'Ctrl+I'})"><i>I</i></button>
         <button class="text-tool-btn" data-cmd="highlight" title="琥珀高亮">高亮</button>
         <button class="text-tool-btn" data-cmd="inlineCode" title="行内代码">${icons.ui('code', 14)}</button>
       </div>
@@ -552,6 +556,7 @@ export function createEditor(container, note, ctx) {
   let hideImgPillTimer = null;
   let activeOcrCard = null;
   let activeLightbox = null;
+  let destroyed = false;
 
   function closeOcrCard() {
     if (activeOcrCard) {
@@ -1271,8 +1276,9 @@ export function createEditor(container, note, ctx) {
     applyCommand(btn.dataset.cmd);
   });
 
-  /** Markdown 实时快捷转换 + 接管 Ctrl+Z / Ctrl+Y 撤销重做 */
+  /** Markdown 实时快捷转换 + 接管 Ctrl/⌘+Z / Y / B / I */
   function handleMarkdownShortcuts(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.altKey) {
       const k = e.key.toLowerCase();
@@ -1285,6 +1291,11 @@ export function createEditor(container, note, ctx) {
       if (k === 'y') {
         e.preventDefault();
         redo();
+        return;
+      }
+      if (!e.shiftKey && (k === 'b' || k === 'i')) {
+        e.preventDefault();
+        applyCommand(k === 'b' ? 'bold' : 'italic');
         return;
       }
     }
@@ -1405,21 +1416,19 @@ export function createEditor(container, note, ctx) {
   }
 
   async function insertImageFile(file) {
-    if (!file || !file.type?.startsWith('image/')) return;
+    if (!file || !file.type?.startsWith('image/') || destroyed) return;
     const dataUrl = await readFileAsDataUrl(file);
+    if (destroyed) return;
     const assetRes = await ctx.onSaveAsset(dataUrl, file.type || 'image/png');
+    if (destroyed) return;
     const assetId = assetRes?.assetId || '';
     const html = `<figure class="text-image-wrap" contenteditable="false" data-asset-id="${escapeHtml(assetId)}"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
     editable.focus();
     document.execCommand('insertHTML', false, html);
     emitChange();
     ctx.onNotify?.('已插入图片', 'info');
-    if (assetId && ctx.ocrAutoIndex?.()) {
-      if (ctx.api?.ocr_enqueue_auto_index) {
-        ctx.api.ocr_enqueue_auto_index(assetId, note.id).catch(() => {});
-      } else if (ctx.api?.ocr_recognize_asset) {
-        ctx.api.ocr_recognize_asset(assetId, note.id, true, 'text').catch(() => {});
-      }
+    if (assetId && ctx.ocrAutoIndex?.() && !ctx.api?.ocr_enqueue_auto_index) {
+      ctx.api?.ocr_recognize_asset?.(assetId, note.id, true, 'text').catch(() => {});
     }
   }
 
@@ -1605,6 +1614,7 @@ export function createEditor(container, note, ctx) {
     if (fig && !fig.contains(e.relatedTarget)) scheduleHideImgActions();
   };
   const onDocKeyDown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       closeLightbox();
       closeOcrCard();
@@ -1702,11 +1712,11 @@ export function createEditor(container, note, ctx) {
     g.stroke();
 
     g.fillStyle = isDark ? '#6BB39B' : '#4B8B78';
-    g.font = '600 22px "Microsoft YaHei UI", "Segoe UI", sans-serif';
+    g.font = `600 22px ${CANVAS_FONT_SANS}`;
     g.fillText(note.title || '润记图文笔记', 58, 82);
 
     g.fillStyle = isDark ? '#E7EFEA' : '#232B27';
-    g.font = '15px "Microsoft YaHei UI", "Segoe UI", sans-serif';
+    g.font = `15px ${CANVAS_FONT_SANS}`;
     let y = 122;
     for (const line of lines) {
       g.fillText(line.slice(0, 56), 58, y);
@@ -1724,9 +1734,9 @@ export function createEditor(container, note, ctx) {
     const lines = (editable.innerText || '（空白图文笔记）').split('\n').slice(0, 26);
     const h = Math.max(460, 140 + lines.length * 28);
     const tspans = lines
-      .map((l, idx) => `<text x="58" y="${122 + idx * 28}" fill="${fg}" font-size="15" font-family="Microsoft YaHei UI, Segoe UI, sans-serif">${escapeHtml(l.slice(0, 58))}</text>`)
+      .map((l, idx) => `<text x="58" y="${122 + idx * 28}" fill="${fg}" font-size="15" font-family="${SVG_FONT_SANS}">${escapeHtml(l.slice(0, 58))}</text>`)
       .join('');
-    return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="900" height="${h}" viewBox="0 0 900 ${h}"><rect width="900" height="${h}" fill="${bg}"/><rect x="28" y="28" width="844" height="${h - 56}" rx="22" fill="${card}" stroke="${accent}" stroke-opacity="0.22"/><text x="58" y="82" fill="${accent}" font-size="22" font-weight="600" font-family="Microsoft YaHei UI, Segoe UI, sans-serif">${escapeHtml(note.title || '润记图文笔记')}</text>${tspans}</svg>`;
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="900" height="${h}" viewBox="0 0 900 ${h}"><rect width="900" height="${h}" fill="${bg}"/><rect x="28" y="28" width="844" height="${h - 56}" rx="22" fill="${card}" stroke="${accent}" stroke-opacity="0.22"/><text x="58" y="82" fill="${accent}" font-size="22" font-weight="600" font-family="${SVG_FONT_SANS}">${escapeHtml(note.title || '润记图文笔记')}</text>${tspans}</svg>`;
   }
 
   // 初始化
@@ -1747,6 +1757,7 @@ export function createEditor(container, note, ctx) {
     undo,
     redo,
     destroy() {
+      destroyed = true;
       if (hideImgPillTimer) {
         clearTimeout(hideImgPillTimer);
         hideImgPillTimer = null;
