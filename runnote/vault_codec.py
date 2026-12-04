@@ -29,6 +29,7 @@ from .crypto import (
     decrypt_json,
     encrypt_envelope,
     encrypt_json,
+    replace_with_win_retry,
 )
 from .templates import DEFAULT_NOTEBOOKS
 
@@ -903,7 +904,7 @@ def export_vault_archive(data_dir: Path, history_dir: Path, dest_path: str | Pat
                         for f in sorted(note_dir.glob("*.rnh")):
                             zf.write(f, arcname=f"history/{note_dir.name}/{f.name}")
                             count += 1
-        os.replace(tmp, dest)
+        replace_with_win_retry(tmp, dest)
     except Exception:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
