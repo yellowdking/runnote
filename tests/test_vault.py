@@ -939,8 +939,8 @@ class TestPortableVault(unittest.TestCase):
         from runnote.vault_codec import html_to_markdown, markdown_to_html
         from scripts.build_portable import read_app_version
 
-        self.assertEqual(runnote.__version__, "2.1.2")
-        self.assertEqual(read_app_version(), "2.1.2")
+        self.assertEqual(runnote.__version__, "3.0.0")
+        self.assertEqual(read_app_version(), "3.0.0")
 
         # 1. Canonical GFM pipe table <-> HTML round-trip
         canonical_md = "| Col1 | Col2 |\n| --- | --- |\n| Val1 | Val2 |"
@@ -984,6 +984,131 @@ class TestPortableVault(unittest.TestCase):
         self.assertTrue(imp["ok"])
         self.assertIn("<table><thead><tr><th>Col1</th><th>Col2</th></tr></thead>", imp["note"]["content"]["html"])
         self.assertEqual(imp["note"]["content"]["markdown"], canonical_md)
+
+    def test_v300_lts_syncmeta_merge_dialog_lockfree_and_tmp_sweep(self):
+        import copy
+        import os
+        import threading
+        from unittest import mock
+        from runnote.crypto import atomic_write_bytes, replace_with_win_retry
+
+        vm = VaultManager(data_dir=self.data_dir, kdf_params=TEST_KDF)
+        vm.init_vault("password", "Pass300!")
+        api = RunNoteApi(vm)
+
+        # 1. _require_unlocked returns mutable bytearray (zero immutable bytes heap copies)
+        self.assertIsInstance(vm._require_unlocked(), bytearray)
+
+        # 2. Stale client syncMeta must NOT wipe disk peers/baseHash/autoPush written by background sync
+        created = api.create_note({"type": "text", "title": "周会纪要", "content": {"html": "<p>v1</p>", "embeds": []}})
+        note_in_js = copy.deepcopy(created["note"])
+        nid = note_in_js["id"]
+
+        # Simulate background autopush / pairing updating disk syncMeta while editor holds stale note_in_js
+        vm.record_note_synced(
+            nid,
+            "peer_pixel_9",
+            "我的手机",
+            "android",
+            synced_hash=note_in_js["syncMeta"]["contentHash"],
+            peer_last_hash=note_in_js["syncMeta"]["contentHash"],
+            synced_rev=1,
+            local_device_id="desk_win_1",
+            auto_push=True,
+        )
+        disk_before = vm.get_note(nid)["syncMeta"]
+        self.assertIn("peer_pixel_9", disk_before["peers"])
+
+        # Client saves new content carrying old note_in_js["syncMeta"] (where peers == {})
+        self.assertEqual(note_in_js["syncMeta"]["peers"], {})
+        note_in_js["content"] = {"html": "<p>v2 updated</p>", "embeds": []}
+        save_res = api.save_note(note_in_js)
+        self.assertTrue(save_res["ok"])
+        self.assertIn("syncMeta", save_res)
+        self.assertIn("peer_pixel_9", save_res["syncMeta"]["peers"])
+        self.assertTrue(save_res["syncMeta"]["peers"]["peer_pixel_9"]["autoPush"])
+        self.assertEqual(save_res["syncMeta"]["baseHash"], disk_before["baseHash"])
+        self.assertEqual(save_res["syncMeta"]["lastModifiedBy"], "desk_win_1")
+        self.assertGreater(save_res["syncMeta"]["rev"], disk_before["rev"])
+
+        # 3. Native file dialogs run OUTSIDE api._lock (lock is acquirable by other threads & auto-lock works!)
+        dialog_entered = threading.Event()
+        release_dialog = threading.Event()
+        lock_acquired_on_other_thread = []
+
+        def fake_save_dialog(default_name, ftypes):
+            dialog_entered.set()
+            release_dialog.wait(timeout=3.0)
+            return str(self.root / default_name)
+
+        def check_lock_worker():
+            dialog_entered.wait(timeout=2.0)
+            got = api._lock.acquire(blocking=False)
+            if got:
+                api._lock.release()
+            lock_acquired_on_other_thread.append(got)
+            release_dialog.set()
+
+        with mock.patch.object(api, "_pick_save_path", side_effect=fake_save_dialog):
+            checker = threading.Thread(target=check_lock_worker, daemon=True)
+            checker.start()
+            exp_res = api.export_file("out.md", "# Title\n", False)
+            checker.join(timeout=2.0)
+
+        self.assertTrue(exp_res["ok"])
+        self.assertEqual(lock_acquired_on_other_thread, [True], "api._lock was held during modal file dialog!")
+        self.assertEqual((self.root / "out.md").read_text(encoding="utf-8"), "# Title\n")
+
+        # If vault locks while Save dialog is open, export_backup rejects cleanly with VAULT_LOCKED
+        def lock_during_dialog(default_name, ftypes):
+            self.assertTrue(api.lock_vault()["ok"])
+            return str(self.root / "should_not_write.rnbak")
+
+        with mock.patch.object(api, "_pick_save_path", side_effect=lock_during_dialog):
+            locked_bak = api.export_backup()
+        self.assertFalse(locked_bak["ok"])
+        self.assertEqual(locked_bak["code"], "VAULT_LOCKED")
+        self.assertFalse((self.root / "should_not_write.rnbak").exists())
+
+        # 4. Orphan .*.tmp files in RunNoteConfig are swept on unlock, and replace_with_win_retry retries WinError 32
+        orphan_tmp = self.data_dir / "notes" / ".n1.deadbeef.tmp"
+        orphan_tmp.write_bytes(b"stale")
+        self.assertTrue(api.unlock_vault("Pass300!")["ok"])
+        self.assertFalse(orphan_tmp.exists())
+
+        src_tmp = self.root / ".retry.tmp"
+        dst_file = self.root / "retry_done.bin"
+        src_tmp.write_bytes(b"ok-bytes")
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(s, d):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                err = PermissionError("sharing violation")
+                err.winerror = 32
+                raise err
+            return real_replace(s, d)
+
+        with mock.patch("runnote.crypto.os.replace", side_effect=flaky_replace), mock.patch("runnote.crypto.time.sleep"):
+            replace_with_win_retry(src_tmp, dst_file)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(dst_file.read_bytes(), b"ok-bytes")
+
+        # 5. restore_backup writes vault.json LAST
+        bak_path = self.root / "order_check.rnbak"
+        vm.export_backup(bak_path)
+        written_names: list[str] = []
+        orig_atomic = atomic_write_bytes
+
+        def spy_atomic(p, b, **kw):
+            written_names.append(Path(p).name)
+            return orig_atomic(p, b, **kw)
+
+        with mock.patch("runnote.vault.atomic_write_bytes", side_effect=spy_atomic):
+            vm.restore_backup(bak_path)
+        self.assertGreaterEqual(len(written_names), 3)
+        self.assertEqual(written_names[-1], "vault.json")
 
 
 if __name__ == "__main__":
