@@ -1037,7 +1037,7 @@ class TestSyncEngineMocked(unittest.TestCase):
 
 
 class TestRealSynctoolBinary(unittest.TestCase):
-    """Real binary verification against vendor/synctool (v0.4.2)."""
+    """Real binary verification against vendor/synctool (v0.5.0)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1051,13 +1051,13 @@ class TestRealSynctoolBinary(unittest.TestCase):
     def test_real_synctool_version_status_ping_and_redaction(self) -> None:
         from runnote.sync_engine import SYNCTOOL_FALLBACK_TAG, SYNCTOOL_VERSION
 
-        self.assertEqual(SYNCTOOL_VERSION, "v0.4.2")
-        self.assertEqual(SYNCTOOL_FALLBACK_TAG, "v0.4.2")
+        self.assertEqual(SYNCTOOL_VERSION, "v0.5.0")
+        self.assertEqual(SYNCTOOL_FALLBACK_TAG, "v0.5.0")
         binary = find_synctool_binary()
         if binary is None:
             self.skipTest("synctool binary not present")
 
-        # 1. Verify --json version matches v0.4.2
+        # 1. Verify --json version matches v0.5.0
         proc = subprocess.run(
             [str(binary), "--json", "version"],
             capture_output=True,
@@ -1068,7 +1068,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         _, ver_data, err = parse_ndjson_output(proc.stdout)
         self.assertIsNone(err)
-        self.assertEqual(str(ver_data.get("version", "")), "v0.4.2")
+        self.assertEqual(str(ver_data.get("version", "")), "v0.5.0")
 
         # 2. Verify SyncEngine built-in status + unconfigured fallback error handling (minimalist copy)
         engine = SyncEngine(self.vault, bin_path=binary)
@@ -1168,15 +1168,15 @@ class TestRealSynctoolBinary(unittest.TestCase):
         sync_modal_js = (ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
         self.assertIn("SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true", sync_modal_js)
 
-        # 3. build_portable.ensure_synctool_binary replaces stale binary and keeps matching v0.4.2 binary across OSes
+        # 3. build_portable.ensure_synctool_binary replaces stale binary and keeps matching v0.5.0 binary across OSes
         asset_name, local_name, _ = build_portable.resolve_synctool_target()
-        self.assertEqual(build_portable.SYNCTOOL_FALLBACK_TAG, "v0.4.2")
+        self.assertEqual(build_portable.SYNCTOOL_FALLBACK_TAG, "v0.5.0")
         fake_vendor = Path(self._tmp.name) / "vendor_test"
         fake_vendor.mkdir(parents=True, exist_ok=True)
         stale_exe = fake_vendor / local_name
         stale_exe.write_bytes(b"X" * 150_000)
 
-        new_payload = b"NEW_V042_BIN_" + (b"Z" * 150_000)
+        new_payload = b"NEW_V050_BIN_" + (b"Z" * 150_000)
         new_sha = hashlib.sha256(new_payload).hexdigest()
 
         def fake_http_get(url: str, timeout: int = 30) -> bytes:
@@ -1198,7 +1198,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             mock.patch.object(build_portable, "_binary_matches_version", return_value=False),
             mock.patch.object(build_portable, "_http_get_bytes", side_effect=fake_http_get) as m_get,
         ):
-            refreshed = build_portable.ensure_synctool_binary("v0.4.2")
+            refreshed = build_portable.ensure_synctool_binary("v0.5.0")
             self.assertEqual(refreshed, stale_exe)
             self.assertEqual(stale_exe.read_bytes(), new_payload)
             self.assertGreaterEqual(m_get.call_count, 2)
@@ -1208,7 +1208,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             mock.patch.object(build_portable, "_binary_matches_version", return_value=True),
             mock.patch.object(build_portable, "_http_get_bytes") as m_get_cached,
         ):
-            kept = build_portable.ensure_synctool_binary("v0.4.2")
+            kept = build_portable.ensure_synctool_binary("v0.5.0")
             self.assertEqual(kept, stale_exe)
             m_get_cached.assert_not_called()
 
@@ -1236,7 +1236,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
         app_contents = Path(self._tmp.name) / "RunNote.app" / "Contents"
         fw_bin = app_contents / "Frameworks" / "bin" / "synctool"
         fw_bin.parent.mkdir(parents=True, exist_ok=True)
-        fw_bin.write_bytes(b"#!/bin/sh\necho v0.4.2\n")
+        fw_bin.write_bytes(b"#!/bin/sh\necho v0.5.0\n")
         fake_launcher = app_contents / "MacOS" / "RunNote"
         fake_launcher.parent.mkdir(parents=True, exist_ok=True)
         found = find_synctool_binary(
@@ -1246,6 +1246,53 @@ class TestRealSynctoolBinary(unittest.TestCase):
             executable_path=fake_launcher,
         )
         self.assertEqual(found, fw_bin.resolve())
+
+    def test_v050_keystore_fields_and_tombstone_revocation_preservation(self) -> None:
+        engine = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
+        try:
+            cfg_dir = engine._ensure_hydrated()
+            ks_initial = {
+                "version": 1,
+                "master_seed_b64u": "SEED_V050",
+                "local_label": "桌面甲",
+                "relays": {"r1": {"relay_id": "r1", "endpoint": "https://relay.example:443", "is_default": True}},
+                "devices": {
+                    "dev_active": {"device_id": "dev_active", "label": "平板", "revoked": False},
+                    "dev_tombstone": {
+                        "device_id": "dev_tombstone",
+                        "label": "旧手机",
+                        "revoked": True,
+                        "pending_token_delete": True,
+                    },
+                },
+                "seen_msg_ids": {"msg_1": 1700000010, "msg_2": 1700000020},
+                "pending_token_deletes": ["tok_revoked_1"],
+            }
+            (cfg_dir / "keystore.json").write_text(json.dumps(ks_initial), encoding="utf-8")
+            engine._update_keystore_local_label(cfg_dir, "桌面乙")
+            engine._rename_paired_device_in_keystore(cfg_dir, "dev_active", "新平板")
+            engine._persist_state()
+
+            # Active count excludes revoked tombstones
+            st = engine.get_status()
+            self.assertEqual(st["deviceCount"], 1)
+            self.assertEqual(st["deviceLabel"], "桌面乙")
+
+            # Rehydrate in fresh SyncEngine and verify v0.5.0 seen_msg_ids & pending_token_deletes survive intact
+            engine.lock()
+            engine2 = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
+            try:
+                cfg2 = engine2._ensure_hydrated()
+                reloaded = json.loads((cfg2 / "keystore.json").read_text(encoding="utf-8"))
+                self.assertEqual(reloaded["local_label"], "桌面乙")
+                self.assertEqual(reloaded["devices"]["dev_active"]["label"], "新平板")
+                self.assertTrue(reloaded["devices"]["dev_tombstone"]["revoked"])
+                self.assertEqual(reloaded["seen_msg_ids"], {"msg_1": 1700000010, "msg_2": 1700000020})
+                self.assertEqual(reloaded["pending_token_deletes"], ["tok_revoked_1"])
+            finally:
+                engine2.close()
+        finally:
+            engine.close()
 
 
 if __name__ == "__main__":
