@@ -31,6 +31,7 @@ from .crypto import (
     encrypt_json,
     replace_with_win_retry,
 )
+from .sync_room_bridge import sanitize_text_note_embeds_and_body
 from .templates import DEFAULT_NOTEBOOKS
 
 KIND_HISTORY = 5
@@ -45,6 +46,7 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
+_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\(asset://[a-f0-9]{64}\)", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -665,12 +667,23 @@ def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
     excerpt = ""
 
     if ntype == "text":
-        plain = _strip_html(content.get("html", "")) or str(content.get("markdown") or "").strip()
-        parts.append(plain)
-        for emb in content.get("embeds") or []:
-            if emb.get("title"):
+        sanitized = sanitize_text_note_embeds_and_body(content if isinstance(content, dict) else {}, markdown_to_html)
+        raw_plain = _strip_html(sanitized.get("html", "")) or str(sanitized.get("markdown") or "").strip()
+        plain = WS_RE.sub(" ", _MD_INLINE_ASSET_RE.sub(" ", raw_plain)).strip()
+        if plain:
+            parts.append(plain)
+        diagrams = sanitized.get("embeds") or []
+        for emb in diagrams:
+            if isinstance(emb, dict) and emb.get("title"):
                 parts.append(str(emb["title"]))
-        excerpt = plain[:96]
+        combined_refs = f"{sanitized.get('html', '')}\n{sanitized.get('markdown', '')}"
+        img_assets = set(ASSET_HEX_RE.findall(combined_refs.lower()))
+        if plain:
+            excerpt = plain[:96]
+        elif img_assets:
+            excerpt = f"[图片 · {len(img_assets)}张]"
+        elif diagrams:
+            excerpt = f"[关联图示 · {len(diagrams)}]"
     elif ntype == "mindmap":
         nodes = content.get("nodes") or {}
         labels = [str(n.get("text", "")).strip() for n in nodes.values() if n.get("text")]
@@ -1517,7 +1530,7 @@ def apply_incoming_sync_note_in_vault(
     inc["type"] = ntype
 
     if ntype == "text":
-        content = inc.get("content") if isinstance(inc.get("content"), dict) else {}
+        content = sanitize_text_note_embeds_and_body(inc.get("content") if isinstance(inc.get("content"), dict) else {}, markdown_to_html)
         if not content.get("html") and content.get("markdown"):
             content["html"] = markdown_to_html(str(content["markdown"]))
         if "embeds" not in content:
