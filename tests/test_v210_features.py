@@ -558,15 +558,18 @@ class TestV210Features(unittest.TestCase):
         capped_files = [
             *sorted((ROOT / "runnote").glob("*.py")),
             ROOT / "web" / "js" / "app.js",
+            ROOT / "web" / "js" / "modals.js",
             ROOT / "web" / "js" / "sync_modal.js",
             ROOT / "web" / "js" / "history_preview.js",
+            ROOT / "web" / "js" / "ocr_studio.js",
             ROOT / "web" / "js" / "ocr_settings.js",
             ROOT / "web" / "js" / "bridge.js",
         ]
         for fpath in capped_files:
             normalized = fpath.read_bytes().replace(b"\r\n", b"\n")
             self.assertNotIn(b"\r", normalized, f"Bare CR found in {fpath.name}")
-            self.assertLess(len(normalized), 68_000, f"{fpath.name} exceeds 68,000 B cap ({len(normalized)} B)")
+            cap = 66_500 if fpath.suffix == ".js" else 68_000
+            self.assertLess(len(normalized), cap, f"{fpath.name} exceeds {cap} B cap ({len(normalized)} B)")
 
         css = (ROOT / "web" / "styles" / "app.css").read_text(encoding="utf-8")
         self.assertIn("flex-shrink: 0;", css)
