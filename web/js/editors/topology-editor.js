@@ -8,6 +8,9 @@ const CORNER_RADIUS = 12;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const MAX_HISTORY = 60;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const SVG_FONT_SANS = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', sans-serif";
+const SVG_FONT_MONO = "'SF Mono', Menlo, 'Cascadia Mono', 'Consolas', monospace";
 
 // 8-color Morandi Jade Canvas Palette (#10)
 const PALETTE = [
@@ -104,8 +107,8 @@ function injectStyles() {
   --topo-shadow-card: 0 4px 14px rgba(35, 43, 39, 0.06), 0 1px 2px rgba(35, 43, 39, 0.04);
   --topo-glaze: inset 0 1px 0 rgba(255, 255, 255, 0.78);
   --topo-ease: var(--ease-run, cubic-bezier(0.22, 1, 0.36, 1));
-  --topo-sans: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
-  --topo-mono: var(--font-mono, 'Cascadia Mono', 'Consolas', monospace);
+  --topo-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  --topo-mono: var(--font-mono, 'SF Mono', Menlo, 'Cascadia Mono', 'Consolas', monospace);
 
   position: relative;
   width: 100%;
@@ -837,6 +840,18 @@ function injectStyles() {
   font-family: var(--topo-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
+}
+.rn-topo-select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 28px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%235B6862' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+}
+.rn-topo-root[data-theme="dark"] .rn-topo-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%239FB0A7' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
 }
 .rn-topo-textarea {
   resize: vertical;
@@ -1766,7 +1781,6 @@ export function createEditor(container, note, ctx = {}) {
       </div>
       <div class="rn-topo-empty" style="display:none">
         <div class="rn-topo-empty-title">开始绘制设备与网络拓扑</div>
-        <div class="rn-topo-empty-sub">从左侧胶囊坞点击或拖拽设备到画布，悬停设备卡片边缘圆点即可磁吸连线</div>
       </div>
     </div>
 
@@ -1782,13 +1796,13 @@ export function createEditor(container, note, ctx = {}) {
       <button type="button" class="rn-topo-tool-btn" data-action="add-group" title="添加子网分组框 (G)">${UI_SVGS.subnet}</button>
       <div class="rn-topo-tool-sep"></div>
       <button type="button" class="rn-topo-tool-btn" data-action="toggle-style" title="切换连线样式：折线 / 曲线">${UI_SVGS.ortho}<span>折线</span></button>
-      <button type="button" class="rn-topo-tool-btn" data-action="toggle-snap" title="16px 网格吸附">${UI_SVGS.snap}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="toggle-snap" title="网格吸附">${UI_SVGS.snap}</button>
       <button type="button" class="rn-topo-tool-btn" data-action="auto-tidy" title="自动整理对齐并居中">${UI_SVGS.tidy}</button>
       <button type="button" class="rn-topo-tool-btn" data-action="lan-scan" title="局域网扫描">${getRadarSvg()}<span>局域网扫描</span></button>
       <div class="rn-topo-tool-sep"></div>
-      <button type="button" class="rn-topo-tool-btn" data-action="undo" title="撤销 (Ctrl+Z)">${UI_SVGS.undo}</button>
-      <button type="button" class="rn-topo-tool-btn" data-action="redo" title="重做 (Ctrl+Y)">${UI_SVGS.redo}</button>
-      <button type="button" class="rn-topo-tool-btn is-danger" data-action="delete" title="删除选中项 (Delete)">${UI_SVGS.trash}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="undo" title="${IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'}">${UI_SVGS.undo}</button>
+      <button type="button" class="rn-topo-tool-btn" data-action="redo" title="${IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'}">${UI_SVGS.redo}</button>
+      <button type="button" class="rn-topo-tool-btn is-danger" data-action="delete" title="${IS_MAC ? '删除选中项 (⌫)' : '删除选中项 (Delete)'}">${UI_SVGS.trash}</button>
     </div>
 
     <div class="rn-topo-viewport-pill" aria-label="画布视图控制">
@@ -2292,7 +2306,7 @@ export function createEditor(container, note, ctx = {}) {
             </div>
           </div>
           <div class="rn-topo-toggle-row">
-            <span class="rn-topo-label">虚线连接（如无线 / VPN）</span>
+            <span class="rn-topo-label">虚线连接</span>
             <button type="button" class="rn-topo-switch ${link.dashed ? 'is-on' : ''}" data-toggle-dashed role="switch" aria-checked="${link.dashed}"></button>
           </div>
           <div class="rn-topo-field">
@@ -2327,7 +2341,7 @@ export function createEditor(container, note, ctx = {}) {
             <input type="text" class="rn-topo-input" data-field="title" value="${escapeHtml(grp.title)}" placeholder="例如：核心管理网段" />
           </div>
           <div class="rn-topo-field">
-            <label class="rn-topo-label">子网段 (CIDR)</label>
+            <label class="rn-topo-label">子网网段</label>
             <input type="text" class="rn-topo-input is-mono" data-field="subnet" value="${escapeHtml(grp.subnet)}" placeholder="192.168.10.0/24" />
           </div>
           <div class="rn-topo-field">
@@ -2345,6 +2359,7 @@ export function createEditor(container, note, ctx = {}) {
       const firstInput = inspectorEl.querySelector('input[type="text"]');
       if (firstInput) {
         requestAnimationFrame(() => {
+          if (destroyed) return;
           firstInput.focus();
           firstInput.select();
         });
@@ -3447,7 +3462,11 @@ export function createEditor(container, note, ctx = {}) {
     updateToolbarUI();
     if (scanState.open && !scanState.scanning && !scanState.pendingResult) {
       const inp = scanPopoverEl.querySelector('[data-scan-cidr]');
-      if (inp) requestAnimationFrame(() => inp.focus());
+      if (inp) {
+        requestAnimationFrame(() => {
+          if (!destroyed) inp.focus();
+        });
+      }
     }
   }
 
@@ -3506,6 +3525,7 @@ export function createEditor(container, note, ctx = {}) {
       scanState.cidrInput = cidrInputEl.value;
     });
     cidrInputEl?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         runLanScan();
@@ -3565,7 +3585,8 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   function onKeyDown(e) {
-    if (!document.body.contains(root)) return;
+    if (destroyed || !document.body.contains(root)) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isEditingField(e.target)) return;
 
@@ -3627,12 +3648,46 @@ export function createEditor(container, note, ctx = {}) {
     }
   }
 
+  function onWindowPointerCancel() {
+    spacePressed = false;
+    stageEl.classList.remove('is-panning');
+    if (!interaction) return;
+    const act = interaction;
+    interaction = null;
+
+    if (act.kind === 'drag-node') {
+      act.nodeEl?.classList.remove('is-dragging');
+      clearGuides();
+      if (act.moved) {
+        pushUndo(act.beforeSnap);
+        emitChange();
+      }
+    } else if (act.kind === 'drag-group' || act.kind === 'resize-group') {
+      if (act.moved) {
+        pushUndo(act.beforeSnap);
+        emitChange();
+      }
+    } else if (act.kind === 'connect' || act.kind === 'connect-maybe-drag') {
+      root.classList.remove('is-connecting');
+      previewPathEl.style.display = 'none';
+      previewPathEl.setAttribute('d', '');
+      clearSnapHighlight();
+    } else if (act.kind === 'dock-drag') {
+      if (dragGhostEl) {
+        dragGhostEl.remove();
+        dragGhostEl = null;
+      }
+    }
+  }
+
   stageEl.addEventListener('pointerdown', onStagePointerDown);
   stageEl.addEventListener('dblclick', onStageDblClick);
   stageEl.addEventListener('wheel', onStageWheel, { passive: false });
   dockListEl.addEventListener('pointerdown', onDockPointerDown);
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+  window.addEventListener('blur', onWindowPointerCancel);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
 
@@ -3670,6 +3725,7 @@ export function createEditor(container, note, ctx = {}) {
 
   updateCompactLayout();
   requestAnimationFrame(() => {
+    if (destroyed) return;
     updateCompactLayout();
     maybeInitialFit();
   });
@@ -3693,8 +3749,8 @@ export function createEditor(container, note, ctx = {}) {
     const textMuted = isDark ? '#6E8077' : '#8B9791';
     const dotColor = isDark ? 'rgba(220,236,228,0.11)' : 'rgba(45,58,52,0.14)';
     const defaultLinkStroke = isDark ? '#7B9489' : '#7B8F86';
-    const fontSans = `'Microsoft YaHei UI', 'Segoe UI', sans-serif`;
-    const fontMono = `'Cascadia Mono', 'Consolas', monospace`;
+    const fontSans = SVG_FONT_SANS;
+    const fontMono = SVG_FONT_MONO;
 
     const parts = [];
     parts.push(
@@ -3954,6 +4010,8 @@ export function createEditor(container, note, ctx = {}) {
     dockListEl.removeEventListener('pointerdown', onDockPointerDown);
     window.removeEventListener('pointermove', onWindowPointerMove);
     window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+    window.removeEventListener('blur', onWindowPointerCancel);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     if (dragGhostEl) {
