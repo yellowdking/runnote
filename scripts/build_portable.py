@@ -35,7 +35,7 @@ TRAY_PNG_PATH = BUILD_DIR / "runnote_tray.png"
 
 BUNDLE_ID = "com.yellowdking.runnote"
 SYNCTOOL_REPO = "yellowdking/synctool"
-SYNCTOOL_FALLBACK_TAG = "v0.4.2"
+SYNCTOOL_FALLBACK_TAG = "v0.5.0"
 
 EXCLUDED_STDLIB_MODULES = [
     "tkinter",
