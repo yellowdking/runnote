@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -528,24 +529,36 @@ def _get_macos_menu_target_cls() -> Any | None:
                 self = objc.super(RunNoteMacTrayMenuTarget, self).init()
                 if self is None:
                     return None
-                self._tray = tray_obj
+                self._tray_ref = weakref.ref(tray_obj) if tray_obj is not None else None
                 return self
+
+            def _get_tray(self):
+                ref = getattr(self, "_tray_ref", None)
+                return ref() if ref is not None else None
 
             @objc.IBAction
             def onShow_(self, sender):
-                self._tray._dispatch_callback(self._tray._on_show)
+                tray = self._get_tray()
+                if tray is not None:
+                    tray._dispatch_callback(tray._on_show)
 
             @objc.IBAction
             def onQuickCapture_(self, sender):
-                self._tray._dispatch_callback(self._tray._on_quick_capture)
+                tray = self._get_tray()
+                if tray is not None:
+                    tray._dispatch_callback(tray._on_quick_capture)
 
             @objc.IBAction
             def onLock_(self, sender):
-                self._tray._dispatch_callback(self._tray._on_lock)
+                tray = self._get_tray()
+                if tray is not None:
+                    tray._dispatch_callback(tray._on_lock)
 
             @objc.IBAction
             def onQuit_(self, sender):
-                self._tray._dispatch_callback(self._tray._on_quit)
+                tray = self._get_tray()
+                if tray is not None:
+                    tray._dispatch_callback(tray._on_quit)
 
         _MACOS_MENU_TARGET_CLS = RunNoteMacTrayMenuTarget
     except Exception:
@@ -577,6 +590,7 @@ class RunNoteTray:
         self._thread: threading.Thread | None = None
         self._ready_event = threading.Event()
         self._running = False
+        self._starting = False
         self._stopping = False
 
         # Win32 state
@@ -745,6 +759,9 @@ class RunNoteTray:
         with self._lock:
             if self._running:
                 return True
+            if self._starting:
+                return False
+            self._starting = True
             self._stopping = False
 
         from .mac_window import call_on_main_thread
@@ -753,6 +770,9 @@ class RunNoteTray:
 
         def _setup() -> None:
             try:
+                with self._lock:
+                    if self._stopping:
+                        return
                 import AppKit  # type: ignore[import-not-found]
                 import Foundation  # type: ignore[import-not-found]
 
@@ -761,7 +781,20 @@ class RunNoteTray:
                 item = status_bar.statusItemWithLength_(-1.0)  # NSVariableStatusItemLength
                 btn = item.button() if hasattr(item, "button") else None
                 if btn is not None:
-                    png_bytes = make_template_tray_png(36)
+                    png_bytes: bytes | None = None
+                    if (
+                        self._icon_path is not None
+                        and self._icon_path.suffix.lower() == ".png"
+                        and self._icon_path.is_file()
+                    ):
+                        try:
+                            raw_icon = self._icon_path.read_bytes()
+                            if raw_icon.startswith(b"\x89PNG\r\n\x1a\n"):
+                                png_bytes = raw_icon
+                        except OSError:
+                            png_bytes = None
+                    if png_bytes is None:
+                        png_bytes = make_template_tray_png(36)
                     ns_data = Foundation.NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
                     ns_img = AppKit.NSImage.alloc().initWithData_(ns_data)
                     if ns_img is not None:
@@ -800,6 +833,8 @@ class RunNoteTray:
                 # Safe degradation in headless CI or non-GUI Python invocations
                 self._running = False
             finally:
+                with self._lock:
+                    self._starting = False
                 done.set()
 
         call_on_main_thread(_setup)
@@ -830,7 +865,21 @@ class RunNoteTray:
                 self._carbon_handler_upp = None
                 self._hotkey_registered = False
 
+                if self._mac_menu is not None:
+                    try:
+                        for idx in range(self._mac_menu.numberOfItems()):
+                            mi = self._mac_menu.itemAtIndex_(idx)
+                            if mi is not None and hasattr(mi, "setTarget_"):
+                                mi.setTarget_(None)
+                    except Exception:
+                        pass
+
                 if self._mac_status_item is not None:
+                    try:
+                        if hasattr(self._mac_status_item, "setMenu_"):
+                            self._mac_status_item.setMenu_(None)
+                    except Exception:
+                        pass
                     try:
                         import AppKit  # type: ignore[import-not-found]
 
@@ -841,8 +890,10 @@ class RunNoteTray:
                 self._mac_menu = None
                 self._mac_target = None
             finally:
-                self._running = False
-                self._stopping = False
+                with self._lock:
+                    self._running = False
+                    self._starting = False
+                    self._stopping = False
                 done.set()
 
         call_on_main_thread(_teardown)
@@ -879,7 +930,10 @@ class RunNoteTray:
     def _add_tray_icon(self, hwnd: int) -> bool:
         nid = self._make_nid(hwnd)
         ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
-        self._tray_added = ok
+        if not ok:
+            ok = bool(_shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+        if ok:
+            self._tray_added = True
         return ok
 
     def _remove_tray_icon(self, hwnd: int) -> None:
