@@ -296,7 +296,6 @@ _DARWIN_VIRTUAL_IFACE_PREFIXES: tuple[str, ...] = (
     "llw",
     "anpi",
     "ap",
-    "bridge",
     "vmenet",
     "vmnet",
     "vboxnet",
@@ -849,6 +848,8 @@ def select_best_darwin_network(
                 score += 150
             elif ifname.startswith("en"):
                 score += 130
+            elif ifname.startswith("bridge"):
+                score -= 30
             else:
                 score += 40
 
@@ -953,8 +954,8 @@ def _icmp_checksum(data: bytes) -> int:
     return (~total) & 0xFFFF
 
 
-def _probe_alive_darwin(ip_str: str, timeout_ms: int = 220) -> bool:
-    """Probe LAN host on macOS via unprivileged SOCK_DGRAM IPPROTO_ICMP + quick TCP SYN/RST touch."""
+def _probe_alive_darwin(ip_str: str, timeout_ms: int = 150) -> bool:
+    """Probe LAN host on macOS via deadline-bounded SOCK_DGRAM ICMP (`100ms`) + quick TCP 80 (`50ms`)."""
     ident = os.getpid() & 0xFFFF
     seq = int(ip_str.rsplit(".", 1)[-1]) & 0xFFFF
     payload = b"RunNote!"
@@ -962,29 +963,35 @@ def _probe_alive_darwin(ip_str: str, timeout_ms: int = 220) -> bool:
     csum = _icmp_checksum(header + payload)
     pkt = struct.pack("!BBHHH", 8, 0, csum, ident, seq) + payload
 
+    icmp_budget_sec = min(0.10, max(0.05, (timeout_ms * 0.67) / 1000.0))
+    deadline = time.monotonic() + icmp_budget_sec
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
-            sock.settimeout(max(0.08, (timeout_ms * 0.65) / 1000.0))
+            sock.settimeout(icmp_budget_sec)
             sock.sendto(pkt, (ip_str, 0))
-            reply, addr = sock.recvfrom(512)
-            if addr and addr[0] == ip_str and reply:
-                icmp_offset = ((reply[0] & 0x0F) * 4) if (reply[0] >> 4) == 4 and len(reply) >= 28 else 0
-                if len(reply) > icmp_offset and reply[icmp_offset] == 0:
-                    return True
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.005:
+                    break
+                sock.settimeout(rem)
+                reply, addr = sock.recvfrom(512)
+                if addr and addr[0] == ip_str and reply:
+                    icmp_offset = ((reply[0] & 0x0F) * 4) if (reply[0] >> 4) == 4 and len(reply) >= 28 else 0
+                    if len(reply) > icmp_offset and reply[icmp_offset] == 0:
+                        return True
     except OSError:
         pass
 
-    # Quick TCP SYN touch: both 0 (open) and ECONNREFUSED (RST) prove host is online & populate ARP
-    per_port_timeout = max(0.06, (timeout_ms * 0.35) / 1000.0)
-    for port in (80, 443, 22, 445):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tsock:
-                tsock.settimeout(per_port_timeout)
-                rc = tsock.connect_ex((ip_str, port))
-                if rc in (0, errno.ECONNREFUSED):
-                    return True
-        except OSError:
-            continue
+    # Quick TCP SYN touch on port 80: both 0 (open) and ECONNREFUSED (RST) prove host is online & populate ARP
+    tcp_timeout = min(0.05, max(0.03, (timeout_ms * 0.33) / 1000.0))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tsock:
+            tsock.settimeout(tcp_timeout)
+            rc = tsock.connect_ex((ip_str, 80))
+            if rc in (0, errno.ECONNREFUSED):
+                return True
+    except OSError:
+        pass
     return False
 
 
@@ -1582,8 +1589,8 @@ def scan_lan_topology(cidr: str | None = None, timeout_sec: float = 4.0) -> dict
         elif sys.platform == "darwin":
             for ip, alive in _run_daemon_batch(
                 hosts,
-                lambda ip_s: _probe_alive_darwin(ip_s, 220),
-                max_workers=56,
+                lambda ip_s: _probe_alive_darwin(ip_s, 150),
+                max_workers=48,
                 budget_sec=icmp_budget,
             ):
                 if alive:
@@ -1639,10 +1646,11 @@ def scan_lan_topology(cidr: str | None = None, timeout_sec: float = 4.0) -> dict
 
     if live_ips:
         jobs = [(ip, p) for ip in live_ips for p in PROBE_PORTS]
+        port_workers = 48 if sys.platform == "darwin" else 96
         for (ip, _port), found_port in _run_daemon_batch(
             jobs,
             lambda pair: _probe_tcp_port(pair[0], pair[1], 0.25),
-            max_workers=96,
+            max_workers=port_workers,
             budget_sec=port_budget,
         ):
             if found_port is not None:
