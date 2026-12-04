@@ -797,6 +797,45 @@ class TestOhpOcrClient(unittest.TestCase):
         self.assertFalse(r_bool_roi["ok"])
         self.assertEqual(r_bool_roi["code"], "BAD_REQUEST")
 
+    def test_v300_auto_ocr_enqueue_deduplication(self) -> None:
+        import tempfile
+        from unittest import mock
+        from runnote.api import RunNoteApi
+        from runnote.vault import VaultManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vm = VaultManager(data_dir=Path(tmpdir) / "RunNoteConfig")
+            vm.init_vault("local")
+            api = RunNoteApi(vm)
+            api.ocr_save_config("127.0.0.1", self.port, True, "custom")
+            note_res = api.create_note({"type": "text", "title": "OCR Dedup"})
+            nid = note_res["note"]["id"]
+            aid = "a" * 64
+
+            gate = threading.Event()
+            started = threading.Event()
+            calls = []
+
+            def slow_recognize(asset_id, note_id=None, update_index=True, fmt="text"):
+                calls.append((asset_id, note_id))
+                started.set()
+                gate.wait(timeout=2.0)
+                return {"ok": True, "text": "dedup"}
+
+            with mock.patch.object(api, "ocr_recognize_asset", side_effect=slow_recognize):
+                q1 = api.ocr_enqueue_auto_index(aid.upper(), nid)
+                self.assertTrue(q1["ok"])
+                self.assertTrue(q1["queued"])
+                started.wait(timeout=1.5)
+                q2 = api.ocr_enqueue_auto_index(aid, nid)
+                self.assertTrue(q2["ok"])
+                self.assertFalse(q2["queued"])
+                self.assertTrue(q2.get("deduped"))
+                gate.set()
+                api._auto_ocr_queue.join()
+            self.assertEqual(len(calls), 1)
+            api.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
