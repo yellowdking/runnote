@@ -17,16 +17,12 @@ Key design guarantees:
 from __future__ import annotations
 
 import atexit
-import base64
 import contextlib
 import hashlib
 import hmac
-import html as html_lib
-import io
 import json
 import os
 import platform
-import re
 import secrets
 import shutil
 import subprocess
@@ -34,14 +30,13 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
 import uuid
-import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .crypto import replace_with_win_retry
 
 SYNCTOOL_VERSION = "v0.5.0"
 SYNCTOOL_FALLBACK_TAG = SYNCTOOL_VERSION
@@ -116,9 +111,10 @@ from .qr_codec import (
     broadcast_device_rename_on_engine, burn_profile_items_on_engine, clamp_device_label,
     collect_note_asset_ids, detect_pair_input_purpose, encode_qr_matrix, encode_qr_svg,
     extract_manifest_peer_info, extract_pair_input, extract_relay_uri, generate_qr_svg,
-    list_inbox_on_engine, observe_verified_manifest_on_engine, pack_state_zip_bytes,
-    parse_ndjson_output, prune_inactive_devices_on_engine, pull_inbox_on_engine,
-    push_note_on_engine, redact_secrets, share_note_on_engine, unpack_state_zip,
+    handle_session_message_on_engine, list_inbox_on_engine, observe_verified_manifest_on_engine,
+    pack_state_zip_bytes, parse_ndjson_output, prune_inactive_devices_on_engine,
+    pull_inbox_on_engine, push_note_on_engine, redact_secrets, serialize_session_dict,
+    share_note_on_engine, unpack_state_zip,
 )
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
@@ -148,6 +144,10 @@ def _collect_macos_contents_dirs(exe_path: Path | None = None, meipass_path: Pat
                 if cand not in found:
                     found.append(cand)
     return found
+
+
+def _macos_user_bin_dir() -> Path:
+    return Path.home() / "Library" / "Application Support" / "RunNote" / "bin"
 
 
 def find_synctool_binary(
@@ -195,6 +195,10 @@ def find_synctool_binary(
                 root / nm,
             ]
         )
+    if eff_plat == "darwin" and root_dir is None:
+        ubin = _macos_user_bin_dir()
+        for nm in names:
+            candidates.append(ubin / nm)
 
     for cand in candidates:
         if cand.is_file():
@@ -231,22 +235,32 @@ def _check_binary_version(path: Path, expected: str = SYNCTOOL_VERSION) -> bool:
 
 
 def download_synctool_binary(dest_path: str | Path | None = None, timeout: float = 45.0, *, force: bool = False) -> Path:
-    """Download platform `synctool` binary from GitHub Release into `vendor/` (or `dest_path`)."""
+    """Download platform `synctool` binary from GitHub Release into `vendor/` (or macOS user support dir)."""
     local_name = "synctool.exe" if sys.platform == "win32" else "synctool"
-    target = Path(dest_path) if dest_path else (_app_root_dir() / "vendor" / local_name)
+    if dest_path:
+        target = Path(dest_path)
+    elif sys.platform == "darwin" and (getattr(sys, "frozen", False) or ".app/Contents" in _app_root_dir().as_posix()):
+        target = _macos_user_bin_dir() / local_name
+    else:
+        target = _app_root_dir() / "vendor" / local_name
     if not force and target.is_file() and target.stat().st_size > 100_000 and _check_binary_version(target, SYNCTOOL_VERSION):
         return target.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + f".{secrets.token_hex(4)}.tmp")
     dl_url = f"https://github.com/yellowdking/synctool/releases/download/{SYNCTOOL_VERSION}/{resolve_synctool_asset_name()}"
-    req = urllib.request.Request(dl_url, headers={"User-Agent": "RunNote-Sync/1.4"})
+    req = urllib.request.Request(dl_url, headers={"User-Agent": "RunNote-Sync/3.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
             shutil.copyfileobj(resp, out)
+            out.flush()
+            os.fsync(out.fileno())
         if sys.platform != "win32":
             with contextlib.suppress(OSError):
                 os.chmod(tmp, 0o755)
-        os.replace(tmp, target)
+        replace_with_win_retry(tmp, target)
+        if sys.platform == "darwin":
+            with contextlib.suppress(Exception):
+                subprocess.run(["/usr/bin/codesign", "-f", "-s", "-", str(target)], capture_output=True, timeout=10)
         return target.resolve()
     except Exception:
         with contextlib.suppress(OSError):
@@ -305,6 +319,7 @@ class SyncEngine:
         self._vault = vault
         self._custom_bin_path = Path(bin_path) if bin_path else None
         self._lock = threading.RLock()
+        self._cli_lock = threading.RLock()
         self._init_lock = threading.Lock()
         self._ephemeral_dir: Path | None = None
         self._hydrated: bool = False
@@ -431,13 +446,19 @@ class SyncEngine:
             return {}
 
     def _write_sync_meta(self, cfg_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
-        meta = self._read_sync_meta(cfg_dir)
-        meta.update(updates)
-        meta_path = cfg_dir / _SYNC_META_FILENAME
-        tmp = cfg_dir / f"{_SYNC_META_FILENAME}.{secrets.token_hex(4)}.tmp"
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, meta_path)
-        return meta
+        with self._lock:
+            meta = self._read_sync_meta(cfg_dir)
+            meta.update(updates)
+            meta_path = cfg_dir / _SYNC_META_FILENAME
+            tmp = cfg_dir / f"{_SYNC_META_FILENAME}.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                replace_with_win_retry(tmp, meta_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+            return meta
 
     def _resolve_relay_mode(self, ks: dict[str, Any], meta: dict[str, Any]) -> str:
         saved_mode = str(meta.get("relayMode") or "").strip().lower()
@@ -467,17 +488,26 @@ class SyncEngine:
         return DEFAULT_DEVICE_LABEL
 
     def _update_keystore_local_label(self, cfg_dir: Path, label: str) -> bool:
-        ks_path = cfg_dir / "keystore.json"
-        if not ks_path.is_file():
-            return False
-        ks = self._read_keystore_dict(cfg_dir)
-        if not ks:
-            return False
-        ks["local_label"] = label
-        tmp = cfg_dir / f"keystore.{secrets.token_hex(4)}.tmp"
-        tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, ks_path)
-        return True
+        with self._cli_lock, self._lock:
+            ks_path = cfg_dir / "keystore.json"
+            if not ks_path.is_file():
+                return False
+            ks = self._read_keystore_dict(cfg_dir)
+            if not ks:
+                return False
+            ks["local_label"] = label
+            tmp = cfg_dir / f"keystore.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp, 0o600)
+                replace_with_win_retry(tmp, ks_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+            return True
 
     def _init_with_relay_uri(self, uri: str, label: str, *, relay_mode: str) -> dict[str, Any]:
         clean_uri = extract_relay_uri(uri)
@@ -586,17 +616,18 @@ class SyncEngine:
         cmd = self._build_cmd(binary, cfg_dir, sub_args)
         env = self._build_env(cfg_dir, extra_env)
 
-        proc = subprocess.run(
-            cmd,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=timeout,
-            creationflags=_CREATE_NO_WINDOW,
-        )
+        with self._cli_lock:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+                creationflags=_CREATE_NO_WINDOW,
+            )
         events, result_data, error_obj = parse_ndjson_output(proc.stdout)
         return proc.returncode, events, result_data, error_obj
 
@@ -868,7 +899,7 @@ class SyncEngine:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -909,19 +940,23 @@ class SyncEngine:
     def _session_reader_loop(self, sess: _SyncSession) -> None:
         stdout = sess.proc.stdout
         if stdout is not None:
-            for raw_line in stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                self._handle_session_message(sess, msg)
+            with contextlib.suppress(ValueError, OSError):
+                for raw_line in stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    self._handle_session_message(sess, msg)
 
-        rc = sess.proc.wait()
+        try:
+            rc = sess.proc.wait()
+        except Exception:
+            rc = -1
         self._close_proc_pipes(sess.proc)
 
         should_auto_send = False
@@ -987,144 +1022,10 @@ class SyncEngine:
             sess.finished_at = time.monotonic()
 
     def _handle_session_message(self, sess: _SyncSession, msg: dict[str, Any]) -> None:
-        mtype = msg.get("type")
-        if mtype == "event":
-            ev_name = str(msg.get("event") or "")
-            if ev_name == "offer_ready":
-                pair_uri = str(msg.get("pair_uri") or "")
-                display_code = str(msg.get("display_code") or "")
-                qr_target = pair_uri or display_code
-                qr_svg = ""
-                if qr_target:
-                    try:
-                        qr_svg = generate_qr_svg(qr_target)
-                    except Exception:
-                        qr_svg = ""
-                with sess.lock:
-                    sess.uri = pair_uri
-                    sess.code = display_code
-                    sess.qr_svg = qr_svg
-                    sess.expires_at = int(msg.get("expires_at") or 0)
-                    sess.state = "waiting"
-                    sess.ready_event.set()
-            elif ev_name == "sas_ready":
-                with sess.lock:
-                    sess.sas = str(msg.get("sas") or "")
-                    if not sess.role:
-                        sess.role = "responder"
-                    sess.state = "awaiting_sas"
-                    sess.ready_event.set()
-            elif ev_name == "awaiting_sas":
-                role = str(msg.get("role") or "")
-                auto_ack = False
-                with sess.lock:
-                    if msg.get("sas"):
-                        sess.sas = str(msg.get("sas") or "")
-                    if role:
-                        sess.role = role
-                    eff_role = sess.role
-                    sess.state = "awaiting_sas"
-                    if eff_role == "responder" and not sess.responder_acked:
-                        sess.responder_acked = True
-                        auto_ack = True
-                    elif eff_role == "initiator":
-                        sess.sas_attempts += 1
-                    sess.ready_event.set()
-                if auto_ack and sess.proc.poll() is None and sess.proc.stdin is not None and not sess.proc.stdin.closed:
-                    with contextlib.suppress(OSError):
-                        sess.proc.stdin.write("y\n")
-                        sess.proc.stdin.flush()
-            elif ev_name == "transfer_progress":
-                with sess.lock:
-                    sess.transfer_stage = str(msg.get("stage") or "transferring")
-                    sess.bytes_done = int(msg.get("bytes_done") or 0)
-                    sess.bytes_total = int(msg.get("bytes_total") or 0)
-                    if sess.kind == "recv" and sess.state in ("waiting", "awaiting_sas"):
-                        sess.state = "receiving"
-                    elif sess.kind == "oneshot" and sess.state in ("waiting", "awaiting_sas"):
-                        sess.state = "sending"
-        elif mtype == "result":
-            data = msg.get("data")
-            imported: list[dict[str, Any]] = []
-            if sess.kind == "recv" and isinstance(data, dict):
-                manifest = data.get("manifest")
-                minfo = self._observe_verified_manifest(
-                    manifest,
-                    is_note_transfer=not bool(extract_manifest_peer_info(manifest)["isProfile"]),
-                )
-                if not minfo["isProfile"]:
-                    try:
-                        imported = self._import_pulled_parcel(manifest, data.get("files") or [])
-                    except Exception as exc:
-                        with sess.lock:
-                            sess.state = "failed"
-                            sess.error = redact_secrets(str(exc)) or "导入笔记失败"
-                            sess.ready_event.set()
-                        return
-            elif sess.kind in ("pair_offer", "pair_accept") and isinstance(data, dict) and data.get("device_id"):
-                pts = int(data.get("paired_at") or int(time.time()))
-                self._record_peer_activity(str(data["device_id"]), transfer_ts=pts, label_ts=pts)
-            with sess.lock:
-                sess.result = data
-                if sess.kind in ("pair_offer", "pair_accept"):
-                    if isinstance(data, dict):
-                        sess.device = {
-                            "id": str(data.get("device_id") or ""),
-                            "label": str(data.get("label") or ""),
-                            "platform": str(data.get("platform") or ""),
-                            "createdAt": _ts_to_iso(data.get("paired_at")),
-                        }
-                    if sess.kind == "pair_offer" and sess.pending_note_id:
-                        sess.state = "sending"
-                        sess.phase = "sending"
-                    else:
-                        sess.state = "paired"
-                elif sess.kind == "oneshot":
-                    sess.state = "sent"
-                elif sess.kind == "recv":
-                    sess.state = "received"
-                    sess.imported = imported
-                sess.ready_event.set()
-        elif mtype == "error":
-            err_obj = msg.get("error") if isinstance(msg.get("error"), dict) else None
-            with sess.lock:
-                if sess.state != "cancelled":
-                    sess.state = "failed"
-                    sess.error = _map_sync_error(err_obj, "操作失败")
-                sess.ready_event.set()
+        handle_session_message_on_engine(self, sess, msg)
 
     def _serialize_session(self, sess: _SyncSession) -> dict[str, Any]:
-        with sess.lock:
-            payload: dict[str, Any] = {
-                "ok": sess.state != "failed",
-                "sessionId": sess.session_id,
-                "kind": sess.kind,
-                "mode": sess.mode,
-                "state": sess.state,
-                "phase": sess.phase,
-                "noteId": sess.pending_note_id,
-                "uri": sess.uri,
-                "code": sess.code,
-                "qrSvg": sess.qr_svg,
-                "expiresAt": sess.expires_at,
-                "sas": sess.sas,
-                "role": sess.role,
-                "sasAttempts": sess.sas_attempts,
-                "transferStage": sess.transfer_stage,
-                "bytesDone": sess.bytes_done,
-                "bytesTotal": sess.bytes_total,
-                "peerLabel": str((sess.device or {}).get("label") or ""),
-                "device": sess.device,
-                "imported": list(sess.imported),
-                "count": len(sess.imported),
-            }
-            if sess.sent_summary is not None:
-                payload["summary"] = sess.sent_summary
-            if sess.result is not None and sess.kind == "oneshot":
-                payload["result"] = sess.result
-            if sess.error:
-                payload["error"] = sess.error
-            return payload
+        return serialize_session_dict(sess)
 
     def pair_offer(self, mode: str = "qr", label: str | None = None) -> dict[str, Any]:
         m = (mode or "qr").strip().lower()
@@ -1177,16 +1078,16 @@ class SyncEngine:
             return {"ok": False, "error": "接受配对失败"}
 
     def pair_poll(self, session_id: str) -> dict[str, Any]:
-        self._prune_stale_sessions()
+        self._prune_stale_sessions(max_age_sec=60.0)
         with self._lock:
             sess = self._sessions.get(session_id)
         if sess is None:
             return {"ok": False, "error": "配对会话不存在或已过期"}
         res = self._serialize_session(sess)
         if res.get("state") in ("paired", "sent", "received", "failed", "cancelled"):
-            with self._lock:
-                # Keep briefly or remove once terminal is read
-                self._sessions.pop(session_id, None)
+            with sess.lock:
+                if sess.finished_at == 0.0:
+                    sess.finished_at = time.monotonic()
         return res
 
     def oneshot_poll(self, session_id: str) -> dict[str, Any]:
@@ -1256,19 +1157,66 @@ class SyncEngine:
         except Exception:
             pass
 
-    def _rename_paired_device_in_keystore(self, cfg_dir: Path, dev_id: str, new_label: str) -> None:
+    def _rename_paired_device_in_keystore(self, cfg_dir: Path, dev_id: str, new_label: str, *, prefer_cli: bool | None = None) -> None:
         clean = (new_label or "").strip()[:64]
         if not clean:
             return
-        ks_path = cfg_dir / "keystore.json"
-        ks = self._read_keystore_dict(cfg_dir)
-        devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
-        card = devices.get(dev_id)
-        if isinstance(card, dict) and card.get("label") != clean:
+        with self._cli_lock, self._lock:
+            ks_path = cfg_dir / "keystore.json"
+            ks = self._read_keystore_dict(cfg_dir)
+            devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
+            card = devices.get(dev_id)
+            if not isinstance(card, dict) or card.get("label") == clean:
+                return
+            bpath = self.bin_path
+            real_subproc = (
+                getattr(subprocess.run, "__module__", "") == "subprocess"
+                and getattr(subprocess.Popen, "__module__", "") == "subprocess"
+            )
+            use_cli = (
+                (real_subproc and bpath is not None and bpath.is_file() and bpath.stat().st_size > 100_000)
+                if prefer_cli is None
+                else bool(prefer_cli)
+            )
+            if use_cli and bpath is not None:
+                with contextlib.suppress(Exception):
+                    rc, _, _, err_obj = self._run_cli(["device", "rename", dev_id, clean], timeout=8.0)
+                    if rc == 0 and err_obj is None:
+                        return
             card["label"] = clean
             tmp = cfg_dir / f"keystore.{secrets.token_hex(4)}.tmp"
-            tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, ks_path)
+            try:
+                tmp.write_text(json.dumps(ks, ensure_ascii=False, indent=2), encoding="utf-8")
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp, 0o600)
+                replace_with_win_retry(tmp, ks_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
+
+    def rename_paired_device(self, device_id: str, new_label: str) -> dict[str, Any]:
+        dev_id = (device_id or "").strip()
+        clean = clamp_device_label(new_label, "")
+        if not dev_id or not clean:
+            return {"ok": False, "error": "参数无效"}
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        try:
+            with self._cli_lock:
+                rc, _, _, err_obj = self._run_cli(["device", "rename", dev_id, clean], timeout=10.0)
+                if rc != 0 or err_obj is not None:
+                    return {"ok": False, "error": _map_sync_error(err_obj, "修改设备名称失败")}
+                if hasattr(self._vault, "update_peer_label"):
+                    with contextlib.suppress(Exception):
+                        self._vault.update_peer_label(dev_id, clean)
+                self._persist_state()
+            return {"ok": True, "deviceId": dev_id, "label": clean}
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "修改设备名称失败"}
 
     def _observe_verified_manifest(
         self,
