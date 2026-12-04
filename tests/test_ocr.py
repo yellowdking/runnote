@@ -547,6 +547,256 @@ class TestOhpOcrClient(unittest.TestCase):
             finally:
                 api.shutdown()
 
+    def test_v070_concurrent_handshake_failed_ticket_server_time_3xx_422_roi_and_sleep_wallclock(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        from runnote.ocr_client import (
+            OcrClient,
+            OcrClientError,
+            _TicketState,
+            _format_roi_param,
+            _format_zone_param,
+            _normalize_clean_path,
+        )
+
+        # 1. Single-flight _handshake_lock: 12 concurrent cold-start requests execute strictly 1 handshake
+        clear_session_cache()
+        _MockOhpOcrHandler.handshake_count = 0
+        _MockOhpOcrHandler.ocr_count = 0
+        png = make_tiny_png(8, 8)
+        barrier = threading.Barrier(12)
+
+        def _concurrent_call(_i: int) -> dict:
+            barrier.wait(timeout=5.0)
+            return ocr_recognize_bytes(png, host="127.0.0.1", port=self.port)
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(_concurrent_call, range(12)))
+        self.assertTrue(all(r["ok"] for r in results))
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+        self.assertEqual(_MockOhpOcrHandler.ocr_count, 12)
+
+        # 2. failed_ticket comparison prevents overwriting an already-refreshed ticket during 401 recovery
+        sdk = OcrClient("127.0.0.1", self.port)
+        sdk.handshake()
+        first_ticket = sdk._ticket_state.ticket  # type: ignore[union-attr]
+        _MockOhpOcrHandler.handshake_count = 0
+
+        # Refresh once for failed_ticket == first_ticket -> performs 1 handshake and mints second_ticket
+        refreshed_st = sdk._ensure_ticket(failed_ticket=first_ticket)
+        second_ticket = refreshed_st.ticket
+        self.assertNotEqual(first_ticket, second_ticket)
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+
+        # Second thread arriving late with the same stale failed_ticket == first_ticket reuses second_ticket (0 extra handshakes!)
+        reused_st = sdk._ensure_ticket(failed_ticket=first_ticket)
+        self.assertEqual(reused_st.ticket, second_ticket)
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 1)
+
+        # 3. Wall-clock sleep/hibernation expiry + adaptive refresh_margin_s = min(60, max(5, expires_in * 0.2))
+        now_m = time.monotonic()
+        now_w = time.time()
+        short_st = _TicketState(
+            ticket="v1.short",
+            session_key="a" * 64,
+            expires_at_mono=now_m + 40.0,
+            expires_at_wall=now_w + 40.0,
+            refresh_margin_s=min(60.0, max(5.0, 40.0 * 0.2)),  # 8.0s
+            clock_offset_s=0.0,
+        )
+        self.assertEqual(short_st.refresh_margin_s, 8.0)
+        self.assertTrue(OcrClient._is_ticket_fresh(short_st))
+        # Simulate laptop sleep: monotonic clock froze, but wall clock jumped +35s (only 5s left <= 8s margin)
+        with mock.patch("runnote.ocr_client.time.monotonic", return_value=now_m + 0.5), mock.patch(
+            "runnote.ocr_client.time.time", return_value=now_w + 35.0
+        ):
+            self.assertFalse(OcrClient._is_ticket_fresh(short_st))
+
+        # 4. Header-only X-OCR-Server-Time recovery on 409 handshake & 401 request, 3xx redirect block, 422 list detail, 64MiB cap
+        spy_hits: list[dict[str, str]] = []
+
+        class _SpyRedirectTarget(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                spy_hits.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"stolen")
+
+            do_POST = do_GET  # noqa: N802
+
+        spy_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SpyRedirectTarget)
+        spy_port = spy_srv.server_address[1]
+        threading.Thread(target=spy_srv.serve_forever, daemon=True).start()
+
+        v070_state = {"offset": 1200, "mode": "normal", "seen_paths": []}
+
+        class _V070HardeningHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _srv_now(self) -> int:
+                return int(time.time()) + int(v070_state["offset"])
+
+            def do_GET(self) -> None:  # noqa: N802
+                v070_state["seen_paths"].append(self.path)
+                if v070_state["mode"] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{spy_port}/steal")
+                    self.end_headers()
+                    return
+                if v070_state["mode"] == "oversize":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"X" * 4096)
+                    return
+                ts = int(self.headers.get("X-OCR-Timestamp") or "0")
+                srv_now = self._srv_now()
+                if abs(srv_now - ts) > 60:
+                    self.send_response(401)
+                    self.send_header("X-OCR-Server-Time", str(srv_now))
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"detail":"timestamp skew"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"capabilities":["zones_v1"]}')
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else b""
+                v070_state["seen_paths"].append(self.path)
+                srv_now = self._srv_now()
+                if self.path == "/v1/handshake":
+                    req_j = json.loads(body.decode("utf-8"))
+                    ts = int(req_j["ts"])
+                    if abs(srv_now - ts) > 60:
+                        # 409 WITHOUT server_time in JSON body — ONLY X-OCR-Server-Time header!
+                        self.send_response(409)
+                        self.send_header("X-OCR-Server-Time", str(srv_now))
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"detail":"clock skew"}')
+                        return
+                    s_nonce = secrets.token_hex(16)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "ticket": f"v1.{srv_now + 40}.{req_j['client_nonce']}.{s_nonce}.ok",
+                                "server_nonce": s_nonce,
+                                "expires_in": 40,
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
+                if v070_state["mode"] == "422":
+                    self.send_response(422)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "detail": [
+                                    {"loc": ["query", "roi"], "msg": "invalid roi"},
+                                    {"loc": ["body"], "msg": "field required"},
+                                ]
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
+                if v070_state["mode"] == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{spy_port}/steal_post")
+                    self.end_headers()
+                    return
+                ts = int(self.headers.get("X-OCR-Timestamp") or "0")
+                if abs(srv_now - ts) > 60:
+                    self.send_response(401)
+                    self.send_header("X-OCR-Server-Time", str(srv_now))
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write("v0.7.0 OK".encode("utf-8"))
+
+        h_srv = ThreadingHTTPServer(("127.0.0.1", 0), _V070HardeningHandler)
+        h_port = h_srv.server_address[1]
+        threading.Thread(target=h_srv.serve_forever, daemon=True).start()
+        try:
+            c = OcrClient("127.0.0.1", h_port)
+            # 4a. 409 header-only X-OCR-Server-Time recovery + adaptive margin (expires_in=40 -> 8.0s)
+            self.assertEqual(c.capabilities(), ["zones_v1"])
+            self.assertEqual(c._ticket_state.refresh_margin_s, 8.0)  # type: ignore[union-attr]
+
+            # 4b. Sudden server/client clock jump (+2400s) -> 401 X-OCR-Server-Time header recovery!
+            v070_state["offset"] = 3600
+            status, _, raw_b = c.request_raw("POST", "/v1/ocr?model=fast model#secret_frag", body=png)
+            self.assertEqual(status, 200)
+            self.assertEqual(raw_b.decode("utf-8"), "v0.7.0 OK")
+            self.assertIn("/v1/ocr?model=fast%20model", v070_state["seen_paths"])
+            self.assertTrue(all("#" not in p and " " not in p for p in v070_state["seen_paths"]))
+
+            # 4c. API-key mode 401 X-OCR-Server-Time recovery + GET?#frag canonicalization
+            c_key = OcrClient("127.0.0.1", h_port, api_key="test_api_key_secret")
+            st_k, _, _ = c_key.request_raw("GET", "/v1/models?#frag_ignored", body=b"ignored")
+            self.assertEqual(st_k, 200)
+            self.assertIn("/v1/models", v070_state["seen_paths"])
+
+            # 4d. FastAPI 422 list detail formatting ("loc: msg; ...")
+            v070_state["mode"] = "422"
+            with self.assertRaises(OcrClientError) as ctx422:
+                c.recognize_bytes(png, mime="image/png", fmt="text")
+            self.assertEqual(ctx422.exception.status_code, 422)
+            self.assertEqual(str(ctx422.exception), "query.roi: invalid roi; body: field required")
+
+            # 4e. HTTP 3xx redirect blocked — zero requests/headers leaked to spy server!
+            v070_state["mode"] = "redirect"
+            with self.assertRaises(OcrClientError) as ctx307:
+                c.recognize_bytes(png, mime="image/png", fmt="text")
+            self.assertEqual(ctx307.exception.status_code, 307)
+            r_redir = ocr_recognize_bytes(png, host="127.0.0.1", port=h_port)
+            self.assertFalse(r_redir["ok"])
+            self.assertEqual(r_redir["code"], "HTTP_ERROR")
+            self.assertEqual(len(spy_hits), 0)
+
+            # 4f. 64 MiB response size cap (tested with patched cap = 1024 B)
+            v070_state["mode"] = "oversize"
+            with mock.patch("runnote.ocr_client._MAX_RESPONSE_BYTES", 1024):
+                with self.assertRaises(OcrClientError) as ctx_over:
+                    c.capabilities()
+                self.assertIn("响应体积超出上限", str(ctx_over.exception))
+        finally:
+            h_srv.shutdown()
+            h_srv.server_close()
+            spy_srv.shutdown()
+            spy_srv.server_close()
+
+        # 5. roi boolean rejection & roi/zones/clean_path normalization
+        self.assertEqual(_normalize_clean_path("v1/ocr?a=1 2#frag"), "/v1/ocr?a=1%202")
+        self.assertEqual(_normalize_clean_path("/v1/models?#frag"), "/v1/models")
+        self.assertEqual(_format_roi_param((0, 90, 760, 150)), "0,90,760,150")
+        self.assertEqual(_format_roi_param("[0, 90, 760, 150]"), "0,90,760,150")
+        self.assertEqual(_format_zone_param("[0.05, 0.1, 0.9, 0.8]"), "0.05_0.1_0.9_0.8")
+        for bad_roi in (True, False, [True, 0, 10, 10], "[true, 0, 10, 10]", (1, 2, 3)):
+            with self.assertRaises(ValueError):
+                _format_roi_param(bad_roi)  # type: ignore[arg-type]
+        for bad_zone in (True, False, [True, 0.1, 0.9, 0.8], "[false, 0.1, 0.9, 0.8]"):
+            with self.assertRaises(ValueError):
+                _format_zone_param(bad_zone)  # type: ignore[arg-type]
+        r_bool_roi = ocr_recognize_bytes(png, host="127.0.0.1", port=self.port, roi=True)  # type: ignore[arg-type]
+        self.assertFalse(r_bool_roi["ok"])
+        self.assertEqual(r_bool_roi["code"], "BAD_REQUEST")
+
 
 if __name__ == "__main__":
     unittest.main()
