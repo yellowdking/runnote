@@ -270,6 +270,31 @@ class TestWindowsTray(unittest.TestCase):
             tray.stop()
             self.assertFalse(tray.is_running)
 
+    def test_v300_api_window_size_restore_once_on_password_unlock(self):
+        import tempfile
+        from runnote.api import RunNoteApi
+        from runnote.vault import VaultManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vm = VaultManager(data_dir=Path(tmpdir) / "RunNoteConfig", kdf_params={"algorithm": "argon2id", "memory_cost": 8192, "iterations": 1, "lanes": 1, "key_len": 32})
+            vm.init_vault("password", "WinSizePass!")
+            vm.save_config({"windowWidth": 1440, "windowHeight": 900})
+            vm.lock()
+
+            resized_calls = []
+
+            class _FakeWin:
+                def resize(self, w, h):
+                    resized_calls.append((w, h))
+
+            api = RunNoteApi(vm)
+            api.attach_window(_FakeWin())
+            self.assertTrue(api.unlock_vault("WinSizePass!")["ok"])
+            self.assertEqual(resized_calls, [(1440, 900)])
+            self.assertTrue(api.lock_vault()["ok"])
+            self.assertTrue(api.unlock_vault("WinSizePass!")["ok"])
+            self.assertEqual(resized_calls, [(1440, 900)], "Window resize must only run once on initial unlock")
+
 
 if __name__ == "__main__":
     unittest.main()
