@@ -564,8 +564,9 @@ class TestV210Features(unittest.TestCase):
             ROOT / "web" / "js" / "bridge.js",
         ]
         for fpath in capped_files:
-            raw = fpath.read_bytes()
-            self.assertLess(len(raw), 68_000, f"{fpath.name} exceeds 68,000 B cap ({len(raw)} B)")
+            normalized = fpath.read_bytes().replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", normalized, f"Bare CR found in {fpath.name}")
+            self.assertLess(len(normalized), 68_000, f"{fpath.name} exceeds 68,000 B cap ({len(normalized)} B)")
 
         css = (ROOT / "web" / "styles" / "app.css").read_text(encoding="utf-8")
         self.assertIn("flex-shrink: 0;", css)
