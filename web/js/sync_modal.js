@@ -274,6 +274,7 @@ async function openSyncModal(initialTab = '') {
         if (isDoneState(res.state)) {
           stopPoll(false);
           const doneKind = activeSession.kind;
+          const originTab = activeSession.originTab;
           const isRecvResult = doneKind === 'oneshot_recv' || res.kind === 'recv' || res.state === 'received';
           activeSession = null;
           pairSubMode = null;
@@ -282,15 +283,28 @@ async function openSyncModal(initialTab = '') {
             await handlePulledNotes(res);
             await loadSyncData();
           } else {
+            if (Array.isArray(res.imported) && res.imported.length > 0) {
+              lastReceivedItems = res.imported;
+              await handlePulledNotes(res);
+            }
             await loadSyncData();
             notify(doneKind === 'oneshot' || res.state === 'sent' ? '已发送' : '配对成功', 'info');
             if (res.state === 'paired') {
-              setTimeout(async () => {
-                if (document.body.contains(backdrop) && state?.status?.unlocked) {
-                  await loadSyncData();
-                  renderSyncBody();
-                }
-              }, 3000);
+              for (const waitMs of [1500, 3500]) {
+                setTimeout(async () => {
+                  if (document.body.contains(backdrop) && state?.status?.unlocked) {
+                    if (originTab === 'recv') {
+                      const pulled = await api.sync_pull_inbox(null);
+                      if (pulled?.ok && Array.isArray(pulled.imported) && pulled.imported.length > 0) {
+                        lastReceivedItems = pulled.imported;
+                        await handlePulledNotes(pulled);
+                      }
+                    }
+                    await loadSyncData();
+                    renderSyncBody();
+                  }
+                }, waitMs);
+              }
             }
           }
           if (backdrop.isConnected) renderSyncBody();
@@ -558,7 +572,7 @@ async function openSyncModal(initialTab = '') {
           ? await api.sync_pair_accept(uriOrCode, '')
           : await api.sync_recv_oneshot(uriOrCode);
       if (!res.ok) return notify(res.error || '接收失败', 'error');
-      const isRecvKind = res.kind === 'recv' || res.state === 'received' || (purpose !== 'pair' && res.kind !== 'pair_accept');
+      const isRecvKind = res.kind === 'recv' || res.state === 'received';
       if (isDoneState(res.state)) {
         activeSession = null;
         if (isRecvKind) {
@@ -705,7 +719,7 @@ async function openSyncModal(initialTab = '') {
           ? await api.sync_recv_oneshot(uriOrCode)
           : await api.sync_pair_accept(uriOrCode, label);
       if (!res.ok) return notify(res.error || '连接失败', 'error');
-      const isRecvKind = res.kind === 'recv' || res.state === 'received' || purpose === 'oneshot';
+      const isRecvKind = res.kind === 'recv' || res.state === 'received';
       if (isDoneState(res.state)) {
         pairSubMode = null;
         if (isRecvKind) {
