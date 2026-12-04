@@ -77,9 +77,9 @@ def _extract_js_function(src: str, signature_prefix: str) -> str:
 class V211IdleStageTests(unittest.TestCase):
     def test_version_bumped_to_2_1_1(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "2.1.2")
-        self.assertEqual(runnote.__version__, "2.1.2")
-        self.assertEqual(read_app_version(), "2.1.2")
+        self.assertEqual(version_text, "3.0.0")
+        self.assertEqual(runnote.__version__, "3.0.0")
+        self.assertEqual(read_app_version(), "3.0.0")
 
     def test_lf_line_endings_and_module_size_caps(self) -> None:
         checked_paths = [
@@ -88,14 +88,24 @@ class V211IdleStageTests(unittest.TestCase):
             REPO_ROOT / "web" / "index.html",
             REPO_ROOT / "web" / "styles" / "app.css",
             REPO_ROOT / "web" / "js" / "app.js",
+            REPO_ROOT / "web" / "js" / "modals.js",
             REPO_ROOT / "web" / "js" / "sync_modal.js",
             REPO_ROOT / "web" / "js" / "history_preview.js",
+            REPO_ROOT / "web" / "js" / "ocr_studio.js",
+            REPO_ROOT / "web" / "js" / "ocr_settings.js",
+            REPO_ROOT / "web" / "js" / "bridge.js",
         ]
         for path in checked_paths:
             normalized = path.read_bytes().replace(b"\r\n", b"\n")
             self.assertNotIn(b"\r", normalized, f"Bare CR found in {path.name}")
             self.assertTrue(normalized.endswith(b"\n"), f"Missing trailing newline in {path.name}")
-            if path.suffix in {".py", ".js"}:
+            if path.suffix == ".js":
+                self.assertLess(
+                    len(normalized),
+                    66_500,
+                    f"JS module exceeds 66.5KB cap: {path.name} ({len(normalized)} B)",
+                )
+            elif path.suffix == ".py":
                 self.assertLess(
                     len(normalized),
                     68_000,
@@ -269,6 +279,65 @@ class V211IdleStageTests(unittest.TestCase):
         toggle_fn = _extract_js_function(hist_js, "export function toggleHistoryDrawer(")
         self.assertIn("if (!state?.activeNote)", toggle_fn)
         self.assertIn("els?.historyDrawer?.classList.add('hidden');", toggle_fn)
+
+    def test_v300_modals_modularization_races_ime_and_minimalist_copy(self) -> None:
+        app_js = (REPO_ROOT / "web" / "js" / "app.js").read_text(encoding="utf-8")
+        modals_js = (REPO_ROOT / "web" / "js" / "modals.js").read_text(encoding="utf-8")
+        bridge_js = (REPO_ROOT / "web" / "js" / "bridge.js").read_text(encoding="utf-8")
+        sync_js = (REPO_ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
+        hist_js = (REPO_ROOT / "web" / "js" / "history_preview.js").read_text(encoding="utf-8")
+        studio_js = (REPO_ROOT / "web" / "js" / "ocr_studio.js").read_text(encoding="utf-8")
+        ocr_set_js = (REPO_ROOT / "web" / "js" / "ocr_settings.js").read_text(encoding="utf-8")
+        app_css = (REPO_ROOT / "web" / "styles" / "app.css").read_text(encoding="utf-8")
+
+        # 1. modals.js extraction & restore_backup / search / export concurrency guards
+        for exported_fn in (
+            "export function bindModalsContext(",
+            "export function renderUnlockScreen(",
+            "export function openExportPopover(",
+            "export function openSearchModal(",
+            "export function openSettingsModal(",
+            "export function openQuickCaptureModal(",
+            "export function openRelayInlineModal(",
+        ):
+            self.assertIn(exported_fn, modals_js)
+        self.assertIn("state.restoringBackup = true;", modals_js)
+        self.assertIn("const seq = ++searchSeq;", modals_js)
+        self.assertIn("e.isComposing || e.keyCode === 229", modals_js)
+
+        # 2. app.js syncMeta write-back, triggerLock re-entrancy & save_asset 3rd noteId arg
+        self.assertIn("targetNote.syncMeta = nextSyncMeta;", app_js)
+        self.assertIn("if (state.lockingInProgress) return;", app_js)
+        self.assertIn("if (state.restoringBackup || state.lockingInProgress || !state.status?.unlocked) return;", app_js)
+        self.assertIn("api.save_asset(dataUrl, mime, targetNoteId)", app_js)
+        self.assertGreaterEqual(app_js.count("e.isComposing || e.keyCode === 229"), 2)
+
+        # 3. bridge.js forwards noteId and adapts macOS/Windows default device label
+        self.assertIn("callPy('save_asset', dataUrl, mime, noteId)", bridge_js)
+        self.assertIn("IS_MAC ? '润记 macOS' : '润记 Windows'", bridge_js)
+
+        # 4. sync_modal.js early-state guards & pollBusy re-entrancy protection
+        self.assertGreaterEqual(sync_js.count("if (!state)"), 3)
+        self.assertGreaterEqual(sync_js.count("if (pollBusy) return;"), 2)
+
+        # 5. history_preview.js & ocr_studio.js lock/switch epoch & sketch pointer capture guards
+        self.assertIn("reqSeq !== previewReqSeq || !state?.status?.unlocked || state.openSeq !== startOpenSeq", hist_js)
+        self.assertIn("sketchCanvas.setPointerCapture = () => {};", hist_js)
+        self.assertIn("scan_lan_topology:", hist_js)
+        self.assertIn("if (openEpoch !== studioEpoch) return;", studio_js)
+        self.assertIn("runnote:note-switched", studio_js)
+
+        # 6. Minimalist UI copy (<RULE[user_global]>) & macOS WKWebView CSS polish
+        for src in (modals_js, sync_js, ocr_set_js):
+            self.assertNotIn("relay-deploy-hint", src)
+            self.assertNotIn("粘贴 synctool://relay", src)
+            self.assertNotIn("放行 TCP", src)
+        self.assertNotIn("羊脂浅色", modals_js)
+        self.assertNotIn("墨玉深色", modals_js)
+        self.assertIn('<option value="light">浅色</option>', modals_js)
+        self.assertIn('<option value="dark">深色</option>', modals_js)
+        self.assertIn("-webkit-appearance: none;", app_css)
+        self.assertIn("-webkit-backdrop-filter: blur(8px);", app_css)
 
 
 if __name__ == "__main__":
