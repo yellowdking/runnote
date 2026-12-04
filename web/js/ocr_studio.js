@@ -1,4 +1,13 @@
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+let studioEpoch = 0;
+if (typeof window !== 'undefined') {
+ window.addEventListener('runnote:close-modals', () => {
+  studioEpoch++;
+ });
+ window.addEventListener('runnote:note-switched', () => {
+  studioEpoch++;
+ });
+}
 function escapeHtml(str = '') {
  return String(str)
   .replace(/&/g, '&amp;')
@@ -202,6 +211,8 @@ export function detectDocumentQuad(imgEl) {
   const ctx = cvs.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(imgEl, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
+  cvs.width = 0;
+  cvs.height = 0;
   const luma = new Float32Array(w * h);
   for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
    luma[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
@@ -601,7 +612,14 @@ export function warpPerspectiveToDataUrl(
  const fctx = finalCanvas.getContext('2d', { willReadFrequently: enhance });
  if (!warpWebGLTo2d(srcCanvas, fctx, H)) warpCpuBilinear(srcCanvas, fctx, outW, outH, H);
  if (enhance) applyContinuousEnhancement(fctx, outW, outH);
- return finalCanvas.toDataURL('image/jpeg', 0.9);
+ try {
+  return finalCanvas.toDataURL('image/jpeg', 0.9);
+ } finally {
+  srcCanvas.width = 0;
+  srcCanvas.height = 0;
+  finalCanvas.width = 0;
+  finalCanvas.height = 0;
+ }
 }
 function loadImageElement(dataUrl) {
  return new Promise((resolve, reject) => {
@@ -618,6 +636,7 @@ export async function openPerspectiveCropModal({
  onNotify,
 } = {}) {
  if (!dataUrl) return;
+ const openEpoch = studioEpoch;
  let baseImg;
  try {
   baseImg = await loadImageElement(dataUrl);
@@ -625,6 +644,7 @@ export async function openPerspectiveCropModal({
   onNotify?.('图片读取失败', 'error');
   return;
  }
+ if (openEpoch !== studioEpoch) return;
  let quarterTurns = 0;
  let aspectPreset = 'auto';
  let enhance = false;
@@ -634,6 +654,10 @@ export async function openPerspectiveCropModal({
  let quad = defaultInsetQuad();
  let stageImgCanvas = document.createElement('canvas');
  const rebuildStagePreview = (runAutoDetect = true) => {
+  if (stageImgCanvas) {
+   stageImgCanvas.width = 0;
+   stageImgCanvas.height = 0;
+  }
   stageImgCanvas = renderRotatedCanvas(baseImg, 1600, quarterTurns).canvas;
   if (runAutoDetect) quad = detectDocumentQuad(stageImgCanvas);
  };
@@ -796,21 +820,32 @@ export async function openPerspectiveCropModal({
   renderQuadOverlay();
  };
  const onKey = (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') closeModal();
  };
  window.addEventListener('pointermove', onPointerMove);
  window.addEventListener('pointerup', onPointerUp);
+ window.addEventListener('pointercancel', onPointerUp);
+ window.addEventListener('blur', onPointerUp);
  window.addEventListener('resize', onResize);
  window.addEventListener('runnote:close-modals', closeModal);
+ window.addEventListener('runnote:note-switched', closeModal);
  document.addEventListener('keydown', onKey);
  function closeModal() {
   if (isClosed) return;
   isClosed = true;
   window.removeEventListener('pointermove', onPointerMove);
   window.removeEventListener('pointerup', onPointerUp);
+  window.removeEventListener('pointercancel', onPointerUp);
+  window.removeEventListener('blur', onPointerUp);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('runnote:close-modals', closeModal);
+  window.removeEventListener('runnote:note-switched', closeModal);
   document.removeEventListener('keydown', onKey);
+  if (stageImgCanvas) {
+   stageImgCanvas.width = 0;
+   stageImgCanvas.height = 0;
+  }
   backdrop.remove();
  }
  backdrop.addEventListener('change', (e) => {
@@ -990,6 +1025,7 @@ export function openPdfZoneModal({
   let info = pageCache.get(currentPage);
   if (!info && api?.pdf_render_page) {
    const res = await api.pdf_render_page(sessionId, currentPage, 1200);
+   if (isClosed) return;
    if (res?.ok && res.dataUrl) {
     info = res;
     if (pageCache.size >= 8) {
@@ -1079,13 +1115,17 @@ export function openPdfZoneModal({
   }
   window.removeEventListener('pointermove', onPointerMove);
   window.removeEventListener('pointerup', onPointerUp);
+  window.removeEventListener('pointercancel', onPointerUp);
+  window.removeEventListener('blur', onPointerUp);
   window.removeEventListener('resize', fitPageBox);
   window.removeEventListener('runnote:close-modals', onForceClose);
+  window.removeEventListener('runnote:note-switched', onForceClose);
   document.removeEventListener('keydown', onKey);
   backdrop.remove();
   api?.pdf_close_session?.(sessionId).catch(() => {});
  };
  const onKey = (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') closeDialog();
   else if (!runningJobId && document.activeElement !== rangeInput) {
    if (e.key === 'ArrowLeft' && currentPage > 1) showPage(currentPage - 1);
@@ -1094,8 +1134,11 @@ export function openPdfZoneModal({
  };
  window.addEventListener('pointermove', onPointerMove);
  window.addEventListener('pointerup', onPointerUp);
+ window.addEventListener('pointercancel', onPointerUp);
+ window.addEventListener('blur', onPointerUp);
  window.addEventListener('resize', fitPageBox);
  window.addEventListener('runnote:close-modals', onForceClose);
+ window.addEventListener('runnote:note-switched', onForceClose);
  document.addEventListener('keydown', onKey);
  backdrop.querySelector('[data-pdf-mirror]').addEventListener('change', (e) => {
   mirrorEven = Boolean(e.target.checked);
