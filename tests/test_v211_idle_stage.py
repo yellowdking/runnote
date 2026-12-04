@@ -77,9 +77,9 @@ def _extract_js_function(src: str, signature_prefix: str) -> str:
 class V211IdleStageTests(unittest.TestCase):
     def test_version_bumped_to_2_1_1(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "3.0.1")
-        self.assertEqual(runnote.__version__, "3.0.1")
-        self.assertEqual(read_app_version(), "3.0.1")
+        self.assertEqual(version_text, "3.0.2")
+        self.assertEqual(runnote.__version__, "3.0.2")
+        self.assertEqual(read_app_version(), "3.0.2")
 
     def test_lf_line_endings_and_module_size_caps(self) -> None:
         checked_paths = [
@@ -92,6 +92,7 @@ class V211IdleStageTests(unittest.TestCase):
             REPO_ROOT / "web" / "js" / "sync_modal.js",
             REPO_ROOT / "web" / "js" / "history_preview.js",
             REPO_ROOT / "web" / "js" / "ocr_studio.js",
+            REPO_ROOT / "web" / "js" / "quad_detect.js",
             REPO_ROOT / "web" / "js" / "ocr_settings.js",
             REPO_ROOT / "web" / "js" / "bridge.js",
         ]

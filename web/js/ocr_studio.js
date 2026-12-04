@@ -1,3 +1,19 @@
+import {
+ defaultInsetQuad,
+ orderQuadClockwise,
+ isQuadConvex,
+ quadAreaNormalized,
+ detectQuadFromRgba,
+ detectDocumentQuad,
+} from './quad_detect.js';
+export {
+ defaultInsetQuad,
+ orderQuadClockwise,
+ isQuadConvex,
+ quadAreaNormalized,
+ detectQuadFromRgba,
+ detectDocumentQuad,
+};
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 let studioEpoch = 0;
 if (typeof window !== 'undefined') {
@@ -15,29 +31,6 @@ function escapeHtml(str = '') {
   .replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;');
 }
-export function defaultInsetQuad() {
- return [
-  { x: 0.06, y: 0.06 },
-  { x: 0.94, y: 0.06 },
-  { x: 0.94, y: 0.94 },
-  { x: 0.06, y: 0.94 },
- ];
-}
-export function orderQuadClockwise(pts) {
- const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
- const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
- const sorted = [...pts].sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
- let tlIdx = 0;
- let bestSum = Infinity;
- for (let i = 0; i < 4; i++) {
-  const s = sorted[i].x + sorted[i].y;
-  if (s < bestSum) {
-   bestSum = s;
-   tlIdx = i;
-  }
- }
- return [sorted[tlIdx], sorted[(tlIdx + 1) % 4], sorted[(tlIdx + 2) % 4], sorted[(tlIdx + 3) % 4]];
-}
 export function ensureClockwiseQuad(pts) {
  let signed = 0;
  for (let i = 0; i < 4; i++) {
@@ -46,40 +39,6 @@ export function ensureClockwiseQuad(pts) {
   signed += a.x * b.y - b.x * a.y;
  }
  return signed >= 0 ? pts.map((p) => ({ ...p })) : [pts[0], pts[3], pts[2], pts[1]].map((p) => ({ ...p }));
-}
-export function isQuadConvex(pts, minDeg = 22, maxDeg = 164) {
- if (!Array.isArray(pts) || pts.length !== 4) return false;
- let sign = 0;
- for (let i = 0; i < 4; i++) {
-  const p0 = pts[i];
-  const p1 = pts[(i + 1) % 4];
-  const p2 = pts[(i + 2) % 4];
-  const vx1 = p1.x - p0.x;
-  const vy1 = p1.y - p0.y;
-  const vx2 = p2.x - p1.x;
-  const vy2 = p2.y - p1.y;
-  const l1 = Math.hypot(vx1, vy1);
-  const l2 = Math.hypot(vx2, vy2);
-  if (l1 < 0.02 || l2 < 0.02) return false;
-  const cross = vx1 * vy2 - vy1 * vx2;
-  if (Math.abs(cross) < 1e-6) return false;
-  const curSign = cross > 0 ? 1 : -1;
-  if (sign === 0) sign = curSign;
-  else if (sign !== curSign) return false;
-  const cosA = clamp((-vx1 * vx2 - vy1 * vy2) / (l1 * l2), -1, 1);
-  const deg = (Math.acos(cosA) * 180) / Math.PI;
-  if (deg < minDeg || deg > maxDeg) return false;
- }
- return true;
-}
-export function quadAreaNormalized(pts) {
- let s = 0;
- for (let i = 0; i < 4; i++) {
-  const a = pts[i];
-  const b = pts[(i + 1) % 4];
-  s += a.x * b.y - b.x * a.y;
- }
- return Math.abs(s) * 0.5;
 }
 export function computeHeckbertHomography(quadPx) {
  const [p0, p1, p2, p3] = quadPx;
@@ -159,231 +118,6 @@ export function recoverPhysicalAspectRatio(quadPx, imgW, imgH, preset = 'auto') 
  if (num <= 1e-8 || den <= 1e-8) return clamp(euclid, 0.2, 6.0);
  const ratio = Math.sqrt(num / den);
  return Number.isFinite(ratio) ? clamp(ratio, 0.2, 6.0) : clamp(euclid, 0.2, 6.0);
-}
-function intersectLines(l1, l2) {
- const det = l1.a * l2.b - l2.a * l1.b;
- if (Math.abs(det) < 1e-7) return null;
- return {
-  x: (l1.b * l2.c - l2.b * l1.c) / det,
-  y: (l2.a * l1.c - l1.a * l2.c) / det,
- };
-}
-function fitTlsLine(pts) {
- if (pts.length < 6) return null;
- let mx = 0;
- let my = 0;
- let sw = 0;
- for (const p of pts) {
-  mx += p.x * p.w;
-  my += p.y * p.w;
-  sw += p.w;
- }
- if (sw <= 0) return null;
- mx /= sw;
- my /= sw;
- let sxx = 0;
- let syy = 0;
- let sxy = 0;
- for (const p of pts) {
-  const dx = p.x - mx;
-  const dy = p.y - my;
-  sxx += p.w * dx * dx;
-  syy += p.w * dy * dy;
-  sxy += p.w * dx * dy;
- }
- const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
- const a = -Math.sin(theta);
- const b = Math.cos(theta);
- const c = -(a * mx + b * my);
- return { a, b, c };
-}
-export function detectDocumentQuad(imgEl) {
- try {
-  const nw = imgEl.naturalWidth || imgEl.width;
-  const nh = imgEl.naturalHeight || imgEl.height;
-  if (!nw || !nh) return defaultInsetQuad();
-  const scale = Math.min(1, 320 / Math.max(nw, nh));
-  const w = Math.max(32, Math.round(nw * scale));
-  const h = Math.max(32, Math.round(nh * scale));
-  const cvs = document.createElement('canvas');
-  cvs.width = w;
-  cvs.height = h;
-  const ctx = cvs.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(imgEl, 0, 0, w, h);
-  const rgba = ctx.getImageData(0, 0, w, h).data;
-  cvs.width = 0;
-  cvs.height = 0;
-  const luma = new Float32Array(w * h);
-  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
-   luma[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
-  }
-  const blur = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) {
-   for (let x = 1; x < w - 1; x++) {
-    const idx = y * w + x;
-    blur[idx] =
-     (luma[idx - w - 1] + 2 * luma[idx - w] + luma[idx - w + 1] +
-      2 * luma[idx - 1] + 4 * luma[idx] + 2 * luma[idx + 1] +
-      luma[idx + w - 1] + 2 * luma[idx + w] + luma[idx + w + 1]) / 16;
-   }
-  }
-  const gxArr = new Float32Array(w * h);
-  const gyArr = new Float32Array(w * h);
-  const magArr = new Float32Array(w * h);
-  const mags = [];
-  for (let y = 2; y < h - 2; y++) {
-   for (let x = 2; x < w - 2; x++) {
-    const idx = y * w + x;
-    const gx =
-     -blur[idx - w - 1] + blur[idx - w + 1] -
-     2 * blur[idx - 1] + 2 * blur[idx + 1] -
-     blur[idx + w - 1] + blur[idx + w + 1];
-    const gy =
-     -blur[idx - w - 1] - 2 * blur[idx - w] - blur[idx - w + 1] +
-     blur[idx + w - 1] + 2 * blur[idx + w] + blur[idx + w + 1];
-    const m = Math.hypot(gx, gy);
-    gxArr[idx] = gx;
-    gyArr[idx] = gy;
-    magArr[idx] = m;
-    mags.push(m);
-   }
-  }
-  mags.sort((a, b) => a - b);
-  const magThresh = Math.max(24, mags[Math.floor(mags.length * 0.91)] || 36);
-  const candidates = [];
-  for (const pol of [1, -1]) {
-   const topPts = [];
-   const botPts = [];
-   const leftPts = [];
-   const rightPts = [];
-   for (let x = Math.floor(w * 0.08); x < Math.ceil(w * 0.92); x += 2) {
-    for (let y = 3; y < Math.floor(h * 0.46); y++) {
-     const idx = y * w + x;
-     if (magArr[idx] >= magThresh && gyArr[idx] * pol > Math.abs(gxArr[idx]) * 0.7) {
-      topPts.push({ x, y, w: magArr[idx] });
-      break;
-     }
-    }
-    for (let y = h - 4; y > Math.ceil(h * 0.54); y--) {
-     const idx = y * w + x;
-     if (magArr[idx] >= magThresh && -gyArr[idx] * pol > Math.abs(gxArr[idx]) * 0.7) {
-      botPts.push({ x, y, w: magArr[idx] });
-      break;
-     }
-    }
-   }
-   for (let y = Math.floor(h * 0.08); y < Math.ceil(h * 0.92); y += 2) {
-    for (let x = 3; x < Math.floor(w * 0.46); x++) {
-     const idx = y * w + x;
-     if (magArr[idx] >= magThresh && gxArr[idx] * pol > Math.abs(gyArr[idx]) * 0.7) {
-      leftPts.push({ x, y, w: magArr[idx] });
-      break;
-     }
-    }
-    for (let x = w - 4; x > Math.ceil(w * 0.54); x--) {
-     const idx = y * w + x;
-     if (magArr[idx] >= magThresh && -gxArr[idx] * pol > Math.abs(gyArr[idx]) * 0.7) {
-      rightPts.push({ x, y, w: magArr[idx] });
-      break;
-     }
-    }
-   }
-   const lT = fitTlsLine(topPts);
-   const lB = fitTlsLine(botPts);
-   const lL = fitTlsLine(leftPts);
-   const lR = fitTlsLine(rightPts);
-   if (lT && lB && lL && lR) {
-    const tl = intersectLines(lT, lL);
-    const tr = intersectLines(lT, lR);
-    const br = intersectLines(lB, lR);
-    const bl = intersectLines(lB, lL);
-    if (tl && tr && br && bl) {
-     const norm = orderQuadClockwise([
-      { x: tl.x / w, y: tl.y / h },
-      { x: tr.x / w, y: tr.y / h },
-      { x: br.x / w, y: br.y / h },
-      { x: bl.x / w, y: bl.y / h },
-     ]);
-     candidates.push(norm);
-    }
-   }
-  }
-  const hist = new Int32Array(256);
-  for (let i = 0; i < blur.length; i++) hist[clamp(Math.round(blur[i]), 0, 255)]++;
-  let sumAll = 0;
-  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
-  let sumB = 0;
-  let wB = 0;
-  let maxVar = -1;
-  let otsu = 128;
-  const totalPx = blur.length;
-  for (let t = 0; t < 256; t++) {
-   wB += hist[t];
-   if (wB === 0) continue;
-   const wF = totalPx - wB;
-   if (wF === 0) break;
-   sumB += t * hist[t];
-   const mB = sumB / wB;
-   const mF = (sumAll - sumB) / wF;
-   const between = wB * wF * (mB - mF) * (mB - mF);
-   if (between > maxVar) {
-    maxVar = between;
-    otsu = t;
-   }
-  }
-  for (const brightFg of [true, false]) {
-   let cTL = null, cTR = null, cBR = null, cBL = null;
-   let vTL = Infinity, vTR = -Infinity, vBR = -Infinity, vBL = Infinity;
-   let fgCount = 0;
-   for (let y = 3; y < h - 3; y++) {
-    for (let x = 3; x < w - 3; x++) {
-     const v = blur[y * w + x];
-     const isFg = brightFg ? v > otsu + 8 : v < otsu - 8;
-     if (!isFg) continue;
-     fgCount++;
-     if (x + y < vTL) { vTL = x + y; cTL = { x: x / w, y: y / h }; }
-     if (x - y > vTR) { vTR = x - y; cTR = { x: x / w, y: y / h }; }
-     if (x + y > vBR) { vBR = x + y; cBR = { x: x / w, y: y / h }; }
-     if (x - y < vBL) { vBL = x - y; cBL = { x: x / w, y: y / h }; }
-    }
-   }
-   const ratioFg = fgCount / totalPx;
-   if (cTL && cTR && cBR && cBL && ratioFg >= 0.12 && ratioFg <= 0.88) {
-    candidates.push(orderQuadClockwise([cTL, cTR, cBR, cBL]));
-   }
-  }
-  let bestQuad = null;
-  let bestScore = 0;
-  for (const q of candidates) {
-   if (!q.every((p) => p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02)) continue;
-   const clamped = q.map((p) => ({ x: clamp(p.x, 0.01, 0.99), y: clamp(p.y, 0.01, 0.99) }));
-   if (!isQuadConvex(clamped, 36, 144)) continue;
-   const area = quadAreaNormalized(clamped);
-   if (area < 0.12 || area > 0.94) continue;
-   let edgeSum = 0;
-   let samples = 0;
-   for (let e = 0; e < 4; e++) {
-    const a = clamped[e];
-    const b = clamped[(e + 1) % 4];
-    for (let s = 1; s < 24; s++) {
-     const t = s / 24;
-     const sx = clamp(Math.round((a.x + (b.x - a.x) * t) * w), 1, w - 2);
-     const sy = clamp(Math.round((a.y + (b.y - a.y) * t) * h), 1, h - 2);
-     edgeSum += magArr[sy * w + sx];
-     samples++;
-    }
-   }
-   const meanEdge = samples ? edgeSum / samples : 0;
-   const score = meanEdge * (0.65 + 0.35 * Math.sqrt(area));
-   if (score > bestScore && meanEdge >= magThresh * 0.48) {
-    bestScore = score;
-    bestQuad = clamped;
-   }
-  }
-  return bestQuad || defaultInsetQuad();
- } catch {
-  return defaultInsetQuad();
- }
 }
 function applyContinuousEnhancement(ctx2d, w, h) {
  const imgData = ctx2d.getImageData(0, 0, w, h);
@@ -651,6 +385,7 @@ export async function openPerspectiveCropModal({
  let replaceOriginal = false;
  let hasManualEdit = false;
  let isClosed = false;
+ let autoQuad = defaultInsetQuad();
  let quad = defaultInsetQuad();
  let stageImgCanvas = document.createElement('canvas');
  const rebuildStagePreview = (runAutoDetect = true) => {
@@ -659,7 +394,10 @@ export async function openPerspectiveCropModal({
    stageImgCanvas.height = 0;
   }
   stageImgCanvas = renderRotatedCanvas(baseImg, 1600, quarterTurns).canvas;
-  if (runAutoDetect) quad = detectDocumentQuad(stageImgCanvas);
+  autoQuad = detectDocumentQuad(stageImgCanvas);
+  if (runAutoDetect) {
+   quad = autoQuad.map((p) => ({ ...p }));
+  }
  };
  rebuildStagePreview(true);
  const backdrop = document.createElement('div');
@@ -717,7 +455,7 @@ export async function openPerspectiveCropModal({
   const pts1000 = quad.map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`);
   polyEl.setAttribute('points', pts1000.join(' '));
   dimPath.setAttribute('d', `M0,0 H1000 V1000 H0 Z M${pts1000.join(' L')} Z`);
-  if (dragging && valid) {
+  if (valid) {
    const H = computeHeckbertHomography(quad.map((p) => ({ x: p.x * 1000, y: p.y * 1000 })));
    const lines = [];
    for (const t of [1 / 3, 2 / 3]) {
@@ -728,6 +466,7 @@ export async function openPerspectiveCropModal({
     lines.push(`<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" />`);
     lines.push(`<line x1="${c.x.toFixed(1)}" y1="${c.y.toFixed(1)}" x2="${d.x.toFixed(1)}" y2="${d.y.toFixed(1)}" />`);
    }
+   gridGroup.style.opacity = dragging ? '0.68' : '0.32';
    gridGroup.innerHTML = lines.join('');
   } else {
    gridGroup.innerHTML = '';
@@ -879,15 +618,15 @@ export async function openPerspectiveCropModal({
    enhanceBtn.classList.toggle('active', enhance);
   } else if (act === 'reset') {
    hasManualEdit = false;
-   quad = detectDocumentQuad(stageImgCanvas);
+   quad = autoQuad.map((p) => ({ ...p }));
    renderQuadOverlay();
   } else if (act === 'full') {
    hasManualEdit = true;
    quad = [
-    { x: 0.01, y: 0.01 },
-    { x: 0.99, y: 0.01 },
-    { x: 0.99, y: 0.99 },
-    { x: 0.01, y: 0.99 },
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
    ];
    renderQuadOverlay();
   } else if (act === 'confirm') {
