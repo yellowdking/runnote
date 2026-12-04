@@ -446,11 +446,50 @@ function domToMarkdown(rootEl, embeds = []) {
   return lines.join('\n\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
+const VALID_DIAGRAM_TYPES = new Set(['sketch', 'mindmap', 'topology']);
+const LEGACY_MD_DIAGRAM_FOOTER_RE =
+  /(?:^|\n+)(?:---\s*\n+)?##\s*关联图示\s*\n+(?:-\s*\[[^\]]*\]\(runnote:\/\/note\/[^\)]*\)(?:\s*\([^\)]*\))?\s*\n*)+/g;
+
+function stripLegacyDiagramFooterFromHtml(htmlStr = '') {
+  return String(htmlStr || '').replace(
+    /(?:<hr\s*\/?>\s*)?<h2[^>]*>\s*关联图示\s*<\/h2>\s*<ul>(?:\s*<li[^>]*>[\s\S]*?runnote:\/\/note\/[\s\S]*?<\/li>)+\s*<\/ul>/gi,
+    ''
+  );
+}
+
+function normalizeDiagramEmbeds(rawEmbeds) {
+  const valid = [];
+  const legacyAssetIds = [];
+  if (!Array.isArray(rawEmbeds)) return { valid, legacyAssetIds };
+  for (const item of rawEmbeds) {
+    if (!item || typeof item !== 'object') continue;
+    const srcId = typeof item.sourceNoteId === 'string' ? item.sourceNoteId.trim() : '';
+    if (srcId && srcId.toLowerCase() !== 'undefined') {
+      const dtype = typeof item.type === 'string' && VALID_DIAGRAM_TYPES.has(item.type.trim().toLowerCase())
+        ? item.type.trim().toLowerCase()
+        : 'sketch';
+      valid.push({
+        ...structuredClone(item),
+        sourceNoteId: srcId,
+        type: dtype,
+        title: item.title || '未命名图示',
+      });
+    } else {
+      const aid = typeof item.assetId === 'string' ? item.assetId.trim().toLowerCase() : '';
+      if (/^[a-f0-9]{64}$/.test(aid) && !legacyAssetIds.includes(aid)) {
+        legacyAssetIds.push(aid);
+      }
+    }
+  }
+  return { valid, legacyAssetIds };
+}
+
 export function createEditor(container, note, ctx) {
   let theme = ctx.theme || 'light';
   const icons = ctx.icons;
   const rawContent = note.content || {};
-  let embeds = Array.isArray(rawContent.embeds) ? structuredClone(rawContent.embeds) : [];
+  const { valid: normalizedEmbeds, legacyAssetIds } = normalizeDiagramEmbeds(rawContent.embeds);
+  let embeds = normalizedEmbeds;
 
   // 撤销栈（仅存剥离 Base64 后的轻量 cleanHtml，避免内存暴涨与撤销裂图）
   const history = [];
@@ -458,14 +497,23 @@ export function createEditor(container, note, ctx) {
   let suppressHistory = false;
   let historyDebounceTimer = null;
 
-  const initialHtml = sanitizeHtml(
+  const cleanRawMd = rawContent.markdown
+    ? String(rawContent.markdown).replace(LEGACY_MD_DIAGRAM_FOOTER_RE, '\n').trim()
+    : '';
+  let rawBaseHtml = stripLegacyDiagramFooterFromHtml(
     rawContent.html ||
       rawContent.bodyHtml ||
-      (rawContent.markdown ? markdownToHtml(rawContent.markdown) : '') ||
+      (cleanRawMd ? markdownToHtml(cleanRawMd) : '') ||
       (typeof rawContent.body === 'string' && rawContent.body.includes('<')
         ? rawContent.body
-        : markdownToHtml(rawContent.body || ''))
+        : markdownToHtml(String(rawContent.body || '').replace(LEGACY_MD_DIAGRAM_FOOTER_RE, '\n').trim()))
   );
+  for (const aid of legacyAssetIds) {
+    if (!rawBaseHtml.toLowerCase().includes(aid)) {
+      rawBaseHtml += `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${aid}" data-width="100"><img data-asset-id="${aid}" alt="图片" /></figure>`;
+    }
+  }
+  const initialHtml = sanitizeHtml(rawBaseHtml);
 
   container.innerHTML = '';
 
@@ -1013,7 +1061,7 @@ export function createEditor(container, note, ctx) {
 
   function getContent() {
     const html = serializeCleanHtml();
-    const markdown = domToMarkdown(editable, embeds);
+    const markdown = domToMarkdown(editable, []);
     const plainText = (editable.innerText || '').trim();
     return {
       html,
