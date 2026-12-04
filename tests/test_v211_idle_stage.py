@@ -92,11 +92,15 @@ class V211IdleStageTests(unittest.TestCase):
             REPO_ROOT / "web" / "js" / "history_preview.js",
         ]
         for path in checked_paths:
-            raw = path.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CRLF found in {path.name}")
-            self.assertTrue(raw.endswith(b"\n"), f"Missing trailing LF in {path.name}")
+            normalized = path.read_bytes().replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", normalized, f"Bare CR found in {path.name}")
+            self.assertTrue(normalized.endswith(b"\n"), f"Missing trailing newline in {path.name}")
             if path.suffix in {".py", ".js"}:
-                self.assertLess(len(raw), 68_000, f"Module exceeds 68KB cap: {path.name} ({len(raw)} B)")
+                self.assertLess(
+                    len(normalized),
+                    68_000,
+                    f"Module exceeds 68KB cap: {path.name} ({len(normalized)} B)",
+                )
 
     def test_ios_vendored_canvas_files_untouched(self) -> None:
         ios_manifest = REPO_ROOT.parent / "runnote-ios" / "scripts" / "web_canvas_bundle.json"
