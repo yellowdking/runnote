@@ -14,6 +14,9 @@ const MAX_HISTORY = 60;
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 4.0;
 const GRID_STEP = 24;
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif';
+const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 export const MORANDI_PALETTE = [
   { id: 'ink', name: '墨玉', light: '#2B3530', dark: '#E7EFEA' },
@@ -83,7 +86,7 @@ function injectStyles() {
   -webkit-user-select: none;
   background: var(--bg-surface, #FCFBF8);
   border-radius: var(--radius-canvas, 18px);
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   color: var(--text-primary, #232B27);
   touch-action: none;
 }
@@ -131,7 +134,7 @@ function injectStyles() {
   resize: none;
   overflow: hidden;
   line-height: 1.45;
-  font-family: var(--font-sans, 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', sans-serif);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1085,7 +1088,7 @@ function drawShape(ctx2d, shape, theme, ghostAlpha = 1) {
   } else if (shape.kind === 'text') {
     const fontSize = shape.fontSize || 16;
     const lineHeight = fontSize * 1.45;
-    ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
     ctx2d.textBaseline = 'top';
     ctx2d.fillStyle = color;
     const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(60, shape.w || 240));
@@ -1192,7 +1195,8 @@ export function createEditor(container, note, ctx = {}) {
   let smoothPressure = 1;
   let moveSnapshots = null; // Map of id -> original geometry
   let resizeInfo = null; // { shapeId, handle, orig }
-  let activeTextEditor = null; // { el, shape, isNew }
+  let activeTextEditor = null; // { el, shape, isNew, prevText, blurTimer }
+  let destroyed = false;
 
   // Undo / Redo history
   const history = [];
@@ -1350,8 +1354,8 @@ export function createEditor(container, note, ctx = {}) {
 
   toolbar.appendChild(sep());
   toolbar.appendChild(makeToolBtn('ocr', ICONS.scan, '识字'));
-  toolbar.appendChild(makeToolBtn('undo', ICONS.undo, '撤销 (Ctrl+Z)'));
-  toolbar.appendChild(makeToolBtn('redo', ICONS.redo, '重做 (Ctrl+Y)'));
+  toolbar.appendChild(makeToolBtn('undo', ICONS.undo, IS_MAC ? '撤销 (⌘Z)' : '撤销 (Ctrl+Z)'));
+  toolbar.appendChild(makeToolBtn('redo', ICONS.redo, IS_MAC ? '重做 (⇧⌘Z)' : '重做 (Ctrl+Y)'));
   toolbar.appendChild(makeToolBtn('clear', ICONS.trash, '清空画布', 'is-danger'));
 
   // Style popover contents
@@ -1382,7 +1386,7 @@ export function createEditor(container, note, ctx = {}) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'rn-sketch-width-btn';
-    btn.title = `${w.label} (${w.value}px)`;
+    btn.title = w.label;
     btn.dataset.width = String(w.value);
     const dot = document.createElement('span');
     dot.className = 'rn-sketch-width-dot';
@@ -1564,7 +1568,9 @@ export function createEditor(container, note, ctx = {}) {
       if (!sketchOcrPng) {
         sketchOcrPng = await renderToPng(3840, false, true);
       }
+      if (destroyed) return;
       const res = await ctx.api.ocr_recognize_data_url(sketchOcrPng, note.id, sketchOcrFmt === 'text', sketchOcrFmt);
+      if (destroyed) return;
       if (!res?.ok) {
         titleEl.textContent = '识别失败';
         textEl.value = res?.error || '识别失败';
@@ -1847,28 +1853,65 @@ export function createEditor(container, note, ctx = {}) {
       ta.style.height = `${Math.max(30, ta.scrollHeight)}px`;
     };
 
-    ta.addEventListener('input', autoGrow);
+    const emitLiveDraft = () => {
+      if (destroyed || !activeTextEditor || activeTextEditor.el !== ta) return;
+      activeTextEditor.dirty = true;
+      ctx.onChange?.(getContent());
+    };
+
+    ta.addEventListener('input', (e) => {
+      autoGrow();
+      if (!e.isComposing) emitLiveDraft();
+    });
+    ta.addEventListener('compositionend', () => {
+      autoGrow();
+      emitLiveDraft();
+    });
     ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 's' || k === 'l' || k === 'k' || k === ',' || k === 'n') {
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         cancelTextEditor();
-      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        return;
+      }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        commitTextEditor();
+        e.stopPropagation();
+        commitTextEditor(true);
+        return;
       }
       e.stopPropagation();
     });
     ta.addEventListener('blur', () => {
-      // Defer slightly to avoid racing with Escape cancel
-      setTimeout(() => {
+      if (!activeTextEditor || activeTextEditor.el !== ta) return;
+      activeTextEditor.blurPending = true;
+      activeTextEditor.blurTimer = setTimeout(() => {
         if (activeTextEditor && activeTextEditor.el === ta) {
-          commitTextEditor();
+          commitTextEditor(true);
         }
       }, 0);
     });
 
     root.appendChild(ta);
-    activeTextEditor = { el: ta, shape, isNew };
+    activeTextEditor = {
+      el: ta,
+      shape,
+      isNew,
+      prevText: shape.text || '',
+      dirty: false,
+      blurPending: false,
+      blurTimer: 0,
+    };
     autoGrow();
     ta.focus();
     ta.select();
@@ -1879,7 +1922,7 @@ export function createEditor(container, note, ctx = {}) {
     const fontSize = shape.fontSize || 16;
     const lineHeight = fontSize * 1.45;
     ctx2d.save();
-    ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+    ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
     const lines = wrapTextLines(ctx2d, shape.text || '', Math.max(120, shape.w || 220));
     let maxW = 48;
     for (const line of lines) {
@@ -1892,9 +1935,10 @@ export function createEditor(container, note, ctx = {}) {
     };
   }
 
-  function commitTextEditor() {
+  function commitTextEditor(emitChange = true) {
     if (!activeTextEditor) return;
-    const { el, shape, isNew } = activeTextEditor;
+    const { el, shape, isNew, prevText, blurTimer } = activeTextEditor;
+    if (blurTimer) clearTimeout(blurTimer);
     activeTextEditor = null;
     const text = el.value.trimEnd();
     el.remove();
@@ -1903,12 +1947,15 @@ export function createEditor(container, note, ctx = {}) {
       if (!isNew) {
         state.shapes = state.shapes.filter((s) => s.id !== shape.id);
         selectedIds.delete(shape.id);
-        pushHistory(true);
+        pushHistory(emitChange);
+      } else if (emitChange) {
+        ctx.onChange?.(getContent());
       }
       scheduleRender();
       return;
     }
 
+    const changed = isNew || text !== prevText;
     shape.text = text;
     const measured = measureTextBoxBounds(shape);
     shape.w = measured.w;
@@ -1918,15 +1965,22 @@ export function createEditor(container, note, ctx = {}) {
       selectedIds.clear();
       selectedIds.add(shape.id);
     }
-    pushHistory(true);
+    if (changed) {
+      pushHistory(emitChange);
+    }
     scheduleRender();
   }
 
   function cancelTextEditor() {
     if (!activeTextEditor) return;
-    const { el } = activeTextEditor;
+    const { el, shape, isNew, prevText, dirty, blurTimer } = activeTextEditor;
+    if (blurTimer) clearTimeout(blurTimer);
     activeTextEditor = null;
+    if (!isNew) shape.text = prevText;
     el.remove();
+    if (dirty && !destroyed) {
+      ctx.onChange?.(getContent());
+    }
     scheduleRender();
   }
 
@@ -1947,12 +2001,16 @@ export function createEditor(container, note, ctx = {}) {
       isPanning = true;
       root.dataset.panning = 'active';
       panStart = { sx, sy, vx: state.viewport.x, vy: state.viewport.y };
-      canvas.setPointerCapture(e.pointerId);
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {}
       return;
     }
     if (e.button !== 0) return;
 
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {}
     dragStartWorld = world;
     lastWorldPt = world;
 
@@ -2251,6 +2309,13 @@ export function createEditor(container, note, ctx = {}) {
   });
 
   function finishPointerInteraction(e) {
+    if (e && typeof e.pointerId === 'number') {
+      try {
+        if (!canvas.hasPointerCapture || canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {}
+    }
     if (isPanning) {
       isPanning = false;
       panStart = null;
@@ -2330,8 +2395,19 @@ export function createEditor(container, note, ctx = {}) {
     scheduleRender();
   }
 
+  const onWindowBlur = () => {
+    isSpaceDown = false;
+    eraserCursor.style.display = 'none';
+    if (isPanning || dragMode) {
+      finishPointerInteraction(null);
+    } else {
+      root.dataset.panning = '';
+    }
+  };
+
   canvas.addEventListener('pointerup', finishPointerInteraction);
   canvas.addEventListener('pointercancel', finishPointerInteraction);
+  window.addEventListener('blur', onWindowBlur);
 
   // Double-click text shape to re-edit inline
   canvas.addEventListener('dblclick', (e) => {
@@ -2391,7 +2467,8 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   const onKeyDown = (e) => {
-    if (!container.isConnected) return;
+    if (!container.isConnected || destroyed) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (document.querySelector('#modal-root .modal-backdrop, .lightbox-backdrop')) return;
     if (isTypingOutside()) return;
 
@@ -2474,16 +2551,23 @@ export function createEditor(container, note, ctx = {}) {
 
   const resizeObserver = new ResizeObserver(() => resizeCanvas());
   resizeObserver.observe(root);
+  window.addEventListener('resize', resizeCanvas);
 
   function scheduleRender() {
-    if (rafId) return;
+    if (destroyed || rafId) return;
     rafId = requestAnimationFrame(() => {
       rafId = 0;
-      render();
+      if (!destroyed) render();
     });
   }
 
   function render() {
+    const curDpr = window.devicePixelRatio || 1;
+    if (curDpr !== dpr && viewWidth >= 2 && viewHeight >= 2) {
+      dpr = curDpr;
+      canvas.width = Math.round(viewWidth * dpr);
+      canvas.height = Math.round(viewHeight * dpr);
+    }
     ctx2d.save();
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -2606,7 +2690,7 @@ export function createEditor(container, note, ctx = {}) {
 
     if (frame.empty) {
       octx.fillStyle = tc.textMuted;
-      octx.font = '15px "Microsoft YaHei UI", "Segoe UI Variable", sans-serif';
+      octx.font = `15px ${CANVAS_FONT_SANS}`;
       octx.textAlign = 'center';
       octx.textBaseline = 'middle';
       octx.fillText('空白涂鸦画板', frame.x + frame.w / 2, frame.y + frame.h / 2);
@@ -2748,7 +2832,7 @@ export function createEditor(container, note, ctx = {}) {
         const fontSize = sh.fontSize || 16;
         const lh = fontSize * 1.45;
         ctx2d.save();
-        ctx2d.font = `500 ${fontSize}px "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif`;
+        ctx2d.font = `500 ${fontSize}px ${CANVAS_FONT_SANS}`;
         const lines = wrapTextLines(ctx2d, sh.text || '', Math.max(60, sh.w || 240));
         ctx2d.restore();
         const tspans = lines
@@ -2758,7 +2842,7 @@ export function createEditor(container, note, ctx = {}) {
           )
           .join('');
         parts.push(
-          `<text fill="${color}" font-size="${fontSize}" font-weight="500" font-family="Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif">${tspans}</text>`
+          `<text fill="${color}" font-size="${fontSize}" font-weight="500" font-family="${SVG_FONT_SANS}">${tspans}</text>`
         );
       }
     }
@@ -2770,6 +2854,29 @@ export function createEditor(container, note, ctx = {}) {
   /* ---------- Public Contract Methods ---------- */
 
   function getContent() {
+    if (activeTextEditor && activeTextEditor.blurPending) {
+      commitTextEditor(false);
+    }
+    let shapesOut = deepClone(state.shapes);
+    if (activeTextEditor) {
+      const { el, shape, isNew } = activeTextEditor;
+      const liveText = el.value.trimEnd();
+      if (!liveText.trim()) {
+        if (!isNew) {
+          shapesOut = shapesOut.filter((s) => s.id !== shape.id);
+        }
+      } else {
+        const draftShape = { ...deepClone(shape), text: liveText };
+        const measured = measureTextBoxBounds(draftShape);
+        draftShape.w = measured.w;
+        draftShape.h = measured.h;
+        if (isNew) {
+          shapesOut.push(draftShape);
+        } else {
+          shapesOut = shapesOut.map((s) => (s.id === shape.id ? draftShape : s));
+        }
+      }
+    }
     return {
       background: state.background,
       viewport: {
@@ -2778,7 +2885,7 @@ export function createEditor(container, note, ctx = {}) {
         zoom: round2(state.viewport.zoom),
       },
       strokes: deepClone(state.strokes),
-      shapes: deepClone(state.shapes),
+      shapes: shapesOut,
     };
   }
 
@@ -2800,9 +2907,12 @@ export function createEditor(container, note, ctx = {}) {
   }
 
   function destroy() {
-    commitTextEditor();
+    commitTextEditor(false);
+    destroyed = true;
     if (rafId) cancelAnimationFrame(rafId);
     resizeObserver.disconnect();
+    window.removeEventListener('resize', resizeCanvas);
+    window.removeEventListener('blur', onWindowBlur);
     document.removeEventListener('click', onDocClick);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
@@ -2819,7 +2929,9 @@ export function createEditor(container, note, ctx = {}) {
     state.viewport.zoom === 1 &&
     (state.strokes.length > 0 || state.shapes.length > 0)
   ) {
-    requestAnimationFrame(() => fitToContent());
+    requestAnimationFrame(() => {
+      if (!destroyed) fitToContent();
+    });
   }
 
   return {
