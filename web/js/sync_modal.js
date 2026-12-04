@@ -1,6 +1,6 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
-import { openPerspectiveCropModal } from './ocr_studio.js';
+import { openQuickCaptureModal, openRelayInlineModal } from './modals.js';
 import {
   bindHistoryContext,
   openNewNotebookModal,
@@ -67,7 +67,7 @@ export function bindSyncAppContext(ctx) {
 const RELAY_DEPLOY_CMD = `# 1. 初始化并输出中继链接（将 1.2.3.4 替换为服务器公网 IP）
 docker run --rm -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -v synctool_data:/data bbplin/synctool:latest init
 
-# 2. 后台常驻启动中转服务
+# 2. 后台常驻启动中继服务
 docker run -d --name synctool-relay --restart unless-stopped -p 54843:54843 -e SYNCTOOL_PUBLIC_HOST=1.2.3.4 -e SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true -v synctool_data:/data bbplin/synctool:latest`;
 
 async function copyToClipboard(txt, okMsg = '已复制') {
@@ -102,11 +102,10 @@ function renderRelayDeployGuideHtml(copyBtnId) {
   return `
     <div class="relay-deploy-guide">
       <div class="relay-deploy-head">
-        <span class="relay-deploy-title">自建中转部署命令（Docker，需放行 TCP 54843 端口）</span>
+        <span class="relay-deploy-title">自建部署命令</span>
         <button id="${escapeHtml(copyBtnId)}" class="btn btn-soft btn-sm relay-copy-btn" type="button">${icons.ui('copy', 12)}<span>复制命令</span></button>
       </div>
       <pre class="relay-deploy-code"><code>${escapeHtml(RELAY_DEPLOY_CMD)}</code></pre>
-      <div class="relay-deploy-hint">执行第 1 步后复制终端输出的 synctool://relay?... 链接粘贴至上方保存即可。</div>
     </div>
   `;
 }
@@ -160,12 +159,16 @@ async function openSyncModal(initialTab = '') {
   let lastReceivedItems = [];
   let activeSession = null;
   let pollTimer = null;
+  let pollSeq = 0;
+  let pollBusy = false;
   let pairSubMode = null;
 
   const isDoneState = (st) => st === 'completed' || st === 'paired' || st === 'sent' || st === 'received';
   const isSasState = (st) => st === 'sas_required' || st === 'awaiting_sas';
 
   const stopPoll = (cancelRemote = false) => {
+    pollSeq++;
+    pollBusy = false;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -226,66 +229,88 @@ async function openSyncModal(initialTab = '') {
 
   const startSessionPoll = (sessionId) => {
     stopPoll(false);
+    const mySeq = ++pollSeq;
     pollTimer = setInterval(async () => {
-      if (!activeSession || activeSession.sessionId !== sessionId) {
+      if (pollBusy) return;
+      if (
+        mySeq !== pollSeq ||
+        !activeSession ||
+        activeSession.sessionId !== sessionId ||
+        !backdrop.isConnected ||
+        !state?.status?.unlocked
+      ) {
         stopPoll(false);
         return;
       }
-      const res = await api.sync_pair_poll(sessionId);
-      if (!res.ok) return;
-      const prevState = activeSession.state;
-      const prevQr = activeSession.qrSvg;
-      const prevCode = activeSession.code;
-      const prevUri = activeSession.uri;
-      const prevSas = activeSession.sas;
-      const prevAttempts = activeSession.sasAttempts || 0;
-      activeSession.state = res.state || activeSession.state;
-      if (res.mode) activeSession.mode = res.mode;
-      if (res.uri) activeSession.uri = res.uri;
-      if (res.code) activeSession.code = res.code;
-      if (res.qrSvg) activeSession.qrSvg = res.qrSvg;
-      if (res.sas) activeSession.sas = res.sas;
-      if (res.role) activeSession.role = res.role;
-      if (typeof res.sasAttempts === 'number') activeSession.sasAttempts = res.sasAttempts;
-      if (res.peerLabel) activeSession.peerLabel = res.peerLabel;
-
-      if (isDoneState(res.state)) {
-        stopPoll(false);
-        const doneKind = activeSession.kind;
-        const isRecvResult = doneKind === 'oneshot_recv' || res.kind === 'recv' || res.state === 'received';
-        activeSession = null;
-        pairSubMode = null;
-        if (isRecvResult) {
-          lastReceivedItems = Array.isArray(res.imported) ? res.imported : [];
-          await handlePulledNotes(res);
-          await loadSyncData();
-        } else {
-          await loadSyncData();
-          notify(doneKind === 'oneshot' || res.state === 'sent' ? '已发送' : '配对成功', 'info');
-          if (res.state === 'paired') {
-            setTimeout(async () => {
-              if (document.body.contains(backdrop)) {
-                await loadSyncData();
-                renderSyncBody();
-              }
-            }, 3000);
-          }
+      pollBusy = true;
+      try {
+        const res = await api.sync_pair_poll(sessionId);
+        if (
+          mySeq !== pollSeq ||
+          !activeSession ||
+          activeSession.sessionId !== sessionId ||
+          !backdrop.isConnected ||
+          !state?.status?.unlocked
+        ) {
+          return;
         }
-        renderSyncBody();
-      } else if (res.state === 'failed' || res.state === 'cancelled') {
-        stopPoll(false);
-        if (res.error) notify(res.error, 'error');
-        activeSession = null;
-        renderSyncBody();
-      } else if (
-        activeSession.state !== prevState ||
-        activeSession.sas !== prevSas ||
-        (activeSession.sasAttempts || 0) !== prevAttempts ||
-        activeSession.qrSvg !== prevQr ||
-        activeSession.code !== prevCode ||
-        activeSession.uri !== prevUri
-      ) {
-        renderSyncBody();
+        if (!res.ok) return;
+        const prevState = activeSession.state;
+        const prevQr = activeSession.qrSvg;
+        const prevCode = activeSession.code;
+        const prevUri = activeSession.uri;
+        const prevSas = activeSession.sas;
+        const prevAttempts = activeSession.sasAttempts || 0;
+        activeSession.state = res.state || activeSession.state;
+        if (res.mode) activeSession.mode = res.mode;
+        if (res.uri) activeSession.uri = res.uri;
+        if (res.code) activeSession.code = res.code;
+        if (res.qrSvg) activeSession.qrSvg = res.qrSvg;
+        if (res.sas) activeSession.sas = res.sas;
+        if (res.role) activeSession.role = res.role;
+        if (typeof res.sasAttempts === 'number') activeSession.sasAttempts = res.sasAttempts;
+        if (res.peerLabel) activeSession.peerLabel = res.peerLabel;
+
+        if (isDoneState(res.state)) {
+          stopPoll(false);
+          const doneKind = activeSession.kind;
+          const isRecvResult = doneKind === 'oneshot_recv' || res.kind === 'recv' || res.state === 'received';
+          activeSession = null;
+          pairSubMode = null;
+          if (isRecvResult) {
+            lastReceivedItems = Array.isArray(res.imported) ? res.imported : [];
+            await handlePulledNotes(res);
+            await loadSyncData();
+          } else {
+            await loadSyncData();
+            notify(doneKind === 'oneshot' || res.state === 'sent' ? '已发送' : '配对成功', 'info');
+            if (res.state === 'paired') {
+              setTimeout(async () => {
+                if (document.body.contains(backdrop) && state?.status?.unlocked) {
+                  await loadSyncData();
+                  renderSyncBody();
+                }
+              }, 3000);
+            }
+          }
+          if (backdrop.isConnected) renderSyncBody();
+        } else if (res.state === 'failed' || res.state === 'cancelled') {
+          stopPoll(false);
+          if (res.error) notify(res.error, 'error');
+          activeSession = null;
+          if (backdrop.isConnected) renderSyncBody();
+        } else if (
+          activeSession.state !== prevState ||
+          activeSession.sas !== prevSas ||
+          (activeSession.sasAttempts || 0) !== prevAttempts ||
+          activeSession.qrSvg !== prevQr ||
+          activeSession.code !== prevCode ||
+          activeSession.uri !== prevUri
+        ) {
+          renderSyncBody();
+        }
+      } finally {
+        pollBusy = false;
       }
     }, 1000);
   };
@@ -393,7 +418,7 @@ async function openSyncModal(initialTab = '') {
     const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
     const recvTabLabel = inboxItems.length > 0 ? `接收 (${inboxItems.length})` : '接收';
 
-    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot ${dotCls}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div><div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" maxlength="64" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-label" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存</button></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : ''}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
+    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot ${dotCls}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div><div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" maxlength="64" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-label" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存</button></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : ''}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
     $('sync-device-label')?.addEventListener('input', (e) => {
       deviceLabelDraft = e.target.value;
@@ -418,6 +443,7 @@ async function openSyncModal(initialTab = '') {
 
     $('btn-sync-save-label')?.addEventListener('click', saveDeviceLabelOnly);
     $('sync-device-label')?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         saveDeviceLabelOnly();
@@ -455,10 +481,10 @@ async function openSyncModal(initialTab = '') {
       deviceLabelDraft = label;
       const uri = $('sync-relay-uri')?.value.trim() || '';
       if (!uri) {
-        return notify('请粘贴 synctool://relay 中继链接', 'warn');
+        return notify('请粘贴中继链接', 'warn');
       }
       if (!/synctool:\/\/relay/i.test(uri)) {
-        return notify('中继链接需包含 synctool://relay', 'warn');
+        return notify('中继链接无效', 'warn');
       }
       const res = await api.sync_configure_relay(uri, label);
       if (!res.ok) return notify(res.error || '配置失败', 'error');
@@ -488,6 +514,7 @@ async function openSyncModal(initialTab = '') {
       pingOk = null;
       renderSyncBody();
       const res = await api.sync_ping();
+      if (!backdrop.isConnected) return;
       if (res.ok) {
         pingOk = true;
         pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
@@ -500,17 +527,20 @@ async function openSyncModal(initialTab = '') {
 
     $('btn-sync-send-dev')?.addEventListener('click', async () => {
       if (!state.activeNote) return;
+      const targetNoteId = state.activeNote.id;
       const devId = $('sync-target-dev')?.value;
       if (!devId) return notify('请选择目标设备', 'warn');
-      await flushPendingSave();
-      const targetNoteId = state.activeNote.id;
+      if (!(await flushPendingSave())) return;
+      if (!state.status?.unlocked || !backdrop.isConnected) return;
       const res = await api.sync_send_note(devId, targetNoteId);
       if (res.ok) {
         await refreshNoteList();
         if (state.activeNote?.id === targetNoteId) {
           const fresh = await api.get_note(targetNoteId);
-          if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
-          renderNoteMetaBar();
+          if (fresh.ok && fresh.note && state.activeNote?.id === targetNoteId) {
+            state.activeNote.syncMeta = fresh.note.syncMeta;
+            renderNoteMetaBar();
+          }
         }
         notify('已发送', 'info');
       } else {
@@ -558,9 +588,12 @@ async function openSyncModal(initialTab = '') {
 
     const launchOneshotSend = async (sendMode) => {
       if (!state.activeNote) return;
-      await flushPendingSave();
+      const targetNoteId = state.activeNote.id;
+      if (!(await flushPendingSave())) return;
+      if (!state.status?.unlocked || !backdrop.isConnected) return;
       stopPoll(true);
-      const res = await api.sync_send_oneshot(state.activeNote.id, sendMode);
+      const res = await api.sync_send_oneshot(targetNoteId, sendMode);
+      if (!backdrop.isConnected) return;
       if (!res.ok) return notify(res.error || '生成失败', 'error');
       activeSession = {
         sessionId: res.sessionId,
@@ -740,6 +773,7 @@ async function openSyncModal(initialTab = '') {
 
     $('sync-sas-confirm')?.addEventListener('click', submitInitiatorSas);
     $('sync-sas-input')?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         submitInitiatorSas();
@@ -748,180 +782,25 @@ async function openSyncModal(initialTab = '') {
   };
 
   await loadSyncData(true);
+  if (!backdrop.isConnected || !state?.status?.unlocked) return;
   if (!activeTab) {
     activeTab = inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';
   }
   renderSyncBody();
 }
 
-function openQuickCaptureModal() {
-  if (!state.status?.unlocked) {
-    state.pendingQuickCapture = true;
-    setTimeout(() => ($('ul-pwd') || $('wl-pwd'))?.focus(), 40);
-    return;
-  }
-  closePopovers();
-  closeModals();
-
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal-card quick-capture-card">
-      <div class="modal-header">
-        <div style="display:flex;align-items:center;gap:7px;">
-          ${icons.ui('zap', 16)}
-          <h2 class="modal-title">速记</h2>
-          <span id="qc-ocr-pill" class="qc-status-pill hidden">识别中…</span>
-          <button id="qc-crop-btn" class="ocr-rectify-pill hidden" type="button">区域矫正</button>
-        </div>
-        <button class="icon-btn" id="qc-close">${icons.ui('close', 16)}</button>
-      </div>
-      <div class="modal-body" style="gap:12px;">
-        <textarea id="qc-text" class="quick-capture-textarea" placeholder="记下此刻灵感，或粘贴截图…"></textarea>
-        <input id="qc-tags" class="run-input" style="height:36px;" type="text" placeholder="#标签（可选，空格分隔）" autocomplete="off" />
-        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">
-          <button id="qc-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
-          <button id="qc-save" class="btn btn-primary btn-sm" type="button">保存 (${IS_MAC ? '⌘Enter' : 'Ctrl+Enter'})</button>
-        </div>
-      </div>
-    </div>
-  `;
-  els.modalRoot.appendChild(backdrop);
-
-  const textEl = $('qc-text');
-  const tagsEl = $('qc-tags');
-
-  const submitCapture = async () => {
-    const text = textEl.value.trim();
-    if (!text) return notify('请输入内容', 'warn');
-    const tags = tagsEl.value
-      .split(/[\s,，]+/)
-      .map((t) => t.replace(/^#/, '').trim())
-      .filter(Boolean);
-    const res = await api.quick_capture(text, tags);
-    if (!res.ok) {
-      if (res.code === 'LOCKED') {
-        state.pendingQuickCapture = true;
-        closeModals();
-        renderUnlockScreen();
-      } else {
-        notify(res.error || '保存失败', 'error');
-      }
-      return;
-    }
-    closeModals();
-    await refreshNoteList();
-    notify('已保存', 'info');
-  };
-
-  $('qc-close').addEventListener('click', closeModals);
-  $('qc-cancel').addEventListener('click', closeModals);
-  $('qc-save').addEventListener('click', submitCapture);
-  textEl.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      submitCapture();
-    }
-  });
-  let lastPastedImg = null;
-  const cropBtn = $('qc-crop-btn');
-  cropBtn?.addEventListener('click', () => {
-    if (!lastPastedImg?.dataUrl) return;
-    openPerspectiveCropModal({
-      dataUrl: lastPastedImg.dataUrl,
-      canReplaceAsset: false,
-      onNotify: notify,
-      onConfirm: async ({ dataUrl: warpedUrl }) => {
-        const ocrPill = $('qc-ocr-pill');
-        ocrPill?.classList.remove('hidden');
-        try {
-          const res = await api.ocr_recognize_data_url(warpedUrl, null, false, 'text');
-          if (res.ok && res.text) {
-            const s = lastPastedImg.start;
-            const e = lastPastedImg.end;
-            if (typeof s === 'number' && typeof e === 'number' && textEl.value.slice(s, e) === lastPastedImg.inserted) {
-              textEl.value = textEl.value.slice(0, s) + res.text + textEl.value.slice(e);
-              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: s, end: s + res.text.length, inserted: res.text };
-              textEl.selectionStart = textEl.selectionEnd = lastPastedImg.end;
-            } else {
-              const cur = textEl.selectionStart ?? textEl.value.length;
-              textEl.value = textEl.value.slice(0, cur) + res.text + textEl.value.slice(cur);
-              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: cur, end: cur + res.text.length, inserted: res.text };
-            }
-          } else {
-            notify(res.error || '未识别到文字', 'warn');
-          }
-        } finally {
-          ocrPill?.classList.add('hidden');
-        }
-      },
-    });
-  });
-
-  textEl.addEventListener('paste', async (e) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (const item of items) {
-      const f = item.kind === 'file' ? item.getAsFile() : null;
-      const isPdf = Boolean(f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')));
-      if ((item.type && item.type.startsWith('image/')) || isPdf) {
-        e.preventDefault();
-        const file = f || item.getAsFile();
-        if (!file) return;
-        if (file.size > 15 * 1024 * 1024) {
-          notify('文件体积过大', 'error');
-          return;
-        }
-        const ocrPill = $('qc-ocr-pill');
-        ocrPill?.classList.remove('hidden');
-        try {
-          const dataUrl = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-          });
-          const res = await api.ocr_recognize_data_url(dataUrl, null, false, isPdf ? 'markdown' : 'text');
-          if (!isPdf) {
-            lastPastedImg = { dataUrl, start: null, end: null, inserted: '' };
-            cropBtn?.classList.remove('hidden');
-          }
-          if (res.ok && res.text) {
-            const start = textEl.selectionStart ?? textEl.value.length;
-            const end = textEl.selectionEnd ?? textEl.value.length;
-            textEl.value = textEl.value.slice(0, start) + res.text + textEl.value.slice(end);
-            textEl.selectionStart = textEl.selectionEnd = start + res.text.length;
-            if (!isPdf) {
-              lastPastedImg = { dataUrl, start, end: start + res.text.length, inserted: res.text };
-            }
-          } else {
-            notify(res.error || '未识别到文字', 'warn');
-          }
-        } catch {
-          notify('识别失败', 'error');
-        } finally {
-          ocrPill?.classList.add('hidden');
-        }
-        return;
-      }
-    }
-  });
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) closeModals();
-  });
-
-  setTimeout(() => textEl.focus(), 40);
-}
-
 window.__runnoteOpenQuickCapture = () => {
+  if (!state) return;
   openQuickCaptureModal();
 };
 
 window.__runnoteLock = () => {
+  if (!state) return;
   triggerLock();
 };
 
 window.__runnoteFlushSave = () => {
+  if (!state) return Promise.resolve(true);
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
@@ -931,6 +810,7 @@ window.__runnoteFlushSave = () => {
 };
 
 function updateInboxBadge(count) {
+  if (!state || !els) return;
   const n = Math.max(0, Number(count || 0));
   state.inboxCount = n;
   if (!els.syncInboxBadge) return;
@@ -1015,52 +895,6 @@ function hideShareDock() {
   els.shareDock.classList.add('hidden');
 }
 
-function openRelayInlineModal(noteTitle, onSaved) {
-  closeModals();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal-card" style="max-width:540px;">
-      <div class="modal-header">
-        <h2 class="modal-title">配置自定义中继</h2>
-        <button class="icon-btn" id="rly-close">${icons.ui('close', 16)}</button>
-      </div>
-      <div class="modal-body" style="gap:12px;">
-        <span class="pending-note-pill">${icons.ui('send', 13)}<span>待发送：${escapeHtml(noteTitle || '无标题')}</span></span>
-        <input id="rly-label" class="run-input" type="text" placeholder="本机名称" value="${escapeHtml(DEFAULT_DEVICE_LABEL)}" autocomplete="off" />
-        <input id="rly-uri" class="run-input" type="text" placeholder="粘贴 synctool://relay?... 中继链接" autocomplete="off" />
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button id="rly-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
-          <button id="rly-save" class="btn btn-primary btn-sm" type="button">保存并继续</button>
-        </div>
-        ${renderRelayDeployGuideHtml('btn-rly-copy-cmd')}
-      </div>
-    </div>
-  `;
-  els.modalRoot.appendChild(backdrop);
-
-  $('rly-close').addEventListener('click', closeModals);
-  $('rly-cancel').addEventListener('click', closeModals);
-  $('btn-rly-copy-cmd')?.addEventListener('click', () => {
-    copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
-  });
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) closeModals();
-  });
-  $('rly-save').addEventListener('click', async () => {
-    const uri = $('rly-uri')?.value.trim() || '';
-    const label = $('rly-label')?.value.trim() || DEFAULT_DEVICE_LABEL;
-    if (!uri) return notify('请粘贴 synctool://relay 中继链接', 'warn');
-    if (!/synctool:\/\/relay/i.test(uri)) return notify('中继链接需包含 synctool://relay', 'warn');
-    const res = await api.sync_configure_relay(uri, label);
-    if (!res.ok) return notify(res.error || '配置失败', 'error');
-    closeModals();
-    await refreshPairedDevicesCache();
-    if (onSaved) onSaved();
-  });
-  setTimeout(() => $('rly-uri')?.focus(), 40);
-}
-
 async function openMatchAndShareModal(noteId, noteTitle) {
   closePopovers();
   closeModals();
@@ -1068,12 +902,16 @@ async function openMatchAndShareModal(noteId, noteTitle) {
   let mode = 'qr';
   let session = null;
   let pollTimer = null;
+  let pollSeq = 0;
+  let pollBusy = false;
 
   const isDone = (st) => st === 'completed' || st === 'sent';
   const isSending = (st) => st === 'sending' || st === 'paired_sending';
   const isSas = (st) => st === 'sas_required' || st === 'awaiting_sas';
 
   const stopPoll = (cancelRemote = false) => {
+    pollSeq++;
+    pollBusy = false;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -1187,6 +1025,7 @@ async function openMatchAndShareModal(noteId, noteTitle) {
 
     $('ms-sas-ok')?.addEventListener('click', submitMsSas);
     $('ms-sas-input')?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         submitMsSas();
@@ -1196,44 +1035,68 @@ async function openMatchAndShareModal(noteId, noteTitle) {
 
   const startPoll = (sid) => {
     stopPoll(false);
+    const mySeq = ++pollSeq;
     pollTimer = setInterval(async () => {
-      if (!session || session.sessionId !== sid) {
+      if (pollBusy) return;
+      if (
+        mySeq !== pollSeq ||
+        !session ||
+        session.sessionId !== sid ||
+        !backdrop.isConnected ||
+        !state?.status?.unlocked
+      ) {
         stopPoll(false);
         return;
       }
-      const res = await api.sync_pair_poll(sid);
-      if (!res?.ok) return;
-      const changed =
-        res.state !== session.state ||
-        (typeof res.sasAttempts === 'number' && res.sasAttempts !== (session.sasAttempts || 0)) ||
-        (res.uri && res.uri !== session.uri) ||
-        (res.qrSvg && res.qrSvg !== session.qrSvg) ||
-        (res.code && res.code !== session.code) ||
-        (res.sas && res.sas !== session.sas);
-      session.state = res.state || session.state;
-      if (typeof res.sasAttempts === 'number') session.sasAttempts = res.sasAttempts;
-      if (res.uri) session.uri = res.uri;
-      if (res.code) session.code = res.code;
-      if (res.qrSvg) session.qrSvg = res.qrSvg;
-      if (res.sas) session.sas = res.sas;
-
-      if (isDone(res.state)) {
-        stopPoll(false);
-        closeModals();
-        await refreshPairedDevicesCache();
-        await refreshNoteList();
-        if (state.activeNote?.id === noteId) {
-          const fresh = await api.get_note(noteId);
-          if (fresh.ok && fresh.note) state.activeNote.syncMeta = fresh.note.syncMeta;
-          renderNoteMetaBar();
+      pollBusy = true;
+      try {
+        const res = await api.sync_pair_poll(sid);
+        if (
+          mySeq !== pollSeq ||
+          !session ||
+          session.sessionId !== sid ||
+          !backdrop.isConnected ||
+          !state?.status?.unlocked
+        ) {
+          return;
         }
-        notify('已匹配并发送', 'info');
-      } else if (res.state === 'failed' || res.state === 'cancelled') {
-        stopPoll(false);
-        if (res.error) notify(res.error, 'error');
-        closeModals();
-      } else if (changed) {
-        renderBody();
+        if (!res?.ok) return;
+        const changed =
+          res.state !== session.state ||
+          (typeof res.sasAttempts === 'number' && res.sasAttempts !== (session.sasAttempts || 0)) ||
+          (res.uri && res.uri !== session.uri) ||
+          (res.qrSvg && res.qrSvg !== session.qrSvg) ||
+          (res.code && res.code !== session.code) ||
+          (res.sas && res.sas !== session.sas);
+        session.state = res.state || session.state;
+        if (typeof res.sasAttempts === 'number') session.sasAttempts = res.sasAttempts;
+        if (res.uri) session.uri = res.uri;
+        if (res.code) session.code = res.code;
+        if (res.qrSvg) session.qrSvg = res.qrSvg;
+        if (res.sas) session.sas = res.sas;
+
+        if (isDone(res.state)) {
+          stopPoll(false);
+          closeModals();
+          await refreshPairedDevicesCache();
+          await refreshNoteList();
+          if (state.activeNote?.id === noteId) {
+            const fresh = await api.get_note(noteId);
+            if (fresh.ok && fresh.note && state.activeNote?.id === noteId) {
+              state.activeNote.syncMeta = fresh.note.syncMeta;
+              renderNoteMetaBar();
+            }
+          }
+          notify('已匹配并发送', 'info');
+        } else if (res.state === 'failed' || res.state === 'cancelled') {
+          stopPoll(false);
+          if (res.error) notify(res.error, 'error');
+          closeModals();
+        } else if (changed && backdrop.isConnected) {
+          renderBody();
+        }
+      } finally {
+        pollBusy = false;
       }
     }, 1000);
   };
@@ -1508,6 +1371,7 @@ function initSidebarDragAndShare() {
     if (document.hidden) cleanupDrag();
   });
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && drag) cleanupDrag();
   });
 
