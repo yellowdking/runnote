@@ -341,11 +341,11 @@ def ensure_synctool_binary(expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> Path | 
                 except Exception as exc:
                     print(f"[WARN] Could not verify SHA256SUMS.txt: {exc}")
 
-            tmp = target.with_name(f".{local_name}.tmp")
+            tmp = target.with_name(f".{local_name}.{os.getpid()}.tmp")
             tmp.write_bytes(raw)
             if sys.platform != "win32":
                 os.chmod(tmp, 0o755)
-            os.replace(tmp, target)
+            _replace_with_retry(tmp, target)
             if sys.platform != "win32":
                 os.chmod(target, 0o755)
             print(f"[OK] Cached {local_name} ({len(raw)} bytes) -> {target}")
@@ -358,6 +358,131 @@ def ensure_synctool_binary(expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> Path | 
             continue
 
     return None
+
+
+MACOS_ENTITLEMENTS: dict[str, bool] = {
+    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    "com.apple.security.cs.disable-library-validation": True,
+}
+
+
+def _replace_with_retry(src: Path, dst: Path, retries: int = 6) -> None:
+    """Replace `dst` with `src`, retrying transient Windows AV/Indexer sharing violations."""
+    last_err: OSError | None = None
+    try:
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(src, dst)
+                return
+            except OSError as exc:
+                last_err = exc
+                winerr = getattr(exc, "winerror", None)
+                if sys.platform == "win32" and (isinstance(exc, PermissionError) or winerr in (5, 32)):
+                    if attempt + 1 < retries:
+                        time.sleep(0.05 * (2**attempt))
+                        continue
+                raise
+        if last_err is not None:
+            raise last_err
+    finally:
+        if src.exists():
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def write_macos_entitlements(entitlements_path: Path) -> Path:
+    """Write minimal macOS hardened/ad-hoc entitlements required for Python ctypes/libffi & PyObjC."""
+    entitlements_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(entitlements_path, "wb") as f:
+        plistlib.dump(MACOS_ENTITLEMENTS, f)
+    return entitlements_path
+
+
+def sign_macos_app_bundle(app_bundle: Path, entitlements_path: Path) -> list[list[str]]:
+    """Sign `RunNote.app` strictly inside-out without deprecated `--deep` signing.
+
+    Order:
+    1. `.dylib` / `.so` / `synctool` / extensionless framework binaries (`Python.framework/Versions/*/Python`)
+    2. `*.framework` bundles (deepest first)
+    3. `Contents/MacOS/RunNote` (with minimal `libffi` entitlements)
+    4. `RunNote.app` (with minimal `libffi` entitlements) + `codesign --verify --deep --strict`
+    """
+    contents_dir = app_bundle / "Contents"
+    main_bin = contents_dir / "MacOS" / "RunNote"
+    executed: list[list[str]] = []
+
+    def _run_checked(cmd: list[str], *, check: bool = True) -> None:
+        executed.append(cmd)
+        subprocess.run(cmd, check=check)
+
+    _run_checked(["xattr", "-cr", str(app_bundle)], check=False)
+
+    leaf_machos: list[Path] = []
+    framework_dirs: list[Path] = []
+    seen_leafs: set[Path] = set()
+
+    for dirpath, dirnames, filenames in os.walk(contents_dir):
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            if dname.endswith(".framework"):
+                fw_path = cur_dir / dname
+                if not fw_path.is_symlink():
+                    framework_dirs.append(fw_path)
+
+        enclosing_fw_stem: str | None = None
+        for part in cur_dir.parts:
+            if part.endswith(".framework"):
+                enclosing_fw_stem = part[: -len(".framework")]
+
+        for fn in filenames:
+            p = cur_dir / fn
+            if p.is_symlink() or p == main_bin:
+                continue
+            is_shared_ext = fn.endswith(".dylib") or fn.endswith(".so")
+            is_synctool = fn == "synctool"
+            is_fw_binary = enclosing_fw_stem is not None and fn == enclosing_fw_stem and "." not in fn
+            if is_shared_ext or is_synctool or is_fw_binary:
+                if p not in seen_leafs:
+                    seen_leafs.add(p)
+                    leaf_machos.append(p)
+
+    leaf_machos.sort(key=lambda p: (-len(p.parts), str(p)))
+    framework_dirs.sort(key=lambda p: (-len(p.parts), str(p)))
+
+    for leaf in leaf_machos:
+        _run_checked(["codesign", "--force", "--sign", "-", str(leaf)])
+
+    for fw_dir in framework_dirs:
+        _run_checked(["codesign", "--force", "--sign", "-", str(fw_dir)])
+
+    if main_bin.is_file():
+        _run_checked(
+            [
+                "codesign",
+                "--force",
+                "--entitlements",
+                str(entitlements_path),
+                "--sign",
+                "-",
+                str(main_bin),
+            ]
+        )
+
+    _run_checked(
+        [
+            "codesign",
+            "--force",
+            "--entitlements",
+            str(entitlements_path),
+            "--sign",
+            "-",
+            str(app_bundle),
+        ]
+    )
+    _run_checked(["codesign", "--verify", "--deep", "--strict", str(app_bundle)])
+    return executed
 
 
 def patch_macos_info_plist(plist_path: Path, version: str) -> dict[str, Any]:
@@ -493,16 +618,9 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
 
     patch_macos_info_plist(app_bundle / "Contents" / "Info.plist", version)
 
-    # Strip extended attributes & apply mandatory ad-hoc signature for Apple Silicon / Gatekeeper
-    subprocess.run(["xattr", "-cr", str(app_bundle)], check=False)
-    for dirpath, _dirnames, filenames in os.walk(app_bundle / "Contents"):
-        for fn in filenames:
-            if fn == "synctool" or fn.endswith(".dylib") or fn.endswith(".so"):
-                p = Path(dirpath) / fn
-                if not p.is_symlink():
-                    subprocess.run(["codesign", "--force", "--sign", "-", str(p)], check=True)
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=True)
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_bundle)], check=True)
+    # Strip extended attributes & apply mandatory inside-out ad-hoc signature + libffi entitlements
+    entitlements_path = write_macos_entitlements(BUILD_DIR / "entitlements.macos.plist")
+    sign_macos_app_bundle(app_bundle, entitlements_path)
 
     # Package compressed UDZO .dmg with /Applications drag-install symlink
     dmg_root = BUILD_DIR / f"dmg-root-{arch_label}"
@@ -667,8 +785,10 @@ def build() -> int:
         return 1
 
     zip_path = DIST_DIR / "RunNote-windows-x64.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    tmp_zip = DIST_DIR / f".RunNote-windows-x64.{os.getpid()}.zip.tmp"
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(exe_path, arcname="RunNote.exe")
+    _replace_with_retry(tmp_zip, zip_path)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)
     print(f"\n[OK] Single-file portable build ready: {exe_path} ({size_mb:.2f} MiB)")
