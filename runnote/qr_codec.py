@@ -715,7 +715,7 @@ def unpack_state_zip(blob: bytes, dest_dir: Path) -> bool:
                 if info.is_dir():
                     continue
                 rel = Path(info.filename)
-                if rel.is_absolute() or ".." in rel.parts:
+                if rel.is_absolute() or ".." in rel.parts or rel.name.endswith((".tmp", ".lock")):
                     continue
                 target = (dest_dir / rel).resolve()
                 if dest_resolved not in target.parents and target != dest_resolved:
@@ -742,6 +742,8 @@ def pack_state_zip_bytes(ephemeral_dir: Path) -> bytes:
         for root, dirs, files in os.walk(ephemeral_dir):
             dirs[:] = [d for d in dirs if d != "tmp"]
             for fname in files:
+                if fname.endswith((".tmp", ".lock")):
+                    continue
                 fpath = Path(root) / fname
                 rel = fpath.relative_to(ephemeral_dir).as_posix()
                 zf.write(fpath, arcname=rel)
@@ -1174,3 +1176,148 @@ def pull_inbox_on_engine(engine: Any, app_id: str, item_id: str | None = None) -
         return {"ok": False, "error": "接收笔记失败"}
     finally:
         _secure_delete_dir(out_dir)
+
+
+def handle_session_message_on_engine(engine: Any, sess: Any, msg: dict[str, Any]) -> None:
+    import contextlib
+    import time
+
+    mtype = msg.get("type")
+    if mtype == "event":
+        ev_name = str(msg.get("event") or "")
+        if ev_name == "offer_ready":
+            pair_uri = str(msg.get("pair_uri") or "")
+            display_code = str(msg.get("display_code") or "")
+            qr_target = pair_uri or display_code
+            qr_svg = ""
+            if qr_target:
+                try:
+                    qr_svg = generate_qr_svg(qr_target)
+                except Exception:
+                    qr_svg = ""
+            with sess.lock:
+                sess.uri = pair_uri
+                sess.code = display_code
+                sess.qr_svg = qr_svg
+                sess.expires_at = int(msg.get("expires_at") or 0)
+                sess.state = "waiting"
+                sess.ready_event.set()
+        elif ev_name == "sas_ready":
+            with sess.lock:
+                sess.sas = str(msg.get("sas") or "")
+                if not sess.role:
+                    sess.role = "responder"
+                sess.state = "awaiting_sas"
+                sess.ready_event.set()
+        elif ev_name == "awaiting_sas":
+            role = str(msg.get("role") or "")
+            auto_ack = False
+            with sess.lock:
+                if msg.get("sas"):
+                    sess.sas = str(msg.get("sas") or "")
+                if role:
+                    sess.role = role
+                eff_role = sess.role
+                sess.state = "awaiting_sas"
+                if eff_role == "responder" and not sess.responder_acked:
+                    sess.responder_acked = True
+                    auto_ack = True
+                elif eff_role == "initiator":
+                    sess.sas_attempts += 1
+                sess.ready_event.set()
+            if auto_ack and sess.proc.poll() is None and sess.proc.stdin is not None and not sess.proc.stdin.closed:
+                with contextlib.suppress(OSError):
+                    sess.proc.stdin.write("y\n")
+                    sess.proc.stdin.flush()
+        elif ev_name == "transfer_progress":
+            with sess.lock:
+                sess.transfer_stage = str(msg.get("stage") or "transferring")
+                sess.bytes_done = int(msg.get("bytes_done") or 0)
+                sess.bytes_total = int(msg.get("bytes_total") or 0)
+                if sess.kind == "recv" and sess.state in ("waiting", "awaiting_sas"):
+                    sess.state = "receiving"
+                elif sess.kind == "oneshot" and sess.state in ("waiting", "awaiting_sas"):
+                    sess.state = "sending"
+    elif mtype == "result":
+        data = msg.get("data")
+        imported: list[dict[str, Any]] = []
+        if sess.kind == "recv" and isinstance(data, dict):
+            manifest = data.get("manifest")
+            minfo = engine._observe_verified_manifest(
+                manifest,
+                is_note_transfer=not bool(extract_manifest_peer_info(manifest)["isProfile"]),
+            )
+            if not minfo["isProfile"]:
+                try:
+                    imported = engine._import_pulled_parcel(manifest, data.get("files") or [])
+                except Exception as exc:
+                    with sess.lock:
+                        sess.state = "failed"
+                        sess.error = redact_secrets(str(exc)) or "导入笔记失败"
+                        sess.ready_event.set()
+                    return
+        elif sess.kind in ("pair_offer", "pair_accept") and isinstance(data, dict) and data.get("device_id"):
+            pts = int(data.get("paired_at") or int(time.time()))
+            engine._record_peer_activity(str(data["device_id"]), transfer_ts=pts, label_ts=pts)
+        with sess.lock:
+            sess.result = data
+            if sess.kind in ("pair_offer", "pair_accept"):
+                if isinstance(data, dict):
+                    sess.device = {
+                        "id": str(data.get("device_id") or ""),
+                        "label": str(data.get("label") or ""),
+                        "platform": str(data.get("platform") or ""),
+                        "createdAt": _ts_to_iso(data.get("paired_at")),
+                    }
+                if sess.kind == "pair_offer" and sess.pending_note_id:
+                    sess.state = "sending"
+                    sess.phase = "sending"
+                else:
+                    sess.state = "paired"
+            elif sess.kind == "oneshot":
+                sess.state = "sent"
+            elif sess.kind == "recv":
+                sess.state = "received"
+                sess.imported = imported
+            sess.ready_event.set()
+    elif mtype == "error":
+        err_obj = msg.get("error") if isinstance(msg.get("error"), dict) else None
+        with sess.lock:
+            if sess.state != "cancelled":
+                sess.state = "failed"
+                sess.error = _map_sync_error(err_obj, "操作失败")
+            sess.ready_event.set()
+
+
+def serialize_session_dict(sess: Any) -> dict[str, Any]:
+    with sess.lock:
+        payload: dict[str, Any] = {
+            "ok": sess.state != "failed",
+            "sessionId": sess.session_id,
+            "kind": sess.kind,
+            "mode": sess.mode,
+            "state": sess.state,
+            "phase": sess.phase,
+            "noteId": sess.pending_note_id,
+            "uri": sess.uri,
+            "code": sess.code,
+            "qrSvg": sess.qr_svg,
+            "expiresAt": sess.expires_at,
+            "sas": sess.sas,
+            "role": sess.role,
+            "sasAttempts": sess.sas_attempts,
+            "transferStage": sess.transfer_stage,
+            "bytesDone": sess.bytes_done,
+            "bytesTotal": sess.bytes_total,
+            "peerLabel": str((sess.device or {}).get("label") or ""),
+            "device": sess.device,
+            "imported": list(sess.imported),
+            "count": len(sess.imported),
+        }
+        if sess.sent_summary is not None:
+            payload["summary"] = sess.sent_summary
+        if sess.result is not None and sess.kind == "oneshot":
+            payload["result"] = sess.result
+        if sess.error:
+            payload["error"] = sess.error
+        return payload
