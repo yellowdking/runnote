@@ -363,6 +363,7 @@ def ensure_synctool_binary(expected_tag: str = SYNCTOOL_FALLBACK_TAG) -> Path | 
 MACOS_ENTITLEMENTS: dict[str, bool] = {
     "com.apple.security.cs.allow-unsigned-executable-memory": True,
     "com.apple.security.cs.disable-library-validation": True,
+    "com.apple.security.device.audio-input": True,
 }
 
 
@@ -505,6 +506,7 @@ def patch_macos_info_plist(plist_path: Path, version: str) -> dict[str, Any]:
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,
             "NSLocalNetworkUsageDescription": "用于局域网设备扫描与同步服务连接",
+            "NSMicrophoneUsageDescription": "用于录制语音笔记",
             "NSAppTransportSecurity": {
                 "NSAllowsArbitraryLoads": True,
             },
@@ -592,6 +594,8 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         "runnote.vault_codec",
         "--hidden-import",
         "runnote.ocr_client",
+        "--hidden-import",
+        "runnote.voice_client",
         "--hidden-import",
         "runnote.pdf_tools",
         str(entry_script),
@@ -766,6 +770,8 @@ def build() -> int:
         "runnote.vault_codec",
         "--hidden-import",
         "runnote.ocr_client",
+        "--hidden-import",
+        "runnote.voice_client",
         "--hidden-import",
         "runnote.pdf_tools",
         str(entry_script),

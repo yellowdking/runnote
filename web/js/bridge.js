@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.1.0',
+        appVersion: '3.2.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -488,6 +488,30 @@ function browserFallback(method, ...args) {
     case 'pdf_cancel_job':
     case 'pdf_close_session':
       return { ok: true };
+    case 'voice_get_config': {
+      const v = _fb.config.voice || { mode: 'builtin', host: '', port: 18630 };
+      const mode = v.mode === 'custom' ? 'custom' : 'builtin';
+      const host = String(v.host || '').trim();
+      const port = Number(v.port || 18630);
+      const configured = mode === 'builtin' ? true : Boolean(host);
+      const statusText = mode === 'builtin' ? '官方中继' : host ? '自定义中继' : '未配置自定义中继';
+      return { ok: true, mode, hasBuiltinVoice: true, host, port, configured, statusText };
+    }
+    case 'voice_save_config': {
+      const [host = '', port = 18630, rawMode = ''] = args;
+      const cleanHost = String(host || '').trim();
+      const cleanPort = Number(port) || 18630;
+      const effMode = rawMode ? (rawMode === 'custom' ? 'custom' : 'builtin') : (cleanHost ? 'custom' : 'builtin');
+      if (effMode === 'custom' && !cleanHost) return { ok: false, error: '请输入服务地址' };
+      _fb.config.voice = { mode: effMode, host: cleanHost, port: cleanPort };
+      return browserFallback('voice_get_config');
+    }
+    case 'voice_ping':
+      return { ok: true, latencyMs: 88, statusText: '已连通 88ms' };
+    case 'voice_transcribe_asset':
+      return { ok: false, error: '预览模式暂不支持语音转写' };
+    case 'voice_translate':
+      return { ok: false, error: '预览模式暂不支持在线翻译' };
     case 'replace_note_asset':
       return { ok: false, error: '预览模式暂不支持替换原图' };
     case 'reorder_note': {
@@ -661,6 +685,15 @@ export const api = {
   pdf_get_job_progress: (jobId) => callPy('pdf_get_job_progress', jobId),
   pdf_cancel_job: (jobId) => callPy('pdf_cancel_job', jobId),
   pdf_close_session: (sessionId) => callPy('pdf_close_session', sessionId),
+
+  /* ---------- 语音转文字与多语种翻译 ---------- */
+  voice_get_config: () => callPy('voice_get_config'),
+  voice_save_config: (host = '', port = 18630, mode = '') => callPy('voice_save_config', host, port, mode),
+  voice_ping: (host = '', port = 0, mode = '') => callPy('voice_ping', host, port, mode),
+  voice_transcribe_asset: (assetId, noteId = null, offsetMs = 0, lang = 'zh') =>
+    callPy('voice_transcribe_asset', assetId, noteId, offsetMs, lang),
+  voice_translate: (text, targetLang = 'en', sourceLang = 'auto') =>
+    callPy('voice_translate', text, targetLang, sourceLang),
 };
 
 export default api;
