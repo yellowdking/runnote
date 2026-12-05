@@ -13,6 +13,13 @@ import {
   parseImageAltMeta,
   stripTransientMediaDom,
 } from './text-media-table.js';
+import {
+  TRANSLATE_ICON_SVG,
+  VOICE_ICON_SVG,
+  mountVoiceClipController,
+  openTranslateModal,
+  openVoiceNotePickerModal,
+} from './voice-editor.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
@@ -195,8 +202,12 @@ function markdownToHtml(md = '') {
     } else if (/^---+$/.test(stripped)) {
       out.push('<hr />');
     } else {
+      const voiceBlockMatch = stripped.match(/^!\[[^\]]*\]\(voice:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
       const assetImgMatch = stripped.match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
-      if (assetImgMatch) {
+      if (voiceBlockMatch) {
+        const vid = escapeHtml(voiceBlockMatch[1]);
+        out.push(`<div class="rn-voice-block" contenteditable="false" data-voice-id="${vid}"></div>`);
+      } else if (assetImgMatch) {
         const parsedImg = parseImageAltMeta(assetImgMatch[1] || '图片');
         const altText = escapeHtml(parsedImg.alt);
         const assetId = assetImgMatch[2].toLowerCase();
@@ -292,6 +303,8 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('contenteditable');
       } else if (tag === 'div') {
         allowedAttrs.add('data-todo');
+        allowedAttrs.add('data-voice-id');
+        allowedAttrs.add('contenteditable');
       } else if (tag === 'li') {
         allowedAttrs.add('data-checked');
       } else if (tag === 'input') {
@@ -316,6 +329,10 @@ function sanitizeHtml(html = '') {
         } else if (name === 'data-asset-id') {
           if (!SAFE_ASSET_ID_RE.test(val.trim())) {
             node.removeAttribute('data-asset-id');
+          }
+        } else if (name === 'data-voice-id') {
+          if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
+            node.removeAttribute('data-voice-id');
           }
         } else if (name === 'data-width') {
           const w = Number(val);
@@ -347,6 +364,12 @@ function sanitizeHtml(html = '') {
       if (tag === 'figure' && (node.classList.contains('text-image-wrap') || node.classList.contains('rn-image-block'))) {
         node.classList.add('text-image-wrap');
         node.setAttribute('contenteditable', 'false');
+      }
+      if (tag === 'div' && node.getAttribute('data-voice-id')) {
+        node.classList.add('rn-voice-block');
+        node.setAttribute('contenteditable', 'false');
+        node.innerHTML = '';
+        continue;
       }
       if (tag === 'img' && !node.getAttribute('src') && !node.getAttribute('data-asset-id')) {
         node.remove();
@@ -445,6 +468,8 @@ function domToMarkdown(rootEl, embeds = []) {
           lines.push(tblLines.join('\n'));
         }
       }
+    } else if (child.classList.contains('rn-voice-block') && child.dataset.voiceId) {
+      lines.push(`![语音](voice://${child.dataset.voiceId})`);
     } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
       const rawAlt = child.querySelector('img')?.getAttribute('alt') || '图片';
@@ -511,6 +536,8 @@ export function createEditor(container, note, ctx) {
   const rawContent = note.content || {};
   const { valid: normalizedEmbeds, legacyAssetIds } = normalizeDiagramEmbeds(rawContent.embeds);
   let embeds = normalizedEmbeds;
+  let voiceClips = Array.isArray(rawContent.voiceClips) ? structuredClone(rawContent.voiceClips) : [];
+  const voiceBlockControllers = new Map();
 
   // 撤销栈（仅存剥离 Base64 后的轻量 cleanHtml，避免内存暴涨与撤销裂图）
   const history = [];
@@ -563,8 +590,10 @@ export function createEditor(container, note, ctx) {
       </div>
       <div class="text-toolbar-group">
         <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
+        <button class="text-tool-btn" data-cmd="insert-voice" title="插入语音">${VOICE_ICON_SVG}<span>语音</span></button>
         <button class="text-tool-btn accent" data-cmd="embed" title="插入图示">${icons.ui('link', 14)}<span>插入图示</span></button>
         <button class="text-tool-btn" data-cmd="ocr-file" title="识图">${icons.ui('scan', 14)}<span>识图</span></button>
+        <button class="text-tool-btn" data-cmd="translate" title="翻译">${TRANSLATE_ICON_SVG}<span>翻译</span></button>
       </div>
     </div>
     <span class="text-wordcount" id="te-wordcount">0 字</span>
@@ -615,6 +644,7 @@ export function createEditor(container, note, ctx) {
     <button class="text-tool-btn" data-cmd="inlineCode" title="行内代码">${icons.ui('code', 13)}</button>
     <button class="text-tool-btn" data-cmd="h2" title="标题">H2</button>
     <button class="text-tool-btn" data-cmd="todo" title="待办">${icons.ui('checklist', 13)}</button>
+    <button class="text-tool-btn" data-cmd="translate" title="翻译">翻译</button>
   `;
   wrap.appendChild(selPill);
 
@@ -795,6 +825,7 @@ export function createEditor(container, note, ctx) {
       ${zoneTabsHtml}
       <textarea class="ocr-result-textarea" data-ocr-text placeholder="识别中…"></textarea>
       <div class="ocr-result-footer">
+        <button type="button" class="btn btn-soft btn-sm" data-ocr-act="translate">翻译</button>
         <button type="button" class="btn btn-soft btn-sm" data-ocr-act="copy">复制</button>
         <button type="button" class="btn btn-primary btn-sm" data-ocr-act="insert">${targetFigure ? '插入下方' : '插入'}</button>
       </div>
@@ -902,6 +933,26 @@ export function createEditor(container, note, ctx) {
       const val = (ta?.value || '').trim();
       if (act === 'close') {
         closeOcrCard();
+      } else if (act === 'translate') {
+        if (!val) return;
+        openTranslateModal({
+          sourceText: val,
+          hasSelection: true,
+          onReplaceSelection: (trVal) => {
+            ta.value = trVal;
+            if (Object.prototype.hasOwnProperty.call(cache, cacheKey())) cache[cacheKey()] = trVal;
+          },
+          onInsertBelow: (trVal) => {
+            if (targetFigure && editable.contains(targetFigure)) {
+              insertPlainTextParagraphsAfter(targetFigure, trVal);
+            } else {
+              insertPlainTextAtCursor(trVal);
+            }
+            closeOcrCard();
+            ctx.onNotify?.('已插入译文', 'info');
+          },
+          onNotify: ctx.onNotify,
+        });
       } else if (act === 'copy') {
         if (!val) return;
         try {
@@ -1059,7 +1110,9 @@ export function createEditor(container, note, ctx) {
   const wordCountEl = toolbar.querySelector('#te-wordcount');
 
   function updateWordCount() {
-    const text = (editable.innerText || '').replace(/\s+/g, '');
+    const clone = editable.cloneNode(true);
+    clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
+    const text = (clone.innerText || '').replace(/\s+/g, '');
     wordCountEl.textContent = `${text.length} 字`;
   }
 
@@ -1082,15 +1135,25 @@ export function createEditor(container, note, ctx) {
     return clone.innerHTML;
   }
 
+  function getActiveVoiceClips() {
+    const activeIds = new Set(
+      [...editable.querySelectorAll('.rn-voice-block[data-voice-id]')].map((el) => el.dataset.voiceId)
+    );
+    return voiceClips.filter((c) => c && activeIds.has(c.id));
+  }
+
   function getContent() {
     const html = serializeCleanHtml();
     const markdown = domToMarkdown(editable, []);
-    const plainText = (editable.innerText || '').trim();
+    const clone = editable.cloneNode(true);
+    clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
+    const plainText = (clone.innerText || '').trim();
     return {
       html,
       body: plainText,
       markdown,
       embeds: structuredClone(embeds),
+      voiceClips: structuredClone(getActiveVoiceClips()),
     };
   }
 
@@ -1100,7 +1163,7 @@ export function createEditor(container, note, ctx) {
       historyDebounceTimer = null;
     }
     if (suppressHistory) return;
-    const snap = JSON.stringify({ html: serializeCleanHtml(), embeds });
+    const snap = JSON.stringify({ html: serializeCleanHtml(), embeds, voiceClips: getActiveVoiceClips() });
     if (history[historyIdx] === snap) return;
     history.splice(historyIdx + 1);
     history.push(snap);
@@ -1130,6 +1193,7 @@ export function createEditor(container, note, ctx) {
   /** 恢复 DOM 中带有 data-asset-id 的本地图片 */
   async function hydrateImages() {
     decorateFigureControls(editable);
+    hydrateVoiceBlocks();
     const imgs = editable.querySelectorAll('img[data-asset-id]');
     for (const img of imgs) {
       const assetId = img.dataset.assetId;
@@ -1137,6 +1201,152 @@ export function createEditor(container, note, ctx) {
       const url = await ctx.getAssetUrl(assetId);
       if (url) img.src = url;
     }
+  }
+
+  function hydrateVoiceBlocks(autoRecordClipId = '') {
+    const blocks = [...editable.querySelectorAll('.rn-voice-block[data-voice-id]')];
+    const seenIds = new Set();
+    for (const blk of blocks) {
+      const vid = blk.dataset.voiceId;
+      if (!vid) continue;
+      seenIds.add(vid);
+      blk.setAttribute('contenteditable', 'false');
+      if (voiceBlockControllers.has(vid) && blk.querySelector('.rn-voice-card-inner')) {
+        continue;
+      }
+      if (voiceBlockControllers.has(vid)) {
+        try {
+          voiceBlockControllers.get(vid).destroy();
+        } catch {}
+        voiceBlockControllers.delete(vid);
+      }
+      let clip = voiceClips.find((c) => c && c.id === vid);
+      if (!clip) {
+        clip = { id: vid, segments: [], durationMs: 0, annotations: [], transcript: '', transcriptSegments: [], translation: null };
+        voiceClips.push(clip);
+      }
+      const ctrl = mountVoiceClipController({
+        hostEl: blk,
+        clipData: clip,
+        noteId: note.id,
+        ctx,
+        compact: true,
+        readOnly: Boolean(ctx.readOnly),
+        autoStartRecord: autoRecordClipId === vid,
+        onMutate(nextClip) {
+          const idx = voiceClips.findIndex((c) => c && c.id === vid);
+          if (idx >= 0) voiceClips[idx] = { ...voiceClips[idx], ...nextClip, id: vid };
+          else voiceClips.push({ ...nextClip, id: vid });
+          ctx.onChange(getContent());
+        },
+        onDeleteClip() {
+          try {
+            ctrl.destroy();
+          } catch {}
+          voiceBlockControllers.delete(vid);
+          voiceClips = voiceClips.filter((c) => c && c.id !== vid);
+          blk.remove();
+          emitChange();
+        },
+        onInsertTextToDoc(txt) {
+          insertPlainTextParagraphsAfter(blk, txt);
+          ctx.onNotify?.('已插入正文', 'info');
+        },
+      });
+      voiceBlockControllers.set(vid, ctrl);
+    }
+    for (const [vid, ctrl] of [...voiceBlockControllers.entries()]) {
+      if (!seenIds.has(vid)) {
+        try {
+          ctrl.destroy();
+        } catch {}
+        voiceBlockControllers.delete(vid);
+      }
+    }
+  }
+
+  function insertVoiceClipBlock(clipPayload, autoRecord = false) {
+    restoreEditableRange();
+    const vid = clipPayload?.id || 'vc-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const entry = {
+      id: vid,
+      segments: Array.isArray(clipPayload?.segments) ? structuredClone(clipPayload.segments) : [],
+      durationMs: Number(clipPayload?.durationMs || 0),
+      annotations: Array.isArray(clipPayload?.annotations) ? structuredClone(clipPayload.annotations) : [],
+      transcript: String(clipPayload?.transcript || ''),
+      transcriptSegments: Array.isArray(clipPayload?.transcriptSegments) ? structuredClone(clipPayload.transcriptSegments) : [],
+      translation: clipPayload?.translation ? structuredClone(clipPayload.translation) : null,
+    };
+    voiceClips.push(entry);
+    const html = `<div class="rn-voice-block" contenteditable="false" data-voice-id="${escapeHtml(vid)}"></div><p><br></p>`;
+    editable.focus();
+    document.execCommand('insertHTML', false, html);
+    hydrateVoiceBlocks(autoRecord ? vid : '');
+    emitChange();
+  }
+
+  function openInsertVoicePopover(anchorBtn) {
+    const existing = document.getElementById('te-voice-pop');
+    if (existing) {
+      existing.remove();
+      return;
+    }
+    const rect = anchorBtn.getBoundingClientRect();
+    const pop = document.createElement('div');
+    pop.id = 'te-voice-pop';
+    pop.className = 'popover-menu';
+    pop.style.zIndex = '2200';
+    pop.innerHTML = `
+      <button type="button" class="menu-item" data-vpop="record">${VOICE_ICON_SVG}<span>立即录音</span></button>
+      <button type="button" class="menu-item" data-vpop="pick"><span>插入语音笔记</span></button>
+      <button type="button" class="menu-item" data-vpop="file"><span>导入音频</span></button>
+    `;
+    document.body.appendChild(pop);
+    pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 180, rect.left))}px`;
+    pop.style.top = `${rect.bottom + 6}px`;
+    const closePop = (ev) => {
+      if (!ev || !pop.contains(ev.target)) {
+        pop.remove();
+        document.removeEventListener('mousedown', closePop, true);
+      }
+    };
+    setTimeout(() => document.addEventListener('mousedown', closePop, true), 10);
+    pop.addEventListener('click', (ev) => {
+      const act = ev.target.closest('[data-vpop]')?.dataset.vpop;
+      if (!act) return;
+      pop.remove();
+      document.removeEventListener('mousedown', closePop, true);
+      if (act === 'record') {
+        insertVoiceClipBlock({}, true);
+      } else if (act === 'pick') {
+        openVoiceNotePickerModal((pickedNote) => {
+          insertVoiceClipBlock(pickedNote.content || {}, false);
+          ctx.onNotify?.('已插入语音', 'info');
+        });
+      } else if (act === 'file') {
+        const inp = document.createElement('input');
+        inp.type = 'file';
+        inp.accept = 'audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac';
+        inp.onchange = async () => {
+          const f = inp.files?.[0];
+          if (!f) return;
+          const dataUrl = await readFileAsDataUrl(f);
+          const saved = await ctx.onSaveAsset(dataUrl, f.type || 'audio/mp4');
+          if (!saved?.ok || !saved.assetId) {
+            ctx.onNotify?.(saved?.error || '音频导入失败', 'error');
+            return;
+          }
+          insertVoiceClipBlock(
+            {
+              segments: [{ assetId: saved.assetId, mime: saved.mime || f.type || 'audio/mp4', durationMs: 0 }],
+            },
+            false
+          );
+          ctx.onNotify?.('已插入音频', 'info');
+        };
+        inp.click();
+      }
+    });
   }
 
   /** 渲染内嵌图示快照卡片区 */
@@ -1291,6 +1501,40 @@ export function createEditor(container, note, ctx) {
         imgFileInput.value = '';
         imgFileInput.click();
         return;
+      case 'insert-voice': {
+        captureEditableRange();
+        const vBtn = toolbar.querySelector('[data-cmd="insert-voice"]');
+        if (vBtn) openInsertVoicePopover(vBtn);
+        return;
+      }
+      case 'translate': {
+        captureEditableRange();
+        const curSel = window.getSelection();
+        const selText = curSel && !curSel.isCollapsed && editable.contains(curSel.anchorNode) ? curSel.toString().trim() : '';
+        const clone = editable.cloneNode(true);
+        clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
+        const fullText = (clone.innerText || '').trim();
+        hideSelectionPill();
+        openTranslateModal({
+          sourceText: selText || fullText,
+          hasSelection: Boolean(selText),
+          onReplaceSelection: selText
+            ? (trVal) => {
+                restoreEditableRange();
+                document.execCommand('insertText', false, trVal);
+                emitChange();
+                ctx.onNotify?.('已替换译文', 'info');
+              }
+            : null,
+          onInsertBelow: (trVal) => {
+            restoreEditableRange();
+            insertPlainTextAtCursor(trVal);
+            ctx.onNotify?.('已插入译文', 'info');
+          },
+          onNotify: ctx.onNotify,
+        });
+        return;
+      }
       case 'todo':
         insertTodoAtCursor('');
         return;
@@ -1768,6 +2012,9 @@ export function createEditor(container, note, ctx) {
     const parsed = JSON.parse(snapStr);
     editable.innerHTML = sanitizeHtml(parsed.html || '<p><br></p>');
     embeds = parsed.embeds || [];
+    if (Array.isArray(parsed.voiceClips)) {
+      voiceClips = parsed.voiceClips;
+    }
     hydrateImages();
     renderEmbeds();
     updateWordCount();
@@ -1877,6 +2124,12 @@ export function createEditor(container, note, ctx) {
       }
       closeOcrCard();
       closeLightbox();
+      for (const ctrl of voiceBlockControllers.values()) {
+        try {
+          ctrl.destroy();
+        } catch {}
+      }
+      voiceBlockControllers.clear();
       mediaTableCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('keydown', onDocKeyDown);
