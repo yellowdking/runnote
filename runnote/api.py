@@ -7,8 +7,10 @@ import contextlib
 import html as html_lib
 import os
 import queue
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -1347,3 +1349,136 @@ class RunNoteApi:
             port=t_port,
             mode=t_mode,
         )
+
+    # ---- Inline Office / Document / Spreadsheet / Presentation Attachments ----
+
+    def office_pick_file(self) -> dict[str, Any]:
+        from .office_codec import MAX_OFFICE_RAW_BYTES, classify_doc_kind, normalize_doc_mime_and_ext
+
+        chosen = self._pick_open_path(
+            (
+                "文档表格演示 (*.docx;*.xlsx;*.pptx;*.pdf;*.csv;*.tsv;*.txt;*.md;*.doc;*.xls;*.ppt)",
+                "所有文件 (*.*)",
+            )
+        )
+        if not chosen:
+            return _err("已取消", code="CANCELLED", cancelled=True)
+
+        def _run():
+            fpath = Path(chosen)
+            if not fpath.is_file():
+                raise FileNotFoundError("找不到所选文件")
+            raw = fpath.read_bytes()
+            if not raw:
+                raise ValueError("所选文件为空")
+            if len(raw) > MAX_OFFICE_RAW_BYTES:
+                raise ValueError("文档体积超出上限")
+            fname = fpath.name
+            norm_mime, _ = normalize_doc_mime_and_ext(fname, "")
+            b64 = base64.b64encode(raw).decode("ascii")
+            aid, saved_mime = self._vault.save_asset(f"data:{norm_mime};base64,{b64}", mime=norm_mime)
+            return {
+                "ok": True,
+                "assetId": aid,
+                "fileName": fname,
+                "mime": saved_mime,
+                "docKind": classify_doc_kind(fname, saved_mime),
+                "sizeBytes": len(raw),
+            }
+
+        return self._safe_call(_run)
+
+    def office_create_blank(self, kind: str = "doc") -> dict[str, Any]:
+        from .office_codec import create_blank_office_bytes
+
+        def _run():
+            raw, fname, mime, doc_kind = create_blank_office_bytes(kind)
+            b64 = base64.b64encode(raw).decode("ascii")
+            aid, saved_mime = self._vault.save_asset(f"data:{mime};base64,{b64}", mime=mime)
+            return {
+                "ok": True,
+                "assetId": aid,
+                "fileName": fname,
+                "mime": saved_mime,
+                "docKind": doc_kind,
+                "sizeBytes": len(raw),
+            }
+
+        return self._safe_call(_run)
+
+    def office_parse_asset(self, asset_id: str, file_name: str = "", mime: str = "") -> dict[str, Any]:
+        from .office_codec import parse_office_bytes
+
+        def _run():
+            raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
+            eff_mime = mime or stored_mime
+            parsed = parse_office_bytes(raw, file_name=file_name, mime=eff_mime)
+            if parsed.get("docKind") == "pdf":
+                sess = self._pdf_sessions.open_bytes(raw, file_name=file_name or "文档.pdf")
+                parsed["pdfSession"] = sess
+            return {"ok": True, **parsed}
+
+        return self._safe_call(_run)
+
+    def office_save_edited(self, payload: dict[str, Any], file_name: str = "", mime: str = "") -> dict[str, Any]:
+        from .office_codec import build_office_bytes, classify_doc_kind
+
+        def _run():
+            raw, out_mime, out_name = build_office_bytes(payload or {}, file_name=file_name, mime=mime)
+            b64 = base64.b64encode(raw).decode("ascii")
+            aid, saved_mime = self._vault.save_asset(f"data:{out_mime};base64,{b64}", mime=out_mime)
+            return {
+                "ok": True,
+                "assetId": aid,
+                "fileName": out_name,
+                "mime": saved_mime,
+                "docKind": classify_doc_kind(out_name, saved_mime),
+                "sizeBytes": len(raw),
+            }
+
+        return self._safe_call(_run)
+
+    def office_export_asset(self, asset_id: str, file_name: str = "") -> dict[str, Any]:
+        from .office_codec import normalize_doc_mime_and_ext
+
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            try:
+                raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
+            except Exception as exc:
+                return _err(str(exc) or "读取文档失败", code="ASSET_ERROR")
+
+        _, ext = normalize_doc_mime_and_ext(file_name, stored_mime)
+        safe_name = os.path.basename((file_name or "").strip()) or f"文档{ext}"
+        chosen = self._pick_save_path(safe_name, ("所有文件 (*.*)",))
+        if not chosen:
+            return _err("已取消", code="CANCELLED", cancelled=True)
+        try:
+            Path(chosen).write_bytes(raw)
+            return {"ok": True, "path": chosen}
+        except OSError as exc:
+            return _err(str(exc) or "导出失败", code="IO_ERROR")
+
+    def office_open_external(self, asset_id: str, file_name: str = "") -> dict[str, Any]:
+        from .office_codec import normalize_doc_mime_and_ext
+
+        def _run():
+            raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
+            _, ext = normalize_doc_mime_and_ext(file_name, stored_mime)
+            raw_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", os.path.basename((file_name or "").strip())) or f"文档{ext}"
+            if not Path(raw_base).suffix and ext:
+                raw_base += ext
+            tmp_dir = Path(tempfile.gettempdir()) / "runnote_doc_open"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            out_path = tmp_dir / f"{str(asset_id)[:8]}_{raw_base}"
+            out_path.write_bytes(raw)
+            if sys.platform == "win32":
+                os.startfile(str(out_path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(out_path)])
+            else:
+                subprocess.Popen(["xdg-open", str(out_path)])
+            return {"ok": True, "path": str(out_path)}
+
+        return self._safe_call(_run)
