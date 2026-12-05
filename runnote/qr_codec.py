@@ -64,6 +64,16 @@ _MIME_TO_EXT = {
     "image/gif": ".gif",
     "image/svg+xml": ".svg",
     "application/pdf": ".pdf",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
 }
 
 _EXT_TO_MIME = {
@@ -74,6 +84,12 @@ _EXT_TO_MIME = {
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
     ".pdf": "application/pdf",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
 }
 
 _ERROR_CODE_MAP: dict[str, str] = {
