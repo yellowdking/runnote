@@ -597,6 +597,8 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         "--hidden-import",
         "runnote.voice_client",
         "--hidden-import",
+        "runnote.office_codec",
+        "--hidden-import",
         "runnote.pdf_tools",
         str(entry_script),
     ]
@@ -772,6 +774,8 @@ def build() -> int:
         "runnote.ocr_client",
         "--hidden-import",
         "runnote.voice_client",
+        "--hidden-import",
+        "runnote.office_codec",
         "--hidden-import",
         "runnote.pdf_tools",
         str(entry_script),
