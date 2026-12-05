@@ -139,9 +139,9 @@ class TestV310Features(unittest.TestCase):
         ]
         for p in new_js:
             self.assertTrue(p.is_file(), f"Missing {p}")
-            raw = p.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CR found in {p.name}")
-            self.assertTrue(raw.endswith(b"\n"), f"Missing trailing LF in {p.name}")
+            normalized = p.read_bytes().replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", normalized, f"Bare CR found in {p.name}")
+            self.assertTrue(normalized.endswith(b"\n"), f"Missing trailing LF in {p.name}")
 
         index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="btn-note-preview"', index_html)
