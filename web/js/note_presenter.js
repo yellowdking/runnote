@@ -11,6 +11,7 @@ const PRESENTER_EDITOR_MODULES = {
   sketch: './editors/sketch-editor.js',
   mindmap: './editors/mindmap-editor.js',
   topology: './editors/topology-editor.js',
+  voice: './editors/voice-editor.js',
 };
 
 const PEN_COLORS = [
@@ -402,6 +403,7 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     if (closed) return;
     editorInst = mod.createEditor(stageEl, noteSnap, {
       api: previewApi,
+      readOnly: true,
       theme: state.config?.theme || 'light',
       icons,
       onChange() {},

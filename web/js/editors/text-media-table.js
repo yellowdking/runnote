@@ -78,6 +78,9 @@ export function stripTransientMediaDom(cloneRoot) {
     fig.classList.remove('is-resizing', 'is-moving-source');
     fig.removeAttribute('style');
   });
+  cloneRoot.querySelectorAll('.rn-voice-block').forEach((vb) => {
+    vb.innerHTML = '';
+  });
 }
 
 export function openZoomLightbox(src, icons) {

@@ -6,6 +6,7 @@ const PREVIEW_EDITOR_MODULES = {
   sketch: './editors/sketch-editor.js',
   mindmap: './editors/mindmap-editor.js',
   topology: './editors/topology-editor.js',
+  voice: './editors/voice-editor.js',
 };
 
 let $ = (id) => document.getElementById(id);
@@ -279,6 +280,7 @@ export async function openHistoryPreviewModal(noteId, versionId, summaryHint = n
     if (closed) return;
     editorInst = mod.createEditor(stageEl, structuredClone({ ...verNote, type: noteType }), {
       api: previewApi,
+      readOnly: true,
       theme: state.config?.theme || 'light',
       icons,
       onChange() {},
