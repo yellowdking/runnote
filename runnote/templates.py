@@ -73,6 +73,10 @@ def default_content_for_type(note_type: str) -> dict[str, Any]:
             "nodes": [],
             "links": [],
         }
+    if note_type == "voice":
+        from .voice_client import default_voice_content
+
+        return default_voice_content()
     return {"html": "<p></p>", "embeds": []}
 
 
