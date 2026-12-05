@@ -179,6 +179,17 @@ class V330VideoToGifTests(unittest.TestCase):
             self.assertIn(aid, collect_note_asset_ids({"type": "text", "content": {"html": html, "markdown": md}}))
             self.assertIn(f"asset://{aid}", html_to_markdown(html))
 
+    def test_v331_linear_image_resize_contracts(self) -> None:
+        tmt_src = (REPO_ROOT / "web" / "js" / "editors" / "text-media-table.js").read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        self.assertIn("export function computeLinearImageResizePct(startPct, dxPx, hostWidthPx, dir = 1)", tmt_src)
+        self.assertIn("rh.setPointerCapture?.(e.pointerId)", tmt_src)
+        self.assertIn("rawPct.toFixed(2)}%", tmt_src)
+
+        css_src = (REPO_ROOT / "web" / "styles" / "app.css").read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        self.assertIn("max-height: none;", css_src)
+        self.assertIn("object-fit: initial;", css_src)
+        self.assertIn("touch-action: none;", css_src)
+
 
 if __name__ == "__main__":
     unittest.main()
