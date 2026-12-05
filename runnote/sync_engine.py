@@ -114,7 +114,7 @@ from .qr_codec import (
     handle_session_message_on_engine, list_inbox_on_engine, observe_verified_manifest_on_engine,
     pack_state_zip_bytes, parse_ndjson_output, prune_inactive_devices_on_engine,
     pull_inbox_on_engine, push_note_on_engine, redact_secrets, serialize_session_dict,
-    share_note_on_engine, unpack_state_zip,
+    share_note_on_engine, unpack_state_zip, unseal_cn_builtin_relay_uri, verify_cn_relay_passcode,
 )
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
@@ -463,12 +463,15 @@ class SyncEngine:
 
     def _resolve_relay_mode(self, ks: dict[str, Any], meta: dict[str, Any]) -> str:
         saved_mode = str(meta.get("relayMode") or "").strip().lower()
-        if saved_mode in ("builtin", "custom"):
+        if saved_mode in ("builtin", "builtin_cn", "custom"):
             return saved_mode
         info = self._extract_status_from_keystore(ks)
         if info["configured"]:
             builtin_ep = _extract_uri_endpoint(_unseal_builtin_relay_uri())
+            cn_ep = _extract_uri_endpoint(unseal_cn_builtin_relay_uri())
             cur_ep = str(info.get("endpoint") or "").strip().rstrip("/").lower()
+            if cn_ep and cur_ep and cur_ep == cn_ep:
+                return "builtin_cn"
             if builtin_ep and cur_ep and cur_ep == builtin_ep:
                 return "builtin"
             return "custom"
@@ -571,11 +574,13 @@ class SyncEngine:
             info = self._extract_status_from_keystore(ks)
             if info["configured"]:
                 return {"ok": True, "alreadyConfigured": True}
-            builtin_uri = _unseal_builtin_relay_uri()
+            meta = self._read_sync_meta(cfg_dir)
+            want_cn = str(meta.get("relayMode") or "").strip().lower() == "builtin_cn"
+            builtin_uri = unseal_cn_builtin_relay_uri() if want_cn else _unseal_builtin_relay_uri()
             if not builtin_uri:
                 return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
             eff_label = self._resolve_device_label(cfg_dir, label)
-            res = self._init_with_relay_uri(builtin_uri, eff_label, relay_mode="builtin")
+            res = self._init_with_relay_uri(builtin_uri, eff_label, relay_mode="builtin_cn" if want_cn else "builtin")
             if res.get("ok"):
                 res["alreadyConfigured"] = False
             return res
@@ -719,8 +724,10 @@ class SyncEngine:
             device_id = str(meta.get("deviceId") or ks.get("device_id") or "")
             if not configured:
                 status_text = "未配置中继"
+            elif relay_mode == "builtin_cn":
+                status_text = "真·官方中继"
             elif relay_mode == "builtin":
-                status_text = "官方默认中继"
+                status_text = "官方中继"
             else:
                 status_text = "自定义中继"
             return {
@@ -852,6 +859,21 @@ class SyncEngine:
             return {"ok": False, "error": str(exc)}
         label = self._resolve_device_label(cfg_dir, device_label)
         return self._init_with_relay_uri(builtin_uri, label, relay_mode="builtin")
+
+    def use_cn_relay(self, passcode: str = "", device_label: str = "") -> dict[str, Any]:
+        if not verify_cn_relay_passcode(passcode):
+            return {"ok": False, "error": "口令错误"}
+        if self.bin_path is None:
+            return {"ok": False, "error": "未检测到同步组件"}
+        cn_uri = unseal_cn_builtin_relay_uri()
+        if not cn_uri:
+            return {"ok": False, "error": "未内置中继"}
+        try:
+            cfg_dir = self._ensure_hydrated()
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
+        label = self._resolve_device_label(cfg_dir, device_label)
+        return self._init_with_relay_uri(cn_uri, label, relay_mode="builtin_cn")
 
     def ping(self) -> dict[str, Any]:
         if self.bin_path is None:
