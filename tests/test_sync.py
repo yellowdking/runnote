@@ -398,7 +398,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(st["relayMode"], "builtin")
             self.assertTrue(st["hasBuiltinRelay"])
             self.assertEqual(st["deviceLabel"], default_device_label())
-            self.assertEqual(st["statusText"], "官方默认中继")
+            self.assertEqual(st["statusText"], "官方中继")
             self.assertEqual(st["relayHost"], "")
 
             # Quiet check_inbox on uninitialized vault returns count=0 with zero network calls
@@ -484,7 +484,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(rst["deviceLabel"], "我的主力机")
             self.assertEqual(rst["statusText"], "已连通 55ms")
             self.assertEqual(rst["status"]["relayMode"], "builtin")
-            self.assertEqual(rst["status"]["statusText"], "官方默认中继")
+            self.assertEqual(rst["status"]["statusText"], "官方中继")
 
             # 6. Verify RunNoteApi bridge sync_use_default_relay & sync_configure_relay
             api = RunNoteApi(self.vault_raw)
@@ -496,7 +496,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             api_def = api.sync_use_default_relay("润记 Windows")
             self.assertTrue(api_def["ok"])
             self.assertEqual(api_def["relayMode"], "builtin")
-            self.assertEqual(api_def["status"]["statusText"], "官方默认中继")
+            self.assertEqual(api_def["status"]["statusText"], "官方中继")
 
             # 7. Pasted shell command with quoted URI extracts clean URI into stdin
             pasted_cmd = f"echo '{custom_uri}' | synctool init --stdin\n"
@@ -1079,7 +1079,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             self.assertTrue(st["configured"])
             self.assertEqual(st["relayMode"], "builtin")
             self.assertTrue(st["hasBuiltinRelay"])
-            self.assertEqual(st["statusText"], "官方默认中继")
+            self.assertEqual(st["statusText"], "官方中继")
             self.assertEqual(st["relayHost"], "")
 
             with mock.patch("runnote.sync_engine._unseal_builtin_relay_uri", return_value=""):
