@@ -13,6 +13,7 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
+import { VOICE_ICON_SVG, normalizeVoiceConfig } from './editors/voice-editor.js';
 import {
   RELAY_DEPLOY_CMD,
   bindSyncAppContext,
@@ -38,6 +39,7 @@ const EDITOR_MODULES = {
   sketch: './editors/sketch-editor.js',
   mindmap: './editors/mindmap-editor.js',
   topology: './editors/topology-editor.js',
+  voice: './editors/voice-editor.js',
 };
 
 const state = {
@@ -65,6 +67,7 @@ const state = {
   historyOpen: false,
   pendingQuickCapture: false,
   ocrConfig: normalizeOcrConfig({}),
+  voiceConfig: normalizeVoiceConfig({}),
   inboxCount: 0,
   inboxInterval: null,
   pairedDevices: [],
@@ -247,6 +250,10 @@ async function enterWorkspace(bundle) {
   if (ocrRes.ok) {
     state.ocrConfig = normalizeOcrConfig(ocrRes);
   }
+  const voiceRes = await api.voice_get_config();
+  if (voiceRes?.ok) {
+    state.voiceConfig = normalizeVoiceConfig(voiceRes);
+  }
 
   await refreshNoteList();
   renderNavSection();
@@ -366,12 +373,12 @@ function renderNoteList() {
       return `
         <div class="note-card${isActive ? ' active' : ''}" data-note-id="${escapeHtml(n.id)}" data-pinned="${n.pinned ? '1' : '0'}">
           <div class="note-card-header">
-            <span class="note-type-dot type-${escapeHtml(n.type)}">${icons.modeIcon(n.type, 13)}</span>
+            <span class="note-type-dot type-${escapeHtml(n.type)}">${n.type === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(n.type, 13)}</span>
             <span class="note-card-title">${escapeHtml(n.title || '无标题笔记')}</span>
             ${badges ? `<span class="note-card-badges">${badges}</span>` : ''}
           </div>
           <div class="note-card-meta">
-            <span class="note-card-tags">${tagsHtml || MODE_META[n.type]?.label || ''}</span>
+            <span class="note-card-tags">${tagsHtml || (n.type === 'voice' ? '语音' : MODE_META[n.type]?.label || '')}</span>
             <span style="display:inline-flex;align-items:center;gap:4px;">${syncDot}<span>${formatTime(n.updatedAt)}</span></span>
           </div>
           <div class="note-card-actions">${quickActions}</div>
@@ -557,8 +564,12 @@ async function openNoteById(noteId, jumpMeta = null) {
   syncNoteChromeVisibility(true);
   updateReturnPill();
   els.titleInput.value = res.note.title || '';
-  const meta = MODE_META[res.note.type] || MODE_META.text;
-  els.modeBadge.innerHTML = `${icons.ui(meta.icon, 13)}<span>${meta.label}</span>`;
+  if (res.note.type === 'voice') {
+    els.modeBadge.innerHTML = `${VOICE_ICON_SVG}<span>语音</span>`;
+  } else {
+    const meta = MODE_META[res.note.type] || MODE_META.text;
+    els.modeBadge.innerHTML = `${icons.ui(meta.icon, 13)}<span>${meta.label}</span>`;
+  }
   renderNoteMetaBar();
   renderNoteList();
 
@@ -788,6 +799,7 @@ function renderEmptyStage() {
         <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="sketch" type="button">${icons.ui('sketch', 14)}<span>涂鸦</span></button>
         <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="mindmap" type="button">${icons.ui('mindmap', 14)}<span>导图</span></button>
         <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="topology" type="button">${icons.ui('topology', 14)}<span>拓扑</span></button>
+        <button class="btn btn-soft btn-sm empty-create-pill" data-empty-create="voice" type="button">${VOICE_ICON_SVG}<span>语音</span></button>
       </div>
     </div>
   `;
@@ -804,6 +816,7 @@ async function createNewNote(type) {
     sketch: '新建涂鸦画板',
     mindmap: '新建思维导图',
     topology: '新建网络拓扑图',
+    voice: '新建语音笔记',
   };
   const notebookId =
     state.filterView === 'notebook' && state.filterNotebookId
