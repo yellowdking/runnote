@@ -656,6 +656,13 @@ class VaultManager:
             h = str(ocr_cfg.get("host") or "").strip()
             if h and is_builtin_ocr_host(h):
                 ocr_cfg["host"] = ""
+        voice_cfg = cfg.get("voice")
+        if isinstance(voice_cfg, dict):
+            from .voice_client import is_builtin_voice_host
+
+            vh = str(voice_cfg.get("host") or "").strip()
+            if vh and is_builtin_voice_host(vh):
+                voice_cfg["host"] = ""
         return cfg
 
     @_synchronized
@@ -663,7 +670,29 @@ class VaultManager:
         self._require_unlocked()
         cfg = copy.deepcopy(self._config)
         cfg["ocr"] = self.get_ocr_public_config()
+        cfg["voice"] = self.get_voice_public_config()
         return cfg
+
+    @_synchronized
+    def get_voice_public_config(self) -> dict[str, Any]:
+        self._require_unlocked()
+        from .voice_client import get_voice_public_config
+
+        return get_voice_public_config(self._config.get("voice"))
+
+    @_synchronized
+    def save_voice_config(
+        self,
+        host: str = "",
+        port: int | str | None = 18630,
+        mode: str = "",
+    ) -> dict[str, Any]:
+        self._require_unlocked()
+        from .voice_client import normalize_voice_config_for_save
+
+        self._config["voice"] = normalize_voice_config_for_save(self._config.get("voice"), host=host, port=port, mode=mode)
+        self._persist_config()
+        return self.get_voice_public_config()
 
     @_synchronized
     def get_ocr_public_config(self) -> dict[str, Any]:
@@ -789,6 +818,14 @@ class VaultManager:
                 port=ocr_in.get("port", cur["port"]),
                 auto_index=ocr_in.get("autoIndex", cur["autoIndex"]),
                 mode=ocr_in.get("mode", ""),
+            )
+        elif isinstance(cfg.get("voice"), dict):
+            v_in = cfg["voice"]
+            v_cur = self.get_voice_public_config()
+            self.save_voice_config(
+                host=v_in.get("host", v_cur["host"]),
+                port=v_in.get("port", v_cur["port"]),
+                mode=v_in.get("mode", ""),
             )
         else:
             self._persist_config()
