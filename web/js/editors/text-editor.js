@@ -5,6 +5,14 @@
  */
 
 import { openPdfZoneModal, openPerspectiveCropModal } from '../ocr_studio.js';
+import {
+  bindMediaAndTableController,
+  decorateFigureControls,
+  formatImageAltMeta,
+  openZoomLightbox,
+  parseImageAltMeta,
+  stripTransientMediaDom,
+} from './text-media-table.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
@@ -189,10 +197,12 @@ function markdownToHtml(md = '') {
     } else {
       const assetImgMatch = stripped.match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
       if (assetImgMatch) {
-        const altText = escapeHtml(assetImgMatch[1] || '图片');
+        const parsedImg = parseImageAltMeta(assetImgMatch[1] || '图片');
+        const altText = escapeHtml(parsedImg.alt);
         const assetId = assetImgMatch[2].toLowerCase();
+        const wrapAttr = parsedImg.wrap !== 'none' ? ` data-wrap="${parsedImg.wrap}"` : '';
         out.push(
-          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="100">` +
+          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="${parsedImg.width}"${wrapAttr}>` +
             `<img data-asset-id="${assetId}" alt="${altText}" />` +
             `</figure>`
         );
@@ -278,6 +288,7 @@ function sanitizeHtml(html = '') {
       } else if (tag === 'figure') {
         allowedAttrs.add('data-asset-id');
         allowedAttrs.add('data-width');
+        allowedAttrs.add('data-wrap');
         allowedAttrs.add('contenteditable');
       } else if (tag === 'div') {
         allowedAttrs.add('data-todo');
@@ -310,6 +321,13 @@ function sanitizeHtml(html = '') {
           const w = Number(val);
           if (!Number.isFinite(w) || w < 10 || w > 100) {
             node.removeAttribute('data-width');
+          }
+        } else if (name === 'data-wrap') {
+          const cleanWrap = val.trim().toLowerCase();
+          if (cleanWrap === 'left' || cleanWrap === 'right') {
+            node.setAttribute('data-wrap', cleanWrap);
+          } else {
+            node.removeAttribute('data-wrap');
           }
         } else if (name === 'contenteditable') {
           if (val !== 'false') node.removeAttribute('contenteditable');
@@ -429,8 +447,11 @@ function domToMarkdown(rootEl, embeds = []) {
       }
     } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
-      const alt = child.querySelector('img')?.getAttribute('alt') || '图片';
-      lines.push(`![${alt}](asset://${assetId})`);
+      const rawAlt = child.querySelector('img')?.getAttribute('alt') || '图片';
+      const parsedAlt = parseImageAltMeta(rawAlt);
+      const w = Number(child.dataset.width) || parsedAlt.width || 100;
+      const wr = child.dataset.wrap || parsedAlt.wrap || 'none';
+      lines.push(`![${formatImageAltMeta(parsedAlt.alt, w, wr)}](asset://${assetId})`);
     } else {
       const text = serializeInline(child).trim();
       if (text) lines.push(text);
@@ -538,14 +559,23 @@ export function createEditor(container, note, ctx) {
         <button class="text-tool-btn" data-cmd="todo" title="待办清单 (- [ ] )">${icons.ui('checklist', 14)}<span>待办</span></button>
         <button class="text-tool-btn" data-cmd="quote" title="引用块 (> )">${icons.ui('quote', 14)}</button>
         <button class="text-tool-btn" data-cmd="codeblock" title="代码块 (\`\`\`)">代码块</button>
+        <button class="text-tool-btn" data-cmd="table" title="插入表格">表格</button>
       </div>
       <div class="text-toolbar-group">
+        <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
         <button class="text-tool-btn accent" data-cmd="embed" title="插入图示">${icons.ui('link', 14)}<span>插入图示</span></button>
         <button class="text-tool-btn" data-cmd="ocr-file" title="识图">${icons.ui('scan', 14)}<span>识图</span></button>
       </div>
     </div>
     <span class="text-wordcount" id="te-wordcount">0 字</span>
   `;
+
+  const imgFileInput = document.createElement('input');
+  imgFileInput.type = 'file';
+  imgFileInput.accept = 'image/*';
+  imgFileInput.multiple = true;
+  imgFileInput.style.display = 'none';
+  wrap.appendChild(imgFileInput);
 
   const ocrFileInput = document.createElement('input');
   ocrFileInput.type = 'file';
@@ -588,13 +618,16 @@ export function createEditor(container, note, ctx) {
   `;
   wrap.appendChild(selPill);
 
-  // 图片悬停悬浮操作胶囊 (放大 / 区域矫正 / 识图)
+  // 图片悬停悬浮操作胶囊 (环绕 / 放大 / 区域矫正 / 识图 / 删除)
   const imgActionsPill = document.createElement('div');
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
-    <button type="button" class="text-tool-btn" data-img-act="zoom">${icons.ui('zoomIn', 13)}<span>放大</span></button>
+    <button type="button" class="text-tool-btn" data-img-wrap="none">不环绕</button>
+    <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
+    <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
     <button type="button" class="text-tool-btn" data-img-act="crop"><span>区域矫正</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
+    <button type="button" class="text-tool-btn danger-text" data-img-act="delete"><span>删除</span></button>
   `;
   wrap.appendChild(imgActionsPill);
 
@@ -623,19 +656,7 @@ export function createEditor(container, note, ctx) {
   function openLightbox(src) {
     if (!src) return;
     closeLightbox();
-    const lb = document.createElement('div');
-    lb.className = 'lightbox-backdrop';
-    lb.innerHTML = `
-      <div class="lightbox-card">
-        <img src="${src}" alt="图片预览" />
-        <button type="button" class="icon-btn lightbox-close" title="关闭">${icons.ui('close', 16)}</button>
-      </div>
-    `;
-    lb.addEventListener('click', (e) => {
-      if (e.target === lb || e.target.closest('.lightbox-close')) closeLightbox();
-    });
-    document.body.appendChild(lb);
-    activeLightbox = lb;
+    activeLightbox = openZoomLightbox(src, icons);
   }
 
   const MAX_OCR_FILE_BYTES = 15 * 1024 * 1024;
@@ -998,9 +1019,10 @@ export function createEditor(container, note, ctx) {
       hideImgPillTimer = null;
     }
     hoveredFigure = fig;
+    mediaTableCtrl?.syncWrapButtons?.(fig);
     const rect = fig.getBoundingClientRect();
     imgActionsPill.classList.remove('hidden');
-    const pw = imgActionsPill.offsetWidth || 124;
+    const pw = imgActionsPill.offsetWidth || 260;
     const left = Math.max(12, Math.min(window.innerWidth - pw - 12, rect.right - pw - 10));
     const top = Math.max(54, rect.top + 10);
     imgActionsPill.style.left = `${left}px`;
@@ -1044,6 +1066,7 @@ export function createEditor(container, note, ctx) {
   /** 将 DOM 中本地图片的瞬时 dataURL 替换为仅保留 data-asset-id 的轻量结构以便落盘 */
   function serializeCleanHtml() {
     const clone = editable.cloneNode(true);
+    stripTransientMediaDom(clone);
     clone.querySelectorAll('.text-todo-item').forEach((item) => {
       const cb = item.querySelector('.text-todo-checkbox');
       if (cb) {
@@ -1106,6 +1129,7 @@ export function createEditor(container, note, ctx) {
 
   /** 恢复 DOM 中带有 data-asset-id 的本地图片 */
   async function hydrateImages() {
+    decorateFigureControls(editable);
     const imgs = editable.querySelectorAll('img[data-asset-id]');
     for (const img of imgs) {
       const assetId = img.dataset.assetId;
@@ -1259,6 +1283,14 @@ export function createEditor(container, note, ctx) {
       case 'codeblock':
         document.execCommand('insertHTML', false, '<pre><code>// 在此输入代码\n</code></pre><p><br></p>');
         break;
+      case 'table':
+        mediaTableCtrl.insertTableAtCursor(3, 3);
+        return;
+      case 'insert-image':
+        captureEditableRange();
+        imgFileInput.value = '';
+        imgFileInput.click();
+        return;
       case 'todo':
         insertTodoAtCursor('');
         return;
@@ -1470,15 +1502,41 @@ export function createEditor(container, note, ctx) {
     const assetRes = await ctx.onSaveAsset(dataUrl, file.type || 'image/png');
     if (destroyed) return;
     const assetId = assetRes?.assetId || '';
-    const html = `<figure class="text-image-wrap" contenteditable="false" data-asset-id="${escapeHtml(assetId)}"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
+    const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="100"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
     editable.focus();
     document.execCommand('insertHTML', false, html);
+    decorateFigureControls(editable);
     emitChange();
     ctx.onNotify?.('已插入图片', 'info');
     if (assetId && ctx.ocrAutoIndex?.() && !ctx.api?.ocr_enqueue_auto_index) {
       ctx.api?.ocr_recognize_asset?.(assetId, note.id, true, 'text').catch(() => {});
     }
   }
+
+  imgFileInput.addEventListener('change', async () => {
+    const picked = [...(imgFileInput.files || [])].filter((f) => f.type?.startsWith('image/'));
+    imgFileInput.value = '';
+    if (!picked.length) return;
+    restoreEditableRange();
+    for (const file of picked) {
+      await insertImageFile(file);
+    }
+    captureEditableRange();
+  });
+
+  const mediaTableCtrl = bindMediaAndTableController({
+    wrap,
+    scrollArea,
+    editable,
+    imgActionsPill,
+    getHoveredFigure: () => hoveredFigure,
+    clearHoveredFigure: () => {
+      hoveredFigure = null;
+    },
+    emitChange,
+    restoreEditableRange,
+    captureEditableRange,
+  });
 
   function runOcrOnImageDataUrl(activeDataUrl, anchorRect, origDataUrl = activeDataUrl, preferredFmt = 'text') {
     showOcrResultCard(anchorRect, {
@@ -1648,9 +1706,10 @@ export function createEditor(container, note, ctx) {
       return;
     }
     const img = e.target.closest('.text-image-wrap img');
-    if (img) {
+    if (img && !mediaTableCtrl.shouldSuppressImageClick()) {
       openLightbox(img.getAttribute('src'));
     }
+    mediaTableCtrl.updateTableBar();
   };
 
   const onEditableMouseOver = (e) => {
@@ -1673,6 +1732,7 @@ export function createEditor(container, note, ctx) {
   const onSelectionChange = () => {
     captureEditableRange();
     updateSelectionPill();
+    mediaTableCtrl.updateTableBar();
   };
   const onForceCloseOverlays = () => {
     closeOcrCard();
@@ -1695,6 +1755,7 @@ export function createEditor(container, note, ctx) {
   scrollArea.addEventListener('scroll', () => {
     hideSelectionPill();
     imgActionsPill.classList.add('hidden');
+    mediaTableCtrl.hideTableBar();
   });
 
   function restoreSnapshot(snapStr) {
@@ -1816,6 +1877,7 @@ export function createEditor(container, note, ctx) {
       }
       closeOcrCard();
       closeLightbox();
+      mediaTableCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('keydown', onDocKeyDown);
       window.removeEventListener('runnote:close-modals', onForceCloseOverlays);
