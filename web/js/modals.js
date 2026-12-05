@@ -6,6 +6,11 @@ import {
   bindSettingsSyncRelayControls,
   renderOcrSettingGroupHtml,
 } from './ocr_settings.js';
+import {
+  VOICE_ICON_SVG,
+  bindVoiceSettingsControls,
+  renderVoiceSettingGroupHtml,
+} from './editors/voice-editor.js';
 
 let $ = (id) => document.getElementById(id);
 let state = null;
@@ -177,6 +182,7 @@ export function openNewNotePopover() {
         <button class="create-mode-card" data-create="sketch">${icons.ui('sketch', 18)}<strong>涂鸦画板</strong></button>
         <button class="create-mode-card" data-create="mindmap">${icons.ui('mindmap', 18)}<strong>思维导图</strong></button>
         <button class="create-mode-card" data-create="topology">${icons.ui('topology', 18)}<strong>网络拓扑</strong></button>
+        <button class="create-mode-card" data-create="voice">${VOICE_ICON_SVG}<strong>语音笔记</strong></button>
       </div>
       ${tplItems}
     `,
@@ -196,16 +202,18 @@ export function openExportPopover() {
     notify('请先选择笔记', 'warn');
     return;
   }
+  const isVoice = state.activeNote.type === 'voice';
   const canMd =
     state.activeNote.type === 'text' ||
     state.activeNote.type === 'mindmap' ||
-    state.activeNote.type === 'topology';
+    state.activeNote.type === 'topology' ||
+    isVoice;
   openPopoverNear(
     els.btnExportMenu,
     `
       <div class="popover-section-label">导出</div>
-      <button class="menu-item" data-exp="png">${icons.ui('image', 15)}<span>PNG 图片</span></button>
-      <button class="menu-item" data-exp="svg">${icons.ui('sparkle', 15)}<span>SVG 矢量</span></button>
+      ${!isVoice ? `<button class="menu-item" data-exp="png">${icons.ui('image', 15)}<span>PNG 图片</span></button>` : ''}
+      ${!isVoice ? `<button class="menu-item" data-exp="svg">${icons.ui('sparkle', 15)}<span>SVG 矢量</span></button>` : ''}
       ${canMd ? `<button class="menu-item" data-exp="md">${icons.ui('text', 15)}<span>Markdown</span></button>` : ''}
     `,
     (pop) => {
@@ -298,7 +306,7 @@ export function openSearchModal() {
       .map(
         (r, i) => `
           <button class="search-result-item${i === selectedIdx ? ' selected' : ''}" data-idx="${i}">
-            <span class="note-type-dot type-${escapeHtml(r.type)}">${icons.modeIcon(r.type, 13)}</span>
+            <span class="note-type-dot type-${escapeHtml(r.type)}">${r.type === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(r.type, 13)}</span>
             <div style="flex:1;min-width:0;">
               <div style="display:flex;align-items:center;gap:6px;">
                 <span style="font-size:13.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.title || '无标题')}</span>
@@ -496,6 +504,7 @@ export function openSettingsModal(focusPassword = false) {
         </div>
 
         ${renderOcrSettingGroupHtml(state.ocrConfig, escapeHtml)}
+        ${renderVoiceSettingGroupHtml()}
 
         <div class="setting-group">
           <div class="setting-group-title">${icons.ui('backup', 15)}<span>同步与备份</span></div>
@@ -547,6 +556,7 @@ export function openSettingsModal(focusPassword = false) {
     relayDeployCmd,
   });
   bindOcrSettingsControls({ $, state, escapeHtml, notify });
+  bindVoiceSettingsControls({ $, state, notify });
 
   idleSelect.addEventListener('change', async () => {
     if (state.status?.authMode !== 'password') {
