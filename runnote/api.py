@@ -1128,6 +1128,8 @@ class RunNoteApi:
             ftypes = ("SVG 矢量图 (*.svg)", "所有文件 (*.*)")
         elif ext == ".md":
             ftypes = ("Markdown 文档 (*.md)", "所有文件 (*.*)")
+        elif ext in (".m4a", ".mp3", ".wav", ".webm", ".ogg"):
+            ftypes = (f"音频文件 (*{ext})", "所有文件 (*.*)")
         else:
             ftypes = ("所有文件 (*.*)",)
 
@@ -1230,3 +1232,118 @@ class RunNoteApi:
             return {"ok": True, "theme": self._current_theme}
 
         return self._safe_call(_run)
+
+    # ---- Voice ASR & Multilingual Translation (`voice-hub`, lock-free network I/O) ----
+
+    def _resolve_voice_target(self, host_override: str = "", port_override: int | str = 0, mode_override: str = "") -> tuple[str, int, str]:
+        from .voice_client import DEFAULT_VOICE_PORT, _unseal_builtin_voice_endpoint, parse_voice_endpoint
+
+        eff_mode = (mode_override or "").strip().lower()
+        if not eff_mode:
+            with self._lock:
+                if not self._vault.is_unlocked:
+                    raise VaultLockedError("请先解锁")
+                vcfg = self._vault.get_voice_public_config()
+            eff_mode = str(vcfg.get("mode") or "builtin")
+            host_val = str(host_override or vcfg.get("host") or "").strip()
+            port_val = port_override or vcfg.get("port") or DEFAULT_VOICE_PORT
+        else:
+            host_val = str(host_override or "").strip()
+            port_val = port_override or DEFAULT_VOICE_PORT
+
+        if eff_mode == "builtin":
+            b_host, b_port = _unseal_builtin_voice_endpoint()
+            return b_host, b_port, "builtin"
+        if not host_val:
+            return "", int(port_val or DEFAULT_VOICE_PORT), "custom"
+        ep = parse_voice_endpoint(host_val, port_val)
+        return ep.host, ep.port, "custom"
+
+    def voice_get_config(self) -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, **self._vault.get_voice_public_config()})
+
+    def voice_save_config(self, host: str = "", port: int | str = 18630, mode: str = "") -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, **self._vault.save_voice_config(host=host, port=port, mode=mode)})
+
+    def voice_ping(self, host: str = "", port: int | str = 0, mode: str = "") -> dict[str, Any]:
+        from .voice_client import voice_ping as _vping
+
+        try:
+            t_host, t_port, t_mode = self._resolve_voice_target(host, port, mode)
+        except VaultLockedError:
+            return _err("请先解锁", code="VAULT_LOCKED")
+        except ValueError as exc:
+            return _err(str(exc), code="BAD_REQUEST")
+        if t_mode == "custom" and not t_host:
+            return _err("请输入服务地址", code="NOT_CONFIGURED")
+        return _vping(t_host, t_port, mode=t_mode)
+
+    def voice_transcribe_asset(
+        self,
+        asset_id: str,
+        note_id: str | None = None,
+        offset_ms: int = 0,
+        lang: str = "zh",
+    ) -> dict[str, Any]:
+        from .vault_codec import read_encrypted_asset_file
+        from .voice_client import voice_transcribe_bytes
+
+        aid = str(asset_id or "").strip().lower()
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            try:
+                dek = self._vault._require_unlocked()
+                raw_bytes, _mime = read_encrypted_asset_file(self._vault.assets_dir, dek, aid)
+                t_host, t_port, t_mode = self._resolve_voice_target()
+            except Exception as exc:
+                return _err(str(exc) or "读取音频资源失败", code="ASSET_ERROR")
+
+        if t_mode == "custom" and not t_host:
+            return _err("未配置语音中继", code="NOT_CONFIGURED")
+
+        res = voice_transcribe_bytes(raw_bytes, host=t_host, port=t_port, mode=t_mode, lang=lang or "zh")
+        if not res.get("ok"):
+            return _err(str(res.get("error") or "语音转文字失败"), code=str(res.get("code") or "VOICE_ERROR"))
+
+        base_off = max(0, int(offset_ms or 0))
+        shifted = [
+            {
+                "startMs": int(s["startMs"]) + base_off,
+                "endMs": int(s["endMs"]) + base_off,
+                "text": s["text"],
+            }
+            for s in (res.get("segments") or [])
+        ]
+        txt = str(res.get("text") or "").strip()
+        if note_id and txt:
+            with self._lock:
+                if self._vault.is_unlocked and self._vault.has_note(str(note_id)):
+                    self._vault.update_note_ocr_text(str(note_id), txt, append=True)
+        return {
+            "ok": True,
+            "text": txt,
+            "segments": shifted,
+            "durationMs": int(res.get("durationMs") or 0),
+            "elapsedMs": int(res.get("elapsedMs") or 0),
+        }
+
+    def voice_translate(self, text: str, target_lang: str = "en", source_lang: str = "auto") -> dict[str, Any]:
+        from .voice_client import voice_translate_text
+
+        try:
+            t_host, t_port, t_mode = self._resolve_voice_target()
+        except VaultLockedError:
+            return _err("请先解锁", code="VAULT_LOCKED")
+        except ValueError as exc:
+            return _err(str(exc), code="BAD_REQUEST")
+        if t_mode == "custom" and not t_host:
+            return _err("未配置翻译中继", code="NOT_CONFIGURED")
+        return voice_translate_text(
+            text or "",
+            target_lang=target_lang or "en",
+            source_lang=source_lang or "auto",
+            host=t_host,
+            port=t_port,
+            mode=t_mode,
+        )
