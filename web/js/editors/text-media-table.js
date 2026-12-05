@@ -40,6 +40,13 @@ export function formatImageAltMeta(baseAlt = '图片', width = 100, wrap = 'none
   return parts.length ? `${cleanBase}|${parts.join(',')}` : cleanBase;
 }
 
+export function computeLinearImageResizePct(startPct, dxPx, hostWidthPx, dir = 1) {
+  const safeHost = Math.max(240, Number(hostWidthPx) || 0);
+  const basePct = Math.max(20, Math.min(100, Number.isFinite(Number(startPct)) ? Number(startPct) : 100));
+  const deltaPct = (((Number(dxPx) || 0) * (dir === -1 ? -1 : 1)) / safeHost) * 100;
+  return Math.max(20, Math.min(100, basePct + deltaPct));
+}
+
 export function decorateFigureControls(editable) {
   if (!editable) return;
   editable.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
@@ -452,7 +459,16 @@ export function bindMediaAndTableController({
       if (!fig) return;
       e.preventDefault();
       e.stopPropagation();
-      const hostRect = editable.getBoundingClientRect();
+      try {
+        rh.setPointerCapture?.(e.pointerId);
+      } catch (_) {}
+      const containerEl = fig.parentElement && editable.contains(fig.parentElement) ? fig.parentElement : editable;
+      const cs = window.getComputedStyle(containerEl);
+      const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const contentWidth = Math.max(
+        240,
+        containerEl.clientWidth ? containerEl.clientWidth - padH : containerEl.getBoundingClientRect().width - padH,
+      );
       const figRect = fig.getBoundingClientRect();
       let badge = fig.querySelector('.text-img-size-badge');
       if (!badge) {
@@ -460,15 +476,19 @@ export function bindMediaAndTableController({
         badge.className = 'text-img-size-badge';
         fig.appendChild(badge);
       }
-      const initW = Number(fig.dataset.width) || Math.round((figRect.width / Math.max(1, hostRect.width)) * 100);
+      const startPct = Math.max(20, Math.min(100, (figRect.width / contentWidth) * 100));
+      const initW = Math.round(startPct);
       badge.textContent = `${initW}%`;
       fig.classList.add('is-resizing');
       resizeSession = {
         fig,
+        handle: rh,
+        pointerId: e.pointerId,
         badge,
         startX: e.clientX,
-        startPx: figRect.width,
-        hostWidth: Math.max(200, hostRect.width),
+        startPct,
+        lastPct: initW,
+        hostWidth: contentWidth,
         dir: fig.dataset.wrap === 'right' ? -1 : 1,
       };
       imgActionsPill.classList.add('hidden');
@@ -500,11 +520,16 @@ export function bindMediaAndTableController({
   const onPointerMove = (e) => {
     if (resizeSession) {
       e.preventDefault();
-      const dx = (e.clientX - resizeSession.startX) * resizeSession.dir;
-      const nextPx = resizeSession.startPx + dx;
-      const pct = Math.max(20, Math.min(100, Math.round((nextPx / resizeSession.hostWidth) * 100)));
+      const rawPct = computeLinearImageResizePct(
+        resizeSession.startPct,
+        e.clientX - resizeSession.startX,
+        resizeSession.hostWidth,
+        resizeSession.dir,
+      );
+      const pct = Math.round(rawPct);
+      resizeSession.lastPct = pct;
       resizeSession.fig.dataset.width = String(pct);
-      resizeSession.fig.style.width = `${pct}%`;
+      resizeSession.fig.style.width = `${rawPct.toFixed(2)}%`;
       if (resizeSession.badge) resizeSession.badge.textContent = `${pct}%`;
       return;
     }
@@ -544,6 +569,12 @@ export function bindMediaAndTableController({
 
   const onPointerUp = () => {
     if (resizeSession) {
+      if (Number.isFinite(resizeSession.lastPct)) {
+        resizeSession.fig.style.width = `${resizeSession.lastPct}%`;
+      }
+      try {
+        resizeSession.handle?.releasePointerCapture?.(resizeSession.pointerId);
+      } catch (_) {}
       resizeSession.fig.classList.remove('is-resizing');
       resizeSession.badge?.remove();
       resizeSession = null;
