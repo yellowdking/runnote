@@ -588,6 +588,9 @@ def main(argv: list[str] | None = None) -> int:
             hwnd = get_webview_hwnd(window)
             if hwnd:
                 apply_window_theme(hwnd, api._current_theme)
+            from .voice_client import enable_windows_webview2_microphone
+
+            enable_windows_webview2_microphone(window)
         elif sys.platform == "darwin":
             apply_macos_window_theme(window, api._current_theme)
             ensure_macos_edit_menu()
