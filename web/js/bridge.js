@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.0.0',
+        appVersion: '3.1.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -324,17 +324,18 @@ function browserFallback(method, ...args) {
     case 'scan_lan_topology':
       return { ok: false, error: '仅桌面版支持扫描' };
     case 'sync_get_status': {
-      const isCustom = _fb.sync.relayMode === 'custom';
+      const mode = _fb.sync.relayMode || 'builtin';
+      const statusText = mode === 'custom' ? '自定义中继' : mode === 'builtin_cn' ? '真·官方中继' : '官方中继';
       return {
         ok: true,
         available: true,
         configured: true,
-        relayMode: _fb.sync.relayMode,
+        relayMode: mode,
         hasBuiltinRelay: true,
         deviceLabel: _fb.sync.deviceLabel || DEFAULT_DEVICE_LABEL,
         deviceId: '',
         deviceCount: 0,
-        statusText: isCustom ? '自定义中继' : '官方默认中继',
+        statusText,
       };
     }
     case 'sync_set_device_label': {
@@ -373,6 +374,26 @@ function browserFallback(method, ...args) {
         relayMode: 'builtin',
         latencyMs: 120,
         statusText: '已连通 120ms',
+        status: browserFallback('sync_get_status'),
+      };
+    }
+    case 'sync_use_cn_relay': {
+      const [passcode = '', label = ''] = args;
+      const expectedCode = [49, 48, 48, 49, 120, 120, 98, 111, 120]
+        .map((c) => String.fromCharCode(c))
+        .join('');
+      if (String(passcode || '').trim() !== expectedCode) {
+        return { ok: false, error: '口令错误' };
+      }
+      if (String(label || '').trim()) {
+        _fb.sync.deviceLabel = String(label).trim();
+      }
+      _fb.sync.relayMode = 'builtin_cn';
+      return {
+        ok: true,
+        relayMode: 'builtin_cn',
+        latencyMs: 95,
+        statusText: '已连通 95ms',
         status: browserFallback('sync_get_status'),
       };
     }
@@ -589,6 +610,7 @@ export const api = {
   sync_set_device_label: (label = '') => callPy('sync_set_device_label', label),
   sync_configure_relay: (uri = '', label = DEFAULT_DEVICE_LABEL) => callPy('sync_configure_relay', uri, label),
   sync_use_default_relay: (label = '') => callPy('sync_use_default_relay', label),
+  sync_use_cn_relay: (passcode = '', label = '') => callPy('sync_use_cn_relay', passcode, label),
   sync_ping: () => callPy('sync_ping'),
   sync_pair_offer: (mode = 'qr') => callPy('sync_pair_offer', mode),
   sync_pair_accept: (uriOrCode, label = '') => callPy('sync_pair_accept', uriOrCode, label),
