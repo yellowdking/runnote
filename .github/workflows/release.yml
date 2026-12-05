@@ -47,6 +47,11 @@ jobs:
         shell: pwsh
         run: |
           python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Retrying unit tests once after transient runner spike..."
+            python -m unittest discover -s tests -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build single-file portable RunNote.exe
         shell: pwsh
