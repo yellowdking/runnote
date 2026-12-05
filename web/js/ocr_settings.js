@@ -312,6 +312,54 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   });
 }
 
+export function openCnRelayPasscodePrompt() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-backdrop';
+    overlay.style.zIndex = '2200';
+    overlay.innerHTML = `
+      <div class="modal-card" style="width:min(340px,92vw);" role="dialog" aria-modal="true" aria-label="口令验证">
+        <div class="modal-header">
+          <span class="modal-title">口令验证</span>
+          <button class="icon-btn" type="button" data-cn-close="1">${icons.ui('close', 16)}</button>
+        </div>
+        <div class="modal-body" style="gap:12px;">
+          <input id="cn-relay-pass-input" class="run-input" type="password" placeholder="输入验证口令" autocomplete="off" />
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button class="btn btn-ghost btn-sm" type="button" data-cn-close="1">取消</button>
+            <button id="btn-cn-relay-confirm" class="btn btn-primary btn-sm" type="button">确认</button>
+          </div>
+        </div>
+      </div>
+    `;
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      overlay.remove();
+      resolve(val);
+    };
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay || e.target.closest('[data-cn-close]')) finish(null);
+    });
+    const inp = overlay.querySelector('#cn-relay-pass-input');
+    overlay.querySelector('#btn-cn-relay-confirm')?.addEventListener('click', () => {
+      finish((inp?.value || '').trim());
+    });
+    inp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(null);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        finish((inp.value || '').trim());
+      }
+    });
+    document.body.appendChild(overlay);
+    setTimeout(() => inp?.focus(), 20);
+  });
+}
+
 export function bindSettingsSyncRelayControls({
   $,
   escapeHtml,
@@ -329,17 +377,20 @@ export function bindSettingsSyncRelayControls({
     relayMode: 'builtin',
     hasBuiltinRelay: true,
     deviceLabel: defaultDeviceLabel,
-    statusText: '官方默认中继',
+    statusText: '官方中继',
   };
   let setRelayChoice = 'builtin';
   let setRelayPingText = '';
   let setRelayPingOk = null;
   let setRelayUriDraft = '';
   let setRelayLabelDraft = defaultDeviceLabel;
+  let builtinTapCount = 0;
+  let builtinLastTapAt = 0;
 
   const renderSetRelayBox = () => {
     if (!setRelayBox.isConnected) return;
     const isCustomSaved = setRelayStatus.relayMode === 'custom';
+    const isCnSaved = setRelayStatus.relayMode === 'builtin_cn';
     const dotCls = !setRelayStatus.available
       ? 'err'
       : setRelayPingOk === true
@@ -351,14 +402,14 @@ export function bindSettingsSyncRelayControls({
       ? '未检测到同步组件'
       : setRelayPingText
       ? setRelayPingText
-      : setRelayStatus.statusText || (isCustomSaved ? '自定义中继' : '官方默认中继');
+      : setRelayStatus.statusText || (isCustomSaved ? '自定义中继' : isCnSaved ? '真·官方中继' : '官方中继');
     const curLabel = setRelayLabelDraft || setRelayStatus.deviceLabel || defaultDeviceLabel;
 
     setRelayBox.innerHTML = `
       <div class="relay-bar-head">
         <span class="relay-status-chip">
           <span class="relay-dot ${dotCls}"></span>
-          <span>同步中继：${escapeHtml(statusLabel)}</span>
+          <span>${escapeHtml(statusLabel)}</span>
         </span>
         <div class="relay-bar-controls">
           <div class="pill-tabs pill-tabs-sm">
@@ -422,7 +473,44 @@ export function bindSettingsSyncRelayControls({
     });
 
     $('btn-set-relay-builtin')?.addEventListener('click', async () => {
+      const now = Date.now();
+      builtinTapCount = now - builtinLastTapAt <= 2500 ? builtinTapCount + 1 : 1;
+      builtinLastTapAt = now;
       setRelayChoice = 'builtin';
+
+      if (builtinTapCount >= 7) {
+        builtinTapCount = 0;
+        const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || defaultDeviceLabel;
+        if (setRelayStatus.relayMode === 'builtin_cn') {
+          const res = await api.sync_use_default_relay(lbl);
+          if (!res.ok) return notify(res.error || '切换失败', 'error');
+          setRelayPingText = '';
+          setRelayPingOk = null;
+          const st = res.status || (await api.sync_get_status());
+          if (st?.ok) {
+            setRelayStatus = st;
+            setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
+          }
+          notify('已切换为官方中继', 'info');
+          renderSetRelayBox();
+          return;
+        }
+        const code = await openCnRelayPasscodePrompt();
+        if (code === null) return;
+        const res = await api.sync_use_cn_relay(code, lbl);
+        if (!res.ok) return notify(res.error || '口令错误', 'error');
+        setRelayPingText = '';
+        setRelayPingOk = null;
+        const st = res.status || (await api.sync_get_status());
+        if (st?.ok) {
+          setRelayStatus = st;
+          setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
+        }
+        notify('已切换为真·官方中继', 'info');
+        renderSetRelayBox();
+        return;
+      }
+
       if (setRelayStatus.relayMode === 'custom') {
         const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || defaultDeviceLabel;
         const res = await api.sync_use_default_relay(lbl);
@@ -434,7 +522,7 @@ export function bindSettingsSyncRelayControls({
           setRelayStatus = st;
           setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
         }
-        notify('已切换为官方默认中继', 'info');
+        notify('已切换为官方中继', 'info');
       }
       renderSetRelayBox();
     });
@@ -452,7 +540,8 @@ export function bindSettingsSyncRelayControls({
       if (!setRelayBox.isConnected) return;
       if (res.ok) {
         setRelayPingOk = true;
-        setRelayPingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        setRelayPingText = setRelayStatus.relayMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
         setRelayPingOk = false;
         setRelayPingText = res.error || '连接失败';
@@ -472,7 +561,7 @@ export function bindSettingsSyncRelayControls({
         setRelayStatus = st;
         setRelayLabelDraft = st.deviceLabel || setRelayLabelDraft;
       }
-      notify('已切换为官方默认中继', 'info');
+      notify('已切换为官方中继', 'info');
       renderSetRelayBox();
     });
 
