@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.2.0',
+        appVersion: '3.3.0',
         isPortable: true,
       };
     case 'init_vault': {
