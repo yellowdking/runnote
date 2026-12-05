@@ -323,6 +323,40 @@ def _parse_gfm_delimiter(raw_line: str) -> list[str | None] | None:
     return aligns
 
 
+def parse_image_alt_meta(raw_alt: str) -> tuple[str, int, str]:
+    s = (raw_alt or "").strip()
+    if "|" not in s:
+        return (s or "图片"), 100, "none"
+    base, meta = s.rsplit("|", 1)
+    w_val: int | None = None
+    wrap_val = "none"
+    matched = False
+    for token in meta.split(","):
+        tok = token.strip().lower()
+        if tok.startswith("w=") and tok[2:].isdigit():
+            w_val = max(20, min(100, int(tok[2:])))
+            matched = True
+        elif tok.startswith("wrap=") and tok[5:] in ("none", "left", "right"):
+            wrap_val = tok[5:]
+            matched = True
+    if not matched:
+        return (s or "图片"), 100, "none"
+    eff_w = w_val if w_val is not None else (45 if wrap_val in ("left", "right") else 100)
+    return (base.strip() or "图片"), eff_w, wrap_val
+
+
+def format_image_alt_meta(base_alt: str, width: int = 100, wrap: str = "none") -> str:
+    clean_base = (base_alt or "").split("|")[0].replace("]", "").strip() or "图片"
+    w = max(20, min(100, int(width or 100)))
+    wr = wrap if wrap in ("left", "right") else "none"
+    parts: list[str] = []
+    if w != 100:
+        parts.append(f"w={w}")
+    if wr != "none":
+        parts.append(f"wrap={wr}")
+    return f"{clean_base}|{','.join(parts)}" if parts else clean_base
+
+
 def markdown_to_html(md_text: str) -> str:
     """Convert clean Markdown (including GFM pipe tables) to sanitized RunNote text-editor HTML."""
     lines = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -460,10 +494,12 @@ def markdown_to_html(md_text: str) -> str:
         m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
         if m_img:
             _close_list()
-            alt_esc = html.escape(m_img.group(1), quote=True)
+            base_alt, img_w, img_wrap = parse_image_alt_meta(m_img.group(1))
+            alt_esc = html.escape(base_alt, quote=True)
             aid = m_img.group(2).lower()
+            wrap_attr = f' data-wrap="{img_wrap}"' if img_wrap in ("left", "right") else ""
             out.append(
-                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="100">'
+                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="{img_w}"{wrap_attr}>'
                 f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
             )
             idx += 1
@@ -606,9 +642,20 @@ def html_to_markdown(html_text: str) -> str:
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    def _figure_to_md(m: re.Match) -> str:
+        full_fig = m.group(0)
+        aid = m.group(1).lower()
+        m_w = re.search(r'data-width=["\'](\d+)["\']', full_fig, re.IGNORECASE)
+        m_wr = re.search(r'data-wrap=["\'](none|left|right)["\']', full_fig, re.IGNORECASE)
+        m_alt = re.search(r'<img[^>]*\balt=["\']([^"\']*)["\']', full_fig, re.IGNORECASE)
+        _, parsed_w, parsed_wr = parse_image_alt_meta(html.unescape(m_alt.group(1)) if m_alt else "image")
+        w = int(m_w.group(1)) if m_w else parsed_w
+        wr = m_wr.group(1).lower() if m_wr else parsed_wr
+        return f"\n![{format_image_alt_meta('image', w, wr)}](asset://{aid})\n"
+
     s = re.sub(
         r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
-        r"\n![image](asset://\1)\n",
+        _figure_to_md,
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
