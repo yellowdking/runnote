@@ -222,9 +222,12 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     canvas.style.cursor = activeTool === 'eraser' ? 'cell' : activeTool === 'browse' ? 'default' : 'crosshair';
   };
 
+  let pointerDownPos = null;
+
   const onCanvasPointerDown = (e) => {
     if (activeTool === 'browse' || e.button !== 0) return;
     e.preventDefault();
+    pointerDownPos = { clientX: e.clientX, clientY: e.clientY };
     drawing = true;
     canvas.setPointerCapture?.(e.pointerId);
     const rect = canvas.getBoundingClientRect();
@@ -266,9 +269,26 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     }
   };
 
-  const onCanvasPointerUp = () => {
+  const onCanvasPointerUp = (e) => {
     if (!drawing) return;
     drawing = false;
+    const isTap =
+      pointerDownPos &&
+      e &&
+      Math.hypot((e.clientX || 0) - pointerDownPos.clientX, (e.clientY || 0) - pointerDownPos.clientY) < 5;
+    pointerDownPos = null;
+    if (isTap && e) {
+      canvas.style.pointerEvents = 'none';
+      const underEl = document.elementFromPoint(e.clientX, e.clientY);
+      canvas.style.pointerEvents = activeTool === 'browse' ? 'none' : 'auto';
+      const docCard = underEl?.closest?.('.rn-doc-block');
+      if (docCard) {
+        currentStroke = null;
+        renderInk();
+        docCard.click();
+        return;
+      }
+    }
     if (currentStroke) {
       strokes.push(currentStroke);
       currentStroke = null;
@@ -330,6 +350,9 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
 
   const onKeyDownCapture = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (document.querySelector('.doc-modal-backdrop')) {
+      return;
+    }
     if (e.key === 'Escape') {
       const lb = document.querySelector('.lightbox-backdrop');
       if (lb) {

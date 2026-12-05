@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.3.1',
+        appVersion: '3.4.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -694,6 +694,16 @@ export const api = {
     callPy('voice_transcribe_asset', assetId, noteId, offsetMs, lang),
   voice_translate: (text, targetLang = 'en', sourceLang = 'auto') =>
     callPy('voice_translate', text, targetLang, sourceLang),
+
+  /* ---------- 内嵌文档 / 表格 / 演示 ---------- */
+  office_pick_file: () => callPy('office_pick_file'),
+  office_create_blank: (kind = 'doc') => callPy('office_create_blank', kind),
+  office_parse_asset: (assetId, fileName = '', mime = '') =>
+    callPy('office_parse_asset', assetId, fileName, mime),
+  office_save_edited: (payload, fileName = '', mime = '') =>
+    callPy('office_save_edited', payload, fileName, mime),
+  office_export_asset: (assetId, fileName = '') => callPy('office_export_asset', assetId, fileName),
+  office_open_external: (assetId, fileName = '') => callPy('office_open_external', assetId, fileName),
 };
 
 export default api;
