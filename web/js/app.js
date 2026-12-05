@@ -12,6 +12,7 @@ import {
   renderUnlockScreen,
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
+import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
 import {
   RELAY_DEPLOY_CMD,
   bindSyncAppContext,
@@ -116,6 +117,7 @@ const els = {
   tagInput: $('note-tag-input'),
   btnNotePushSync: $('btn-note-push-sync'),
   btnNoteAutoPush: $('btn-note-autopush'),
+  btnNotePreview: $('btn-note-preview'),
   btnNotePin: $('btn-note-pin'),
   btnNoteFav: $('btn-note-fav'),
   btnNoteDup: $('btn-note-dup'),
@@ -961,6 +963,7 @@ function initStaticUI() {
   els.btnOpenSettings.innerHTML = icons.ui('settings', 16);
   els.iconSearchSlot.innerHTML = icons.ui('search', 14);
   els.btnNewNote.innerHTML = `${icons.ui('plus', 14)}<span>新建</span>`;
+  if (els.btnNotePreview) els.btnNotePreview.innerHTML = PRESENTER_ICON_SVG;
   els.btnNotePin.innerHTML = icons.ui('pin', 15);
   els.btnNoteFav.innerHTML = icons.ui('star', 15);
   els.btnNoteDup.innerHTML = icons.ui('duplicate', 15);
@@ -1214,6 +1217,17 @@ function initStaticUI() {
     els.tagInput.value = '';
     renderNoteMetaBar();
     scheduleSave();
+  });
+
+  els.btnNotePreview?.addEventListener('click', () => {
+    openNotePresenter({
+      state,
+      flushPendingSave,
+      closePopovers,
+      closeModals,
+      escapeHtml,
+      notify,
+    });
   });
 
   els.btnNotePin.addEventListener('click', async () => {
