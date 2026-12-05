@@ -20,6 +20,7 @@ import {
   openTranslateModal,
   openVoiceNotePickerModal,
 } from './voice-editor.js';
+import { convertVideoFileToGifDataUrl, isVideoFile } from './video-gif.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
@@ -601,7 +602,7 @@ export function createEditor(container, note, ctx) {
 
   const imgFileInput = document.createElement('input');
   imgFileInput.type = 'file';
-  imgFileInput.accept = 'image/*';
+  imgFileInput.accept = 'image/*,video/*,.mp4,.mov,.webm,.m4v,.avi,.mkv,.ogv';
   imgFileInput.multiple = true;
   imgFileInput.style.display = 'none';
   wrap.appendChild(imgFileInput);
@@ -1070,6 +1071,8 @@ export function createEditor(container, note, ctx) {
       hideImgPillTimer = null;
     }
     hoveredFigure = fig;
+    const isGif = String(fig.querySelector('img')?.getAttribute('src') || '').startsWith('data:image/gif');
+    imgActionsPill.querySelector('[data-img-act="crop"]')?.classList.toggle('hidden', isGif);
     mediaTableCtrl?.syncWrapButtons?.(fig);
     const rect = fig.getBoundingClientRect();
     imgActionsPill.classList.remove('hidden');
@@ -1740,7 +1743,33 @@ export function createEditor(container, note, ctx) {
   }
 
   async function insertImageFile(file) {
-    if (!file || !file.type?.startsWith('image/') || destroyed) return;
+    if (!file || destroyed) return;
+    if (isVideoFile(file)) {
+      ctx.onNotify?.('正在转换动图…', 'info');
+      let gifDataUrl = '';
+      try {
+        gifDataUrl = await convertVideoFileToGifDataUrl(file);
+      } catch (err) {
+        ctx.onNotify?.(err?.message || '动图转换失败', 'error');
+        return;
+      }
+      if (!gifDataUrl || destroyed) return;
+      const assetRes = await ctx.onSaveAsset(gifDataUrl, 'image/gif');
+      if (destroyed) return;
+      if (!assetRes?.assetId) {
+        ctx.onNotify?.(assetRes?.error || '动图保存失败', 'error');
+        return;
+      }
+      const assetId = assetRes.assetId;
+      const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="100"><img src="${gifDataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="动图" /></figure><p><br></p>`;
+      editable.focus();
+      document.execCommand('insertHTML', false, html);
+      decorateFigureControls(editable);
+      emitChange();
+      ctx.onNotify?.('已插入动图', 'info');
+      return;
+    }
+    if (!file.type?.startsWith('image/')) return;
     const dataUrl = await readFileAsDataUrl(file);
     if (destroyed) return;
     const assetRes = await ctx.onSaveAsset(dataUrl, file.type || 'image/png');
@@ -1758,7 +1787,7 @@ export function createEditor(container, note, ctx) {
   }
 
   imgFileInput.addEventListener('change', async () => {
-    const picked = [...(imgFileInput.files || [])].filter((f) => f.type?.startsWith('image/'));
+    const picked = [...(imgFileInput.files || [])].filter((f) => f.type?.startsWith('image/') || isVideoFile(f));
     imgFileInput.value = '';
     if (!picked.length) return;
     restoreEditableRange();
@@ -1862,6 +1891,11 @@ export function createEditor(container, note, ctx) {
         }
         if (item.kind === 'file') {
           const f = item.getAsFile();
+          if (isVideoFile(f)) {
+            e.preventDefault();
+            await insertImageFile(f);
+            return;
+          }
           if (isPdfFile(f)) {
             e.preventDefault();
             const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
@@ -1900,7 +1934,7 @@ export function createEditor(container, note, ctx) {
     dragDepth = 0;
     wrap.classList.remove('is-dragover');
     const allFiles = [...(e.dataTransfer?.files || [])];
-    const files = allFiles.filter((f) => f.type?.startsWith('image/') || isPdfFile(f));
+    const files = allFiles.filter((f) => f.type?.startsWith('image/') || isVideoFile(f) || isPdfFile(f));
     if (!files.length) return;
     e.preventDefault();
     const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
