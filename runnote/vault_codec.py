@@ -41,12 +41,12 @@ DEFAULT_OCR_PORT = 18620
 SORT_STEP = 1000.0
 SORT_REBALANCE_EPS = 1e-4
 
-VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology"}
+VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology", "voice"}
 TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
-_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\(asset://[a-f0-9]{64}\)", re.IGNORECASE)
+_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -491,6 +491,14 @@ def markdown_to_html(md_text: str) -> str:
             idx += 1
             continue
 
+        m_voice = re.match(r"^!\[[^\]]*\]\(voice://([A-Za-z0-9_-]{1,96})\)$", stripped)
+        if m_voice:
+            _close_list()
+            vid = html.escape(m_voice.group(1), quote=True)
+            out.append(f'<div class="rn-voice-block" contenteditable="false" data-voice-id="{vid}"></div>')
+            idx += 1
+            continue
+
         m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
         if m_img:
             _close_list()
@@ -531,61 +539,9 @@ def _inline_html_to_md(fragment: str) -> str:
 
 
 def _html_table_to_md(table_inner: str) -> str:
-    tr_matches = re.findall(r"<tr[^>]*>(.*?)</tr>", table_inner, flags=re.IGNORECASE | re.DOTALL)
-    if not tr_matches:
-        return ""
-    parsed_rows: list[list[str]] = []
-    parsed_aligns: list[list[str | None]] = []
-    for tr_html in tr_matches:
-        cell_matches = re.findall(
-            r"<(?:th|td)([^>]*)>(.*?)</(?:th|td)>",
-            tr_html,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if not cell_matches:
-            continue
-        row_vals: list[str] = []
-        row_aligns: list[str | None] = []
-        for attrs, cell_inner in cell_matches:
-            m_al = re.search(r'\balign\s*=\s*["\']?(left|center|right)["\']?', attrs, flags=re.IGNORECASE)
-            if not m_al:
-                m_al = re.search(r"text-align\s*:\s*(left|center|right)", attrs, flags=re.IGNORECASE)
-            row_aligns.append(m_al.group(1).lower() if m_al else None)
-            cleaned_inner = re.sub(r"<br\s*/?>", " ", cell_inner, flags=re.IGNORECASE)
-            md_cell = _inline_html_to_md(cleaned_inner)
-            md_cell = re.sub(r"[\r\n]+", " ", md_cell)
-            md_cell = re.sub(r"\s+", " ", md_cell).strip().replace("|", r"\|")
-            row_vals.append(md_cell)
-        parsed_rows.append(row_vals)
-        parsed_aligns.append(row_aligns)
+    from .voice_client import html_table_to_markdown
 
-    if not parsed_rows:
-        return ""
-    col_count = max(len(r) for r in parsed_rows)
-    if col_count == 0:
-        return ""
-
-    hdr = parsed_rows[0] + [""] * (col_count - len(parsed_rows[0]))
-    hdr_al = parsed_aligns[0] + [None] * (col_count - len(parsed_aligns[0]))
-    delims: list[str] = []
-    for al in hdr_al:
-        if al == "left":
-            delims.append(":---")
-        elif al == "center":
-            delims.append(":---:")
-        elif al == "right":
-            delims.append("---:")
-        else:
-            delims.append("---")
-
-    out_lines = [
-        "| " + " | ".join(hdr) + " |",
-        "| " + " | ".join(delims) + " |",
-    ]
-    for row in parsed_rows[1:]:
-        padded = row + [""] * (col_count - len(row))
-        out_lines.append("| " + " | ".join(padded) + " |")
-    return "\n".join(out_lines)
+    return html_table_to_markdown(table_inner, _inline_html_to_md)
 
 
 def html_to_markdown(html_text: str) -> str:
@@ -653,6 +609,12 @@ def html_to_markdown(html_text: str) -> str:
         wr = m_wr.group(1).lower() if m_wr else parsed_wr
         return f"\n![{format_image_alt_meta('image', w, wr)}](asset://{aid})\n"
 
+    s = re.sub(
+        r'<div[^>]*data-voice-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
+        r"\n![语音](voice://\1)\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     s = re.sub(
         r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
         _figure_to_md,
@@ -723,14 +685,25 @@ def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
         for emb in diagrams:
             if isinstance(emb, dict) and emb.get("title"):
                 parts.append(str(emb["title"]))
+        from .voice_client import extract_text_voice_clips_search
+
+        v_parts, v_cnt = extract_text_voice_clips_search(sanitized)
+        parts.extend(v_parts)
         combined_refs = f"{sanitized.get('html', '')}\n{sanitized.get('markdown', '')}"
         img_assets = set(ASSET_HEX_RE.findall(combined_refs.lower()))
         if plain:
             excerpt = plain[:96]
+        elif v_cnt > 0:
+            excerpt = f"[语音 · {v_cnt}段]"
         elif img_assets:
             excerpt = f"[图片 · {len(img_assets)}张]"
         elif diagrams:
             excerpt = f"[关联图示 · {len(diagrams)}]"
+    elif ntype == "voice":
+        from .voice_client import extract_voice_search_and_excerpt
+
+        v_parts, excerpt = extract_voice_search_and_excerpt(content if isinstance(content, dict) else {})
+        parts.extend(v_parts)
     elif ntype == "mindmap":
         nodes = content.get("nodes") or {}
         labels = [str(n.get("text", "")).strip() for n in nodes.values() if n.get("text")]
@@ -853,6 +826,11 @@ def default_config() -> dict[str, Any]:
             "host": "",
             "port": DEFAULT_OCR_PORT,
             "autoIndex": True,
+        },
+        "voice": {
+            "mode": "builtin",
+            "host": "",
+            "port": 18630,
         },
     }
 
@@ -1428,7 +1406,6 @@ def purge_expired_trash_in_vault(
     retention_days: int = 30,
     now_sec: float | None = None,
 ) -> tuple[int, bool]:
-    """Purge trashed notes older than `retention_days` and backfill missing `trashedAt` with `utc_now_iso()`."""
     import shutil
     import time as _time
 
@@ -1444,7 +1421,6 @@ def purge_expired_trash_in_vault(
         raw_ts = str(entry.get("trashedAt") or "").strip()
         parsed = parse_iso_to_epoch(raw_ts) if raw_ts else None
         if parsed is None:
-            # Legacy soft-deleted note without trashedAt: start 30-day countdown from first scan
             entry["trashedAt"] = now_iso
             index_dirty = True
             npath = vault._note_path(note_id)
@@ -1457,40 +1433,28 @@ def purge_expired_trash_in_vault(
                 except Exception:
                     pass
             continue
-
         elapsed = cur_sec - float(parsed)
         if elapsed <= 0:
-            # Clock rollback guard: skip safely
             continue
         if elapsed >= cutoff_sec:
-            npath = vault._note_path(note_id)
-            if npath.is_file():
-                npath.unlink(missing_ok=True)
-            hdir = vault._note_history_dir(note_id)
-            if hdir.is_dir():
-                shutil.rmtree(hdir, ignore_errors=True)
+            vault._note_path(note_id).unlink(missing_ok=True)
+            shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
             vault._last_snapshot_meta.pop(note_id, None)
             vault._index.pop(note_id, None)
             purged += 1
             index_dirty = True
-
     return purged, index_dirty
 
 
 def empty_all_trash_in_vault(vault: Any) -> int:
-    """Permanently remove all trashed notes and their history directories."""
     import shutil
 
     removed = 0
     for note_id, entry in list(vault._index.items()):
         if not bool(entry.get("trashed", False)):
             continue
-        npath = vault._note_path(note_id)
-        if npath.is_file():
-            npath.unlink(missing_ok=True)
-        hdir = vault._note_history_dir(note_id)
-        if hdir.is_dir():
-            shutil.rmtree(hdir, ignore_errors=True)
+        vault._note_path(note_id).unlink(missing_ok=True)
+        shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
         vault._last_snapshot_meta.pop(note_id, None)
         vault._index.pop(note_id, None)
         removed += 1
