@@ -1,6 +1,7 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import { openQuickCaptureModal, openRelayInlineModal } from './modals.js';
+import { openCnRelayPasscodePrompt } from './ocr_settings.js';
 import {
   bindHistoryContext,
   openNewNotebookModal,
@@ -150,10 +151,12 @@ async function openSyncModal(initialTab = '') {
     relayMode: 'builtin',
     hasBuiltinRelay: true,
     deviceLabel: DEFAULT_DEVICE_LABEL,
-    statusText: '官方默认中继',
+    statusText: '官方中继',
   };
   let pingText = '';
   let pingOk = null;
+  let builtinTapCount = 0;
+  let builtinLastTapAt = 0;
   let devices = [];
   let inboxItems = [];
   let lastReceivedItems = [];
@@ -422,7 +425,7 @@ async function openSyncModal(initialTab = '') {
       ? 'err'
       : 'ok';
     const defaultStatusText =
-      syncStatus.statusText || (syncStatus.relayMode === 'custom' ? '自定义中继' : '官方默认中继');
+      syncStatus.statusText || (syncStatus.relayMode === 'custom' ? '自定义中继' : syncStatus.relayMode === 'builtin_cn' ? '真·官方中继' : '官方中继');
     const statusLabel = !syncStatus.available
       ? '未检测到同步组件'
       : pingText
@@ -465,7 +468,36 @@ async function openSyncModal(initialTab = '') {
     });
 
     $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
+      const now = Date.now();
+      builtinTapCount = now - builtinLastTapAt <= 2500 ? builtinTapCount + 1 : 1;
+      builtinLastTapAt = now;
       relayChoice = 'builtin';
+
+      if (builtinTapCount >= 7) {
+        builtinTapCount = 0;
+        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
+        if (syncStatus.relayMode === 'builtin_cn') {
+          const res = await api.sync_use_default_relay(label);
+          if (!res.ok) return notify(res.error || '切换失败', 'error');
+          pingText = '';
+          pingOk = null;
+          await loadSyncData(true);
+          notify('已切换为官方中继', 'info');
+          renderSyncBody();
+          return;
+        }
+        const code = await openCnRelayPasscodePrompt();
+        if (code === null) return;
+        const res = await api.sync_use_cn_relay(code, label);
+        if (!res.ok) return notify(res.error || '口令错误', 'error');
+        pingText = '';
+        pingOk = null;
+        await loadSyncData(true);
+        notify('已切换为真·官方中继', 'info');
+        renderSyncBody();
+        return;
+      }
+
       if (syncStatus.relayMode === 'custom') {
         const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
         const res = await api.sync_use_default_relay(label);
@@ -473,7 +505,7 @@ async function openSyncModal(initialTab = '') {
         pingText = '';
         pingOk = null;
         await loadSyncData(true);
-        notify('已切换为官方默认中继', 'info');
+        notify('已切换为官方中继', 'info');
       }
       renderSyncBody();
     });
@@ -519,7 +551,7 @@ async function openSyncModal(initialTab = '') {
       pingOk = null;
       relayChoice = 'builtin';
       await loadSyncData(true);
-      notify('已切换为官方默认中继', 'info');
+      notify('已切换为官方中继', 'info');
       renderSyncBody();
     });
 
@@ -531,7 +563,8 @@ async function openSyncModal(initialTab = '') {
       if (!backdrop.isConnected) return;
       if (res.ok) {
         pingOk = true;
-        pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        pingText = syncStatus.relayMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
         pingOk = false;
         pingText = res.error || '连接失败';
