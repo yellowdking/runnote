@@ -46,7 +46,7 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
-_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
+_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -499,6 +499,14 @@ def markdown_to_html(md_text: str) -> str:
             idx += 1
             continue
 
+        m_doc = re.match(r"^!\[[^\]]*\]\(doc://([A-Za-z0-9_-]{1,96})\)$", stripped)
+        if m_doc:
+            _close_list()
+            did = html.escape(m_doc.group(1), quote=True)
+            out.append(f'<div class="rn-doc-block" contenteditable="false" data-doc-id="{did}"></div>')
+            idx += 1
+            continue
+
         m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
         if m_img:
             _close_list()
@@ -616,6 +624,12 @@ def html_to_markdown(html_text: str) -> str:
         flags=re.IGNORECASE | re.DOTALL,
     )
     s = re.sub(
+        r'<div[^>]*data-doc-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
+        r"\n![文档](doc://\1)\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
         r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
         _figure_to_md,
         s,
@@ -689,10 +703,16 @@ def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
 
         v_parts, v_cnt = extract_text_voice_clips_search(sanitized)
         parts.extend(v_parts)
+        doc_atts = [d for d in (sanitized.get("docAttachments") or []) if isinstance(d, dict)]
+        for d in doc_atts:
+            if d.get("fileName"):
+                parts.append(str(d["fileName"]))
         combined_refs = f"{sanitized.get('html', '')}\n{sanitized.get('markdown', '')}"
         img_assets = set(ASSET_HEX_RE.findall(combined_refs.lower()))
         if plain:
             excerpt = plain[:96]
+        elif doc_atts:
+            excerpt = f"[文档 · {len(doc_atts)}]"
         elif v_cnt > 0:
             excerpt = f"[语音 · {v_cnt}段]"
         elif img_assets:
