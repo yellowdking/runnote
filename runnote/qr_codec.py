@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -10,6 +12,41 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_CN_RELAY_DOMAIN = b"runnote:builtin-relay-cn:v1"
+_CN_RELAY_SEALED_HEX = (
+    "a0b3d70855f8a936e8f3f5045d81f100c56d3110c9bb284749f5e7d70e6d67a8"
+    "17689f017a429b8d3ffe94b04beb9d8aade48ab1208b831186d0c32ead4a5f36"
+    "befa298100922ba79ede42f3caa6521eb74486b12d0cc91a659efabedd2bd317"
+    "44e1ce81275be6d38de4a68cde30fee5701f71e6001004e34777dc83f02f3277"
+    "664f48f6ea7a87d003fb55c60e6f54da86314e1040153e6a91e26d9a95ae7b8c"
+    "c1224b3ce412aa472f3afe89"
+)
+_CN_RELAY_PASS_SHA256 = "3653351a69ff17d6cc59561cc83999e5e727b8d65a900def8baf079d3a64328a"
+
+
+def unseal_cn_builtin_relay_uri(app_id: str = "com.yellowdking.runnote") -> str:
+    """Unseal the secondary mainland official relay URI strictly in memory."""
+    try:
+        raw = bytes.fromhex(_CN_RELAY_SEALED_HEX)
+        key = app_id.encode("utf-8")
+        stream = bytearray()
+        ctr = 0
+        while len(stream) < len(raw):
+            stream.extend(hmac.new(key, _CN_RELAY_DOMAIN + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
+            ctr += 1
+        uri = bytes(a ^ b for a, b in zip(raw, stream[: len(raw)])).decode("utf-8").strip()
+        return uri if uri.lower().startswith("synctool://relay") else ""
+    except Exception:
+        return ""
+
+
+def verify_cn_relay_passcode(passcode: str) -> bool:
+    cand = (passcode or "").strip()
+    if not cand:
+        return False
+    digest = hashlib.sha256(f"runnote:cn-relay:{cand}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, _CN_RELAY_PASS_SHA256)
 
 _ASSET_ID_RE = re.compile(r"^[a-f0-9]{64}$")
 _HTML_ASSET_RE = re.compile(r'data-asset-id=["\']([a-f0-9]{64})["\']', re.IGNORECASE)
