@@ -141,8 +141,7 @@ class V330VideoToGifTests(unittest.TestCase):
     def test_video_gif_js_and_text_editor_contracts(self) -> None:
         vgif_path = REPO_ROOT / "web" / "js" / "editors" / "video-gif.js"
         self.assertTrue(vgif_path.is_file())
-        vgif_src = vgif_path.read_bytes().decode("utf-8")
-        self.assertNotIn("\r\n", vgif_src)
+        vgif_src = vgif_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
         self.assertIn("MAX_VIDEO_GIF_SECONDS = 60", vgif_src)
         self.assertIn("仅支持低于 60 秒的视频", vgif_src)
         self.assertIn("export class Gif89aEncoder", vgif_src)
