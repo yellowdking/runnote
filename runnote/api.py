@@ -894,6 +894,15 @@ class RunNoteApi:
 
         return self._run_sync(_do)
 
+    def sync_use_cn_relay(self, passcode: str = "", label: str = "") -> dict[str, Any]:
+        def _do(e):
+            res = e.use_cn_relay(passcode=passcode or "", device_label=label or "")
+            if res.get("ok") and "status" not in res:
+                res["status"] = e.get_status()
+            return res
+
+        return self._run_sync(_do)
+
     def sync_ping(self) -> dict[str, Any]:
         return self._run_sync(lambda e: e.ping())
 
