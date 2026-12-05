@@ -2553,8 +2553,10 @@ body.is-dragging-note .ocr-result-card {
 }
 
 .text-content figure.text-image-wrap {
+  display: block;
   position: relative;
   box-sizing: border-box;
+  width: 100%;
   margin: 12px 0;
   max-width: 100%;
   transition: box-shadow 120ms var(--ease-run);
@@ -2564,6 +2566,8 @@ body.is-dragging-note .ocr-result-card {
   display: block;
   width: 100%;
   height: auto;
+  max-height: none;
+  object-fit: initial;
   cursor: zoom-in;
 }
 
@@ -2619,13 +2623,14 @@ body.is-dragging-note .ocr-result-card {
   position: absolute;
   right: 6px;
   bottom: 6px;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 5px;
   background: var(--accent);
   border: 2px solid var(--bg-surface);
   box-shadow: var(--shadow-xs);
   cursor: nwse-resize;
+  touch-action: none;
   opacity: 0;
   transition: opacity 120ms var(--ease-run), transform 120ms var(--ease-run);
 }
