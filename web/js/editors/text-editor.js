@@ -21,6 +21,13 @@ import {
   openVoiceNotePickerModal,
 } from './voice-editor.js';
 import { convertVideoFileToGifDataUrl, isVideoFile } from './video-gif.js';
+import {
+  DOC_ICON_SVG,
+  inferDocMeta,
+  isOfficeAttachmentFile,
+  mountDocBlockController,
+  openInsertDocPopover,
+} from './doc-attachment.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
@@ -204,10 +211,14 @@ function markdownToHtml(md = '') {
       out.push('<hr />');
     } else {
       const voiceBlockMatch = stripped.match(/^!\[[^\]]*\]\(voice:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
+      const docBlockMatch = stripped.match(/^!\[[^\]]*\]\(doc:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
       const assetImgMatch = stripped.match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
       if (voiceBlockMatch) {
         const vid = escapeHtml(voiceBlockMatch[1]);
         out.push(`<div class="rn-voice-block" contenteditable="false" data-voice-id="${vid}"></div>`);
+      } else if (docBlockMatch) {
+        const did = escapeHtml(docBlockMatch[1]);
+        out.push(`<div class="rn-doc-block" contenteditable="false" data-doc-id="${did}"></div>`);
       } else if (assetImgMatch) {
         const parsedImg = parseImageAltMeta(assetImgMatch[1] || '图片');
         const altText = escapeHtml(parsedImg.alt);
@@ -305,6 +316,7 @@ function sanitizeHtml(html = '') {
       } else if (tag === 'div') {
         allowedAttrs.add('data-todo');
         allowedAttrs.add('data-voice-id');
+        allowedAttrs.add('data-doc-id');
         allowedAttrs.add('contenteditable');
       } else if (tag === 'li') {
         allowedAttrs.add('data-checked');
@@ -331,9 +343,9 @@ function sanitizeHtml(html = '') {
           if (!SAFE_ASSET_ID_RE.test(val.trim())) {
             node.removeAttribute('data-asset-id');
           }
-        } else if (name === 'data-voice-id') {
+        } else if (name === 'data-voice-id' || name === 'data-doc-id') {
           if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
-            node.removeAttribute('data-voice-id');
+            node.removeAttribute(name);
           }
         } else if (name === 'data-width') {
           const w = Number(val);
@@ -368,6 +380,12 @@ function sanitizeHtml(html = '') {
       }
       if (tag === 'div' && node.getAttribute('data-voice-id')) {
         node.classList.add('rn-voice-block');
+        node.setAttribute('contenteditable', 'false');
+        node.innerHTML = '';
+        continue;
+      }
+      if (tag === 'div' && node.getAttribute('data-doc-id')) {
+        node.classList.add('rn-doc-block');
         node.setAttribute('contenteditable', 'false');
         node.innerHTML = '';
         continue;
@@ -471,6 +489,8 @@ function domToMarkdown(rootEl, embeds = []) {
       }
     } else if (child.classList.contains('rn-voice-block') && child.dataset.voiceId) {
       lines.push(`![语音](voice://${child.dataset.voiceId})`);
+    } else if (child.classList.contains('rn-doc-block') && child.dataset.docId) {
+      lines.push(`![文档](doc://${child.dataset.docId})`);
     } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
       const rawAlt = child.querySelector('img')?.getAttribute('alt') || '图片';
@@ -538,7 +558,9 @@ export function createEditor(container, note, ctx) {
   const { valid: normalizedEmbeds, legacyAssetIds } = normalizeDiagramEmbeds(rawContent.embeds);
   let embeds = normalizedEmbeds;
   let voiceClips = Array.isArray(rawContent.voiceClips) ? structuredClone(rawContent.voiceClips) : [];
+  let docAttachments = Array.isArray(rawContent.docAttachments) ? structuredClone(rawContent.docAttachments) : [];
   const voiceBlockControllers = new Map();
+  const docBlockControllers = new Map();
 
   // 撤销栈（仅存剥离 Base64 后的轻量 cleanHtml，避免内存暴涨与撤销裂图）
   const history = [];
@@ -591,6 +613,7 @@ export function createEditor(container, note, ctx) {
       </div>
       <div class="text-toolbar-group">
         <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
+        <button class="text-tool-btn" data-cmd="insert-doc" title="插入文档">${DOC_ICON_SVG}<span>文档</span></button>
         <button class="text-tool-btn" data-cmd="insert-voice" title="插入语音">${VOICE_ICON_SVG}<span>语音</span></button>
         <button class="text-tool-btn accent" data-cmd="embed" title="插入图示">${icons.ui('link', 14)}<span>插入图示</span></button>
         <button class="text-tool-btn" data-cmd="ocr-file" title="识图">${icons.ui('scan', 14)}<span>识图</span></button>
@@ -612,6 +635,13 @@ export function createEditor(container, note, ctx) {
   ocrFileInput.accept = 'image/*,application/pdf,.pdf';
   ocrFileInput.style.display = 'none';
   wrap.appendChild(ocrFileInput);
+
+  const docFileInput = document.createElement('input');
+  docFileInput.type = 'file';
+  docFileInput.accept = '.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.ppt,.pdf,.txt,.md,.rtf';
+  docFileInput.multiple = true;
+  docFileInput.style.display = 'none';
+  wrap.appendChild(docFileInput);
 
   const scrollArea = document.createElement('div');
   scrollArea.className = 'text-editor-scroll';
@@ -1145,11 +1175,18 @@ export function createEditor(container, note, ctx) {
     return voiceClips.filter((c) => c && activeIds.has(c.id));
   }
 
+  function getActiveDocAttachments() {
+    const activeIds = new Set(
+      [...editable.querySelectorAll('.rn-doc-block[data-doc-id]')].map((el) => el.dataset.docId)
+    );
+    return docAttachments.filter((d) => d && activeIds.has(d.id));
+  }
+
   function getContent() {
     const html = serializeCleanHtml();
     const markdown = domToMarkdown(editable, []);
     const clone = editable.cloneNode(true);
-    clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
+    clone.querySelectorAll('.rn-voice-block, .rn-doc-block').forEach((el) => el.remove());
     const plainText = (clone.innerText || '').trim();
     return {
       html,
@@ -1157,6 +1194,7 @@ export function createEditor(container, note, ctx) {
       markdown,
       embeds: structuredClone(embeds),
       voiceClips: structuredClone(getActiveVoiceClips()),
+      docAttachments: structuredClone(getActiveDocAttachments()),
     };
   }
 
@@ -1166,7 +1204,12 @@ export function createEditor(container, note, ctx) {
       historyDebounceTimer = null;
     }
     if (suppressHistory) return;
-    const snap = JSON.stringify({ html: serializeCleanHtml(), embeds, voiceClips: getActiveVoiceClips() });
+    const snap = JSON.stringify({
+      html: serializeCleanHtml(),
+      embeds,
+      voiceClips: getActiveVoiceClips(),
+      docAttachments: getActiveDocAttachments(),
+    });
     if (history[historyIdx] === snap) return;
     history.splice(historyIdx + 1);
     history.push(snap);
@@ -1197,6 +1240,7 @@ export function createEditor(container, note, ctx) {
   async function hydrateImages() {
     decorateFigureControls(editable);
     hydrateVoiceBlocks();
+    hydrateDocBlocks();
     const imgs = editable.querySelectorAll('img[data-asset-id]');
     for (const img of imgs) {
       const assetId = img.dataset.assetId;
@@ -1266,6 +1310,105 @@ export function createEditor(container, note, ctx) {
         voiceBlockControllers.delete(vid);
       }
     }
+  }
+
+  function hydrateDocBlocks(openEditorDocId = '') {
+    const blocks = [...editable.querySelectorAll('.rn-doc-block[data-doc-id]')];
+    const seenIds = new Set();
+    for (const blk of blocks) {
+      const did = blk.dataset.docId;
+      if (!did) continue;
+      seenIds.add(did);
+      blk.setAttribute('contenteditable', 'false');
+      if (docBlockControllers.has(did) && blk.querySelector('.rn-doc-card-inner')) {
+        if (openEditorDocId === did) docBlockControllers.get(did)?.openEditor?.();
+        continue;
+      }
+      if (docBlockControllers.has(did)) {
+        try {
+          docBlockControllers.get(did).destroy();
+        } catch {}
+        docBlockControllers.delete(did);
+      }
+      const att = docAttachments.find((d) => d && d.id === did);
+      if (!att) continue;
+      const ctrl = mountDocBlockController({
+        hostEl: blk,
+        docData: att,
+        ctx,
+        readOnly: Boolean(ctx.readOnly),
+        onMutate(nextDoc) {
+          const idx = docAttachments.findIndex((d) => d && d.id === did);
+          if (idx >= 0) docAttachments[idx] = { ...docAttachments[idx], ...nextDoc, id: did };
+          else docAttachments.push({ ...nextDoc, id: did });
+          emitChange();
+        },
+        onDeleteDoc() {
+          try {
+            ctrl.destroy();
+          } catch {}
+          docBlockControllers.delete(did);
+          docAttachments = docAttachments.filter((d) => d && d.id !== did);
+          blk.remove();
+          emitChange();
+        },
+      });
+      docBlockControllers.set(did, ctrl);
+      if (openEditorDocId === did) ctrl.openEditor?.();
+    }
+    for (const [did, ctrl] of [...docBlockControllers.entries()]) {
+      if (!seenIds.has(did)) {
+        try {
+          ctrl.destroy();
+        } catch {}
+        docBlockControllers.delete(did);
+      }
+    }
+  }
+
+  function insertDocAttachmentBlock(meta, openEditorNow = false) {
+    if (!meta?.assetId || destroyed) return;
+    restoreEditableRange();
+    const did = meta.id || 'doc-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const inferred = inferDocMeta(meta.fileName, meta.mime);
+    const entry = {
+      id: did,
+      assetId: meta.assetId,
+      fileName: meta.fileName || `未命名文档${inferred.ext}`,
+      mime: meta.mime || inferred.mime,
+      docKind: meta.docKind || inferred.docKind,
+      sizeBytes: Number(meta.sizeBytes) || 0,
+      updatedAt: new Date().toISOString(),
+    };
+    docAttachments.push(entry);
+    const html = `<div class="rn-doc-block" contenteditable="false" data-doc-id="${escapeHtml(did)}"></div><p><br></p>`;
+    editable.focus();
+    document.execCommand('insertHTML', false, html);
+    hydrateDocBlocks(openEditorNow ? did : '');
+    emitChange();
+  }
+
+  async function insertDocFromBrowserFile(file) {
+    if (!file || destroyed) return;
+    const dataUrl = await readFileAsDataUrl(file);
+    if (destroyed) return;
+    const inferred = inferDocMeta(file.name, file.type);
+    const assetRes = await ctx.onSaveAsset(dataUrl, inferred.mime);
+    if (destroyed || !assetRes?.assetId) {
+      ctx.onNotify?.(assetRes?.error || '保存文档失败', 'error');
+      return;
+    }
+    insertDocAttachmentBlock(
+      {
+        assetId: assetRes.assetId,
+        fileName: file.name || `文档${inferred.ext}`,
+        mime: assetRes.mime || inferred.mime,
+        docKind: inferred.docKind,
+        sizeBytes: file.size || 0,
+      },
+      false
+    );
+    ctx.onNotify?.('已插入文档', 'info');
   }
 
   function insertVoiceClipBlock(clipPayload, autoRecord = false) {
@@ -1504,6 +1647,40 @@ export function createEditor(container, note, ctx) {
         imgFileInput.value = '';
         imgFileInput.click();
         return;
+      case 'insert-doc': {
+        captureEditableRange();
+        const dBtn = toolbar.querySelector('[data-cmd="insert-doc"]');
+        if (!dBtn) return;
+        openInsertDocPopover(dBtn, {
+          onImportFile: async () => {
+            if (ctx.api?.isDesktop?.() && ctx.api?.office_pick_file) {
+              const pick = await ctx.api.office_pick_file();
+              if (!pick?.ok) {
+                if (!pick?.cancelled) ctx.onNotify?.(pick?.error || '导入失败', 'error');
+                return;
+              }
+              insertDocAttachmentBlock(pick, false);
+              ctx.onNotify?.('已插入文档', 'info');
+              return;
+            }
+            docFileInput.value = '';
+            docFileInput.click();
+          },
+          onCreateBlank: async (kind) => {
+            if (!ctx.api?.office_create_blank) {
+              ctx.onNotify?.('当前环境不支持新建文档', 'error');
+              return;
+            }
+            const res = await ctx.api.office_create_blank(kind);
+            if (!res?.ok) {
+              ctx.onNotify?.(res?.error || '创建失败', 'error');
+              return;
+            }
+            insertDocAttachmentBlock(res, true);
+          },
+        });
+        return;
+      }
       case 'insert-voice': {
         captureEditableRange();
         const vBtn = toolbar.querySelector('[data-cmd="insert-voice"]');
@@ -1878,6 +2055,17 @@ export function createEditor(container, note, ctx) {
     await runOcrOnFile(file, btnRect);
   });
 
+  docFileInput.addEventListener('change', async () => {
+    const picked = [...(docFileInput.files || [])].filter((f) => isOfficeAttachmentFile(f, { includePdf: true }));
+    docFileInput.value = '';
+    if (!picked.length) return;
+    restoreEditableRange();
+    for (const file of picked) {
+      await insertDocFromBrowserFile(file);
+    }
+    captureEditableRange();
+  });
+
   /** 粘贴图片保存至本地资源；粘贴 PDF 直接识别；粘贴外部网页文本自动去杂乱样式 */
   async function handlePaste(e) {
     const items = e.clipboardData?.items;
@@ -1934,12 +2122,16 @@ export function createEditor(container, note, ctx) {
     dragDepth = 0;
     wrap.classList.remove('is-dragover');
     const allFiles = [...(e.dataTransfer?.files || [])];
-    const files = allFiles.filter((f) => f.type?.startsWith('image/') || isVideoFile(f) || isPdfFile(f));
+    const files = allFiles.filter(
+      (f) => f.type?.startsWith('image/') || isVideoFile(f) || isPdfFile(f) || isOfficeAttachmentFile(f)
+    );
     if (!files.length) return;
     e.preventDefault();
     const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
     for (const file of files) {
-      if (isPdfFile(file)) {
+      if (isOfficeAttachmentFile(file)) {
+        await insertDocFromBrowserFile(file);
+      } else if (isPdfFile(file)) {
         await runOcrOnFile(file, btnRect);
       } else {
         await insertImageFile(file);
@@ -2048,6 +2240,9 @@ export function createEditor(container, note, ctx) {
     embeds = parsed.embeds || [];
     if (Array.isArray(parsed.voiceClips)) {
       voiceClips = parsed.voiceClips;
+    }
+    if (Array.isArray(parsed.docAttachments)) {
+      docAttachments = parsed.docAttachments;
     }
     hydrateImages();
     renderEmbeds();
@@ -2164,6 +2359,12 @@ export function createEditor(container, note, ctx) {
         } catch {}
       }
       voiceBlockControllers.clear();
+      for (const ctrl of docBlockControllers.values()) {
+        try {
+          ctrl.destroy();
+        } catch {}
+      }
+      docBlockControllers.clear();
       mediaTableCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('keydown', onDocKeyDown);
