@@ -1,4 +1,4 @@
-"""润记 (RunNote) — Portable Desktop Note, Sketch, MindMap & Network Topology Suite."""
+"""润记 (RunNote) — 温润简洁的离线加密灵感与架构笔记本。"""
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 __app_name__ = "润记"
