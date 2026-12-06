@@ -451,6 +451,8 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
             self.assertEqual(data["CFBundleIdentifier"], BUNDLE_ID)
             self.assertEqual(data["CFBundleDisplayName"], "润记")
             self.assertEqual(data["CFBundleShortVersionString"], "1.4.0")
+            self.assertEqual(data["CFBundleLocalizations"], ["zh_CN", "zh-Hans"])
+            self.assertTrue(data["LSMultipleInstancesProhibited"])
             self.assertTrue(data["NSHighResolutionCapable"])
             self.assertFalse(data["NSRequiresAquaSystemAppearance"])
             self.assertIn("NSLocalNetworkUsageDescription", data)
@@ -476,6 +478,7 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
                 "RunNote_pull_",
                 "RunNote_prof_",
                 "RunNote_burn_",
+                "RunNote_doc_",
             ):
                 d = root / f"{prefix}{dead_pid}_abc"
                 d.mkdir()

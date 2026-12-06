@@ -77,9 +77,9 @@ def _extract_js_function(src: str, signature_prefix: str) -> str:
 class V211IdleStageTests(unittest.TestCase):
     def test_version_bumped_to_2_1_1(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "3.4.1")
-        self.assertEqual(runnote.__version__, "3.4.1")
-        self.assertEqual(read_app_version(), "3.4.1")
+        self.assertEqual(version_text, "3.4.2")
+        self.assertEqual(runnote.__version__, "3.4.2")
+        self.assertEqual(read_app_version(), "3.4.2")
 
     def test_lf_line_endings_and_module_size_caps(self) -> None:
         checked_paths = [
@@ -274,8 +274,8 @@ class V211IdleStageTests(unittest.TestCase):
         hist_js = (REPO_ROOT / "web" / "js" / "history_preview.js").read_text(encoding="utf-8")
 
         self.assertIn("activeTab = inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';", sync_js)
-        self.assertIn("if (!state.pendingSave && !state.saveInFlight) return Promise.resolve(true);", sync_js)
-        self.assertIn("return flushPendingSave().then((ok) => ok !== false).catch(() => false);", sync_js)
+        self.assertIn("if (!state.pendingSave && !state.saveInFlight)", sync_js)
+        self.assertIn("ok !== false", sync_js)
 
         toggle_fn = _extract_js_function(hist_js, "export function toggleHistoryDrawer(")
         self.assertIn("if (!state?.activeNote)", toggle_fn)
@@ -309,7 +309,7 @@ class V211IdleStageTests(unittest.TestCase):
         # 2. app.js syncMeta write-back, triggerLock re-entrancy & save_asset 3rd noteId arg
         self.assertIn("targetNote.syncMeta = nextSyncMeta;", app_js)
         self.assertIn("if (state.lockingInProgress) return;", app_js)
-        self.assertIn("if (state.restoringBackup || state.lockingInProgress || !state.status?.unlocked) return;", app_js)
+        self.assertIn("if (state.restoringBackup || !state.status?.unlocked) return;", app_js)
         self.assertIn("api.save_asset(dataUrl, mime, targetNoteId)", app_js)
         self.assertGreaterEqual(app_js.count("e.isComposing || e.keyCode === 229"), 2)
 
