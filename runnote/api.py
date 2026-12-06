@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .crypto import VaultAuthError, VaultCorruptionError
 from .domains.ai_services_api import AiServicesApiMixin
 from .domains.diag import _decode_data_url, _err, diag_logger
+from .domains.links_api import LinksApiMixin
 from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixin
 from .domains.notes_api import NotesApiMixin
 from .domains.pdf_export_api import PdfExportApiMixin
@@ -29,6 +30,7 @@ from .vault import VaultLockedError, VaultManager
 __all__ = [
     "AUTOPUSH_DEBOUNCE_SEC",
     "DEFAULT_SYNC_LABEL",
+    "LinksApiMixin",
     "PdfExportApiMixin",
     "QuickCaptureApiMixin",
     "QuickCaptureWindowController",
@@ -45,6 +47,7 @@ __all__ = [
 
 class RunNoteApi(
     NotesApiMixin,
+    LinksApiMixin,
     TodoApiMixin,
     QuickCaptureApiMixin,
     MediaOfficeApiMixin,
