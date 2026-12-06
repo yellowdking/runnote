@@ -876,6 +876,21 @@ html[data-platform="macos"] body {
   height: 12.5px;
 }
 
+.nav-chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 /* 笔记卡片列表 */
 .note-list {
   flex: 1;
@@ -3009,5 +3024,447 @@ body.is-dragging-note .ocr-result-card {
   transform: scale(1.22);
   box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 3.5px var(--accent);
 }
+
+/* ==========================================================================
+   v3.9 全局待办聚合看板与日历视图 (Global Todo Board & Calendar)
+   ========================================================================== */
+.todo-board-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.todo-board-topbar {
+  padding: 16px 22px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.todo-topbar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.todo-view-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.todo-view-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.todo-view-pill:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.todo-view-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.todo-view-pill em {
+  font-style: normal;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.todo-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-quick-input {
+  flex: 1;
+  min-width: 140px;
+  height: 36px;
+  font-size: 13.5px;
+}
+
+.todo-quick-dt,
+.todo-inline-dt,
+.todo-cal-add-time {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.todo-inline-dt,
+.todo-cal-add-time {
+  height: 30px;
+}
+
+.todo-quick-dt:focus,
+.todo-inline-dt:focus,
+.todo-cal-add-time:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.todo-board-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 22px 28px;
+}
+
+.todo-list-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.todo-item-card {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-window);
+  border: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color var(--dur-fast) var(--ease-run);
+}
+
+.todo-item-card:hover {
+  border-color: var(--border-strong);
+}
+
+.todo-card-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.todo-card-cb {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.todo-card-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.todo-item-card.is-done .todo-card-text {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.todo-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.todo-due-chip,
+.todo-note-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-due-chip:hover,
+.todo-note-pill:hover {
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+
+.todo-due-chip.today {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.todo-due-chip.overdue {
+  background: var(--danger-soft);
+  border-color: transparent;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.todo-note-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.todo-due-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 26px;
+  flex-wrap: wrap;
+}
+
+.todo-kanban-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.todo-kanban-col {
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.todo-kanban-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 0 2px 4px;
+}
+
+.todo-col-count {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+}
+
+.todo-kanban-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.todo-empty,
+.todo-empty-mini {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 42px 12px;
+}
+
+.todo-empty-mini {
+  padding: 18px 8px;
+  font-size: 12px;
+}
+
+.todo-cal-wrap {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.todo-cal-card {
+  background: var(--bg-window);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+}
+
+.todo-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.todo-cal-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-cal-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.todo-cal-today-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-ring);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.todo-cal-weekdays,
+.todo-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.todo-cal-weekdays {
+  margin-bottom: 6px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.todo-cal-cell {
+  height: 52px;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.todo-cal-cell:hover {
+  border-color: var(--border-strong);
+}
+
+.todo-cal-cell.is-outside {
+  opacity: 0.42;
+}
+
+.todo-cal-cell.is-today .todo-cal-day {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.todo-cal-cell.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.todo-cal-day {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.todo-cal-chip {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+.todo-cal-chip.pending {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.todo-cal-chip.overdue {
+  background: var(--danger);
+  color: #fff;
+}
+
+.todo-cal-chip.done {
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+
+.todo-cal-agenda {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.todo-cal-agenda-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.todo-cal-agenda-date {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.todo-cal-day-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 480px;
+}
+
+.todo-cal-add-input {
+  height: 30px;
+  font-size: 12.5px;
+}
+
 
 
