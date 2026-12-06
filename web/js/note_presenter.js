@@ -100,7 +100,9 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
   let laserPoints = []; // { x, y, t }
   let rafId = null;
   let drawing = false;
+  let erasedInGesture = false;
   let textScroller = null;
+  let sketchCanvas = null;
 
   const getScrollY = () => (textScroller ? textScroller.scrollTop : 0);
 
@@ -197,18 +199,39 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     }
   };
 
+  const distToSegSq = (px, py, ax, ay, bx, by) => {
+    const vx = bx - ax;
+    const vy = by - ay;
+    const lenSq = vx * vx + vy * vy;
+    if (lenSq <= 1e-6) return (px - ax) ** 2 + (py - ay) ** 2;
+    const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+    return (px - (ax + t * vx)) ** 2 + (py - (ay + t * vy)) ** 2;
+  };
+
   const eraseAt = (x, yWithScroll) => {
-    const radiusSq = 20 * 20;
     const before = strokes.length;
     for (let i = strokes.length - 1; i >= 0; i--) {
-      const hit = strokes[i].points.some((p) => {
-        const dx = p.x - x;
-        const dy = p.y - yWithScroll;
-        return dx * dx + dy * dy <= radiusSq;
-      });
+      const s = strokes[i];
+      const pts = s.points || [];
+      if (!pts.length) continue;
+      const rSq = ((s.width || 4) * 0.5 + 18) ** 2;
+      let hit = false;
+      if (pts.length === 1) {
+        hit = (pts[0].x - x) ** 2 + (pts[0].y - yWithScroll) ** 2 <= rSq;
+      } else {
+        for (let j = 0; j < pts.length - 1; j++) {
+          if (distToSegSq(x, yWithScroll, pts[j].x, pts[j].y, pts[j + 1].x, pts[j + 1].y) <= rSq) {
+            hit = true;
+            break;
+          }
+        }
+      }
       if (hit) strokes.splice(i, 1);
     }
-    if (strokes.length !== before) renderInk();
+    if (strokes.length !== before) {
+      erasedInGesture = true;
+      renderInk();
+    }
   };
 
   const syncToolUi = () => {
@@ -225,10 +248,18 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
   let pointerDownPos = null;
 
   const onCanvasPointerDown = (e) => {
-    if (activeTool === 'browse' || e.button !== 0) return;
+    if (
+      activeTool === 'browse' ||
+      e.button !== 0 ||
+      document.querySelector('.doc-modal-backdrop') ||
+      e.target?.closest?.('.doc-modal-backdrop')
+    ) {
+      return;
+    }
     e.preventDefault();
     pointerDownPos = { clientX: e.clientX, clientY: e.clientY };
     drawing = true;
+    erasedInGesture = false;
     canvas.setPointerCapture?.(e.pointerId);
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -277,12 +308,17 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
       e &&
       Math.hypot((e.clientX || 0) - pointerDownPos.clientX, (e.clientY || 0) - pointerDownPos.clientY) < 5;
     pointerDownPos = null;
-    if (isTap && e) {
+    if (isTap && e && !(activeTool === 'eraser' && erasedInGesture)) {
       canvas.style.pointerEvents = 'none';
       const underEl = document.elementFromPoint(e.clientX, e.clientY);
       canvas.style.pointerEvents = activeTool === 'browse' ? 'none' : 'auto';
+      if (underEl?.closest?.('.doc-modal-backdrop')) {
+        currentStroke = null;
+        renderInk();
+        return;
+      }
       const docCard = underEl?.closest?.('.rn-doc-block');
-      if (docCard) {
+      if (docCard && activeTool !== 'eraser') {
         currentStroke = null;
         renderInk();
         docCard.click();
@@ -342,8 +378,45 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     }
   });
 
+  const onSketchLeftPan = (e) => {
+    if (!e.isTrusted || e.button !== 0 || activeTool !== 'browse') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const synth = new PointerEvent('pointerdown', {
+      button: 1,
+      buttons: 4,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || 'mouse',
+      bubbles: true,
+      cancelable: true,
+    });
+    e.currentTarget.dispatchEvent(synth);
+  };
+
+  const isAllowedPresenterKey = (e) => {
+    const k = String(e.key || '').toLowerCase();
+    if (e.key === 'Escape') return true;
+    if (e.metaKey && e.ctrlKey && k === 'f') return true;
+    if (e.metaKey && !e.ctrlKey && (k === 'q' || k === 'h' || k === 'm')) return true;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (k === 'c' || k === 'l')) return true;
+    if (
+      activeTool === 'browse' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      ['arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'pageup', 'pagedown', 'home', 'end'].includes(k)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const blockMutateEvent = (e) => {
-    if (e.type === 'keydown' && e.key === 'Escape') return;
+    if (e.type === 'keydown' && isAllowedPresenterKey(e)) return;
     e.preventDefault();
     e.stopPropagation();
   };
@@ -373,7 +446,21 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
       renderInk();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') return;
+    if (isAllowedPresenterKey(e)) {
+      if (
+        activeTool === 'browse' &&
+        textScroller &&
+        !textScroller.contains(document.activeElement) &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp')
+      ) {
+        const delta = e.key === 'ArrowDown' ? 60 : e.key === 'ArrowUp' ? -60 : e.key === 'PageDown' ? 320 : -320;
+        textScroller.scrollTop += delta;
+        renderInk();
+      }
+      return;
+    }
     e.preventDefault();
     e.stopImmediatePropagation();
   };
@@ -393,6 +480,7 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     if (closed) return;
     closed = true;
     if (rafId) cancelAnimationFrame(rafId);
+    sketchCanvas?.removeEventListener('pointerdown', onSketchLeftPan, true);
     ['keydown', 'dblclick', 'paste', 'drop', 'beforeinput', 'contextmenu'].forEach((ev) => {
       stageEl.removeEventListener(ev, blockMutateEvent, true);
     });
@@ -457,9 +545,16 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
       stageEl.querySelectorAll('.text-todo-checkbox').forEach((cb) => {
         cb.disabled = true;
       });
-      textScroller = stageEl.querySelector('.text-editor-scroll');
-      textScroller?.addEventListener('scroll', () => renderInk(), { passive: true });
+    } else if (noteType === 'sketch') {
+      sketchCanvas = stageEl.querySelector('.rn-sketch-canvas');
+      if (sketchCanvas) {
+        sketchCanvas.setPointerCapture = () => {};
+        sketchCanvas.releasePointerCapture = () => {};
+        sketchCanvas.addEventListener('pointerdown', onSketchLeftPan, true);
+      }
     }
+    textScroller = stageEl.querySelector('.text-editor-scroll, .voice-editor-shell, .voice-scroll-body');
+    textScroller?.addEventListener('scroll', () => renderInk(), { passive: true });
     syncCanvasSize();
   } catch (err) {
     console.error('[RunNote] openNotePresenter failed:', err);

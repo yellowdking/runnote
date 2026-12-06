@@ -12,9 +12,32 @@ docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-mode
 # 2. 验证服务状态
 curl http://127.0.0.1:18620/health`;
 
+let lastImeEndTs = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
+  }, true);
+}
+const isImeEnter = (e) => e.isComposing || e.keyCode === 229 || Date.now() - lastImeEndTs < 35;
+
+export function formatCustomEndpointInput(cfg = {}) {
+  const host = String(cfg?.host || '').trim();
+  if (!host) return '';
+  if (cfg?.scheme === 'https') {
+    return `https://${host}:${Number(cfg?.port) || 443}`;
+  }
+  return host;
+}
+
 export function normalizeOcrConfig(raw = {}) {
-  const host = String(raw?.host || '').trim();
-  const port = Number(raw?.port || 18620) || 18620;
+  const rawHostStr = String(raw?.host || '').trim();
+  const explicitHttps = String(raw?.scheme || '').toLowerCase() === 'https' || /^https:\/\//i.test(rawHostStr);
+  const parsed = rawHostStr
+    ? splitPastedHostPort(rawHostStr, raw?.port || (explicitHttps ? 443 : 18620), 18620)
+    : { host: '', port: Number(raw?.port) || (explicitHttps ? 443 : 18620), scheme: explicitHttps ? 'https' : 'http' };
+  const scheme = explicitHttps || parsed.scheme === 'https' ? 'https' : 'http';
+  const host = parsed.host;
+  const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18620)) || (scheme === 'https' ? 443 : 18620);
   const mode = raw?.mode === 'custom' ? 'custom' : raw?.mode === 'builtin' ? 'builtin' : (host ? 'custom' : 'builtin');
   const autoIndex = raw?.autoIndex !== false;
   const configured =
@@ -31,6 +54,7 @@ export function normalizeOcrConfig(raw = {}) {
   return {
     mode,
     hasBuiltinOcr: true,
+    scheme,
     host,
     port,
     autoIndex,
@@ -68,29 +92,39 @@ function renderOcrDeployGuideHtml(escapeHtml, copyBtnId) {
   `;
 }
 
-export function splitPastedHostPort(rawHost, fallbackPort = 18620) {
+export function splitPastedHostPort(rawHost, fallbackPort = 18620, defaultPort = 18620) {
+  const defPort = Number(defaultPort) || 18620;
+  const fbPort = Number(fallbackPort) || defPort;
   const raw = String(rawHost || '').trim();
-  if (!raw) return { host: '', port: Number(fallbackPort) || 18620 };
-  if (/^https?:\/\//i.test(raw) || raw.includes('/') || (raw.includes(':') && !raw.startsWith('['))) {
+  if (!raw) return { host: '', port: fbPort, scheme: 'http' };
+  const hasScheme = /^https?:\/\//i.test(raw);
+  const isHttps = /^https:\/\//i.test(raw);
+  if (hasScheme || raw.includes('/') || (raw.includes(':') && !raw.startsWith('['))) {
     try {
-      const u = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
+      const u = new URL(hasScheme ? raw : `http://${raw}`);
       if (u.hostname) {
+        const scheme = isHttps ? 'https' : 'http';
+        const port = u.port ? Number(u.port) : isHttps ? 443 : hasScheme ? defPort : fbPort;
         return {
           host: u.hostname.replace(/^\[|\]$/g, ''),
-          port: Number(u.port || fallbackPort) || 18620,
+          port: port || (isHttps ? 443 : defPort),
+          scheme,
         };
       }
     } catch {
-      const m = raw.match(/^([^:/\s]+):(\d{1,5})/);
+      const stripped = raw.replace(/^https?:\/\//i, '');
+      const m = stripped.match(/^([^:/\s]+)(?::(\d{1,5}))?/);
       if (m) {
+        const scheme = isHttps ? 'https' : 'http';
         return {
           host: m[1],
-          port: Number(m[2]) || 18620,
+          port: m[2] ? Number(m[2]) : isHttps ? 443 : fbPort,
+          scheme,
         };
       }
     }
   }
-  return { host: raw, port: Number(fallbackPort) || 18620 };
+  return { host: raw, port: fbPort, scheme: 'http' };
 }
 
 export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
@@ -102,16 +136,20 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   let choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
   let pingText = '';
   let pingOk = null;
-  let hostDraft = savedCfg.host || '';
-  let portDraft = String(savedCfg.port || 18620);
+  let schemeDraft = savedCfg.scheme || 'http';
+  let hostCleanDraft = savedCfg.host || '';
+  let hostDraft = formatCustomEndpointInput(savedCfg);
+  let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18620));
 
   const syncDraftFromDom = () => {
     const hEl = $('set-ocr-host');
     const pEl = $('set-ocr-port');
     if (!hEl || !pEl) return;
-    const split = splitPastedHostPort(hEl.value, pEl.value || portDraft || 18620);
-    hostDraft = split.host;
-    portDraft = String(split.port || 18620);
+    const split = splitPastedHostPort(hEl.value, pEl.value || portDraft || 18620, 18620);
+    schemeDraft = split.scheme || 'http';
+    hostCleanDraft = split.host;
+    portDraft = String(split.port || (schemeDraft === 'https' ? 443 : 18620));
+    hostDraft = schemeDraft === 'https' && hostCleanDraft ? `https://${hostCleanDraft}:${portDraft}` : hostCleanDraft;
     hEl.value = hostDraft;
     pEl.value = portDraft;
   };
@@ -176,6 +214,13 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     });
     portInput?.addEventListener('input', (e) => {
       portDraft = e.target.value;
+      if (hostInput && /^https:\/\//i.test(hostInput.value)) {
+        const sp = splitPastedHostPort(hostInput.value, portDraft, 18620);
+        if (sp.host) {
+          hostDraft = portDraft ? `https://${sp.host}:${portDraft}` : `https://${sp.host}`;
+          hostInput.value = hostDraft;
+        }
+      }
     });
     hostInput?.addEventListener('blur', syncDraftFromDom);
     hostInput?.addEventListener('paste', () => setTimeout(syncDraftFromDom, 0));
@@ -184,6 +229,8 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       copyToClipboard(OCR_DEPLOY_CMD, '已复制命令');
     });
 
+    const buildHostArg = (h, sch) => (sch === 'https' && h ? `https://${h}` : h);
+
     $('btn-set-ocr-builtin')?.addEventListener('click', async () => {
       choice = 'builtin';
       pingText = '';
@@ -191,7 +238,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       if (savedCfg.mode === 'custom') {
         const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
         const portNum = Number(portDraft) || savedCfg.port || 18620;
-        const res = await api.ocr_save_config(hostDraft.trim(), portNum, autoIdx, 'builtin');
+        const res = await api.ocr_save_config(hostCleanDraft, portNum, autoIdx, 'builtin');
         if (!res?.ok) {
           notify(res?.error || '切换失败', 'error');
           return;
@@ -214,7 +261,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       syncDraftFromDom();
       const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
       const portNum = Number(portDraft) || savedCfg.port || 18620;
-      const res = await api.ocr_save_config(hostDraft.trim(), portNum, autoIdx, 'builtin');
+      const res = await api.ocr_save_config(hostCleanDraft, portNum, autoIdx, 'builtin');
       if (!res?.ok) {
         notify(res?.error || '恢复失败', 'error');
         return;
@@ -231,7 +278,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     $('btn-set-ocr-ping')?.addEventListener('click', async () => {
       if (choice === 'custom') {
         syncDraftFromDom();
-        if (!hostDraft.trim()) {
+        if (!hostCleanDraft) {
           pingOk = false;
           pingText = '请输入服务地址';
           renderBox();
@@ -241,10 +288,13 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       pingText = '测试中…';
       pingOk = null;
       renderBox();
+      const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18620);
       const res =
         choice === 'builtin'
           ? await api.ocr_ping('', 18620, 'builtin')
-          : await api.ocr_ping(hostDraft.trim(), Number(portDraft) || 18620, 'custom');
+          : schemeDraft === 'https'
+          ? await api.ocr_ping(buildHostArg(hostCleanDraft, 'https'), cleanPort, 'custom', 'https')
+          : await api.ocr_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
         pingOk = true;
@@ -258,22 +308,27 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
 
     $('btn-set-ocr-save')?.addEventListener('click', async () => {
       syncDraftFromDom();
-      const cleanHost = hostDraft.trim();
-      const cleanPort = Number(portDraft) || 18620;
+      const cleanHost = hostCleanDraft;
+      const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18620);
       const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
       if (!cleanHost) {
         notify('请输入服务地址', 'warn');
         return;
       }
-      const res = await api.ocr_save_config(cleanHost, cleanPort, autoIdx, 'custom');
+      const res =
+        schemeDraft === 'https'
+          ? await api.ocr_save_config(buildHostArg(cleanHost, 'https'), cleanPort, autoIdx, 'custom', 'https')
+          : await api.ocr_save_config(cleanHost, cleanPort, autoIdx, 'custom');
       if (!res?.ok) {
         notify(res?.error || '保存失败', 'error');
         return;
       }
-      savedCfg = normalizeOcrConfig(res);
+      savedCfg = normalizeOcrConfig({ ...res, scheme: res?.scheme || schemeDraft });
       state.ocrConfig = savedCfg;
-      hostDraft = savedCfg.host || cleanHost;
+      schemeDraft = savedCfg.scheme || 'http';
+      hostCleanDraft = savedCfg.host || cleanHost;
       portDraft = String(savedCfg.port || cleanPort);
+      hostDraft = formatCustomEndpointInput(savedCfg);
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -285,11 +340,16 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   autoEl?.addEventListener('change', async () => {
     const autoIdx = Boolean(autoEl.checked);
     const effMode = savedCfg.mode === 'custom' && savedCfg.host ? 'custom' : 'builtin';
-    const effHost = effMode === 'custom' ? savedCfg.host : hostDraft.trim();
-    const effPort = effMode === 'custom' ? (savedCfg.port || 18620) : (Number(portDraft) || savedCfg.port || 18620);
-    const res = await api.ocr_save_config(effHost, effPort, autoIdx, effMode);
+    const effScheme = effMode === 'custom' ? savedCfg.scheme || 'http' : 'http';
+    const effHost = effMode === 'custom' ? savedCfg.host : hostCleanDraft;
+    const effPort = effMode === 'custom' ? (savedCfg.port || (effScheme === 'https' ? 443 : 18620)) : (Number(portDraft) || savedCfg.port || 18620);
+    const hostArg = effScheme === 'https' && effHost ? `https://${effHost}` : effHost;
+    const res =
+      effScheme === 'https'
+        ? await api.ocr_save_config(hostArg, effPort, autoIdx, effMode, 'https')
+        : await api.ocr_save_config(hostArg, effPort, autoIdx, effMode);
     if (res?.ok) {
-      savedCfg = normalizeOcrConfig(res);
+      savedCfg = normalizeOcrConfig({ ...res, scheme: res?.scheme || effScheme });
       state.ocrConfig = savedCfg;
       notify('已保存', 'info');
     } else {
@@ -305,8 +365,12 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     savedCfg = normalizeOcrConfig(res);
     state.ocrConfig = savedCfg;
     choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
-    if (!hostDraft && savedCfg.host) hostDraft = savedCfg.host;
-    portDraft = String(savedCfg.port || 18620);
+    schemeDraft = savedCfg.scheme || 'http';
+    if (!hostCleanDraft && savedCfg.host) {
+      hostCleanDraft = savedCfg.host;
+      hostDraft = formatCustomEndpointInput(savedCfg);
+    }
+    portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18620));
     if (autoEl) autoEl.checked = savedCfg.autoIndex;
     renderBox();
   });
@@ -333,12 +397,25 @@ export function openCnRelayPasscodePrompt() {
       </div>
     `;
     let done = false;
+    const onForceClose = () => finish(null);
+    const onKey = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        finish(null);
+      }
+    };
     const finish = (val) => {
       if (done) return;
       done = true;
+      window.removeEventListener('runnote:close-modals', onForceClose);
+      window.removeEventListener('keydown', onKey, true);
       overlay.remove();
       resolve(val);
     };
+    window.addEventListener('runnote:close-modals', onForceClose);
+    window.addEventListener('keydown', onKey, true);
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay || e.target.closest('[data-cn-close]')) finish(null);
     });
@@ -347,10 +424,8 @@ export function openCnRelayPasscodePrompt() {
       finish((inp?.value || '').trim());
     });
     inp?.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        finish(null);
-      } else if (e.key === 'Enter') {
+      if (e.key === 'Enter') {
+        if (isImeEnter(e)) return;
         e.preventDefault();
         finish((inp.value || '').trim());
       }
@@ -465,8 +540,8 @@ export function bindSettingsSyncRelayControls({
 
     $('btn-set-save-label')?.addEventListener('click', saveLocalLabel);
     $('set-relay-label')?.addEventListener('keydown', (e) => {
-      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') {
+        if (isImeEnter(e)) return;
         e.preventDefault();
         saveLocalLabel();
       }
