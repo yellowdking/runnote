@@ -1159,9 +1159,9 @@ def _run_responder_pair_session(
         if still_current:
             with contextlib.suppress(Exception):
                 engine._persist_state()
-            if getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "update_peer_device_label"):
+            if getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "update_peer_label"):
                 with contextlib.suppress(Exception):
-                    engine._vault.update_peer_device_label(peer_id, peer_label, peer_platform)
+                    engine._vault.update_peer_label(peer_id, peer_label)
 
         dev_summary = {
             "id": peer_id,

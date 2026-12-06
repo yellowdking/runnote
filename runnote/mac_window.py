@@ -41,6 +41,8 @@ _QUIT_HOOK_INSTALLED = False
 _SLEEP_WAKE_CALLBACKS: list[Callable[[str, float], None]] = []
 _SLEEP_OBSERVER_TARGET: Any = None
 _LAST_SLEEP_TS: float = 0.0
+_COCOA_PATCHED = False
+_MIC_UI_DELEGATES: list[Any] = []
 
 
 def hex_to_srgb_tuple(hex_color: str) -> tuple[float, float, float, float]:
@@ -63,12 +65,289 @@ def call_on_main_thread(fn: Callable[[], Any]) -> None:
         import AppKit  # type: ignore[import-not-found]
         from PyObjCTools import AppHelper  # type: ignore[import-not-found]
 
-        if AppKit.NSThread.isMainThread():
-            fn()
-        else:
-            AppHelper.callAfter(fn)
+        is_main = bool(AppKit.NSThread.isMainThread())
     except Exception:
         fn()
+        return
+    if is_main:
+        fn()
+    else:
+        def _safe_fn() -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+        try:
+            AppHelper.callAfter(_safe_fn)
+        except Exception:
+            pass
+
+
+def clamp_macos_window_size(width: int, height: int, min_w: int = 960, min_h: int = 640) -> tuple[int, int]:
+    """Clamp restored window dimensions to `NSScreen.mainScreen().visibleFrame()` on macOS."""
+    w = max(min_w, min(2560, int(width)))
+    h = max(min_h, min(1600, int(height)))
+    if sys.platform != "darwin":
+        return w, h
+    try:
+        import AppKit  # type: ignore[import-not-found]
+
+        screen = AppKit.NSScreen.mainScreen()
+        if screen is not None and hasattr(screen, "visibleFrame"):
+            vf = screen.visibleFrame()
+            size_obj = getattr(vf, "size", None)
+            max_w = int(getattr(size_obj, "width", 0) if size_obj is not None else vf[1][0])
+            max_h = int(getattr(size_obj, "height", 0) if size_obj is not None else vf[1][1])
+            if max_w > 0:
+                w = max(min(min_w, max_w), min(w, max_w))
+            if max_h > 0:
+                h = max(min(min_h, max_h), min(h, max_h))
+    except Exception:
+        pass
+    return w, h
+
+
+def is_allowed_local_mic_origin(host: str, protocol: str = "", capture_type: int = 1) -> bool:
+    """Return True iff `capture_type` is Microphone (1) and origin is loopback or local bundle."""
+    try:
+        if int(capture_type) != 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+    h = str(host or "").strip().lower().strip("[]")
+    p = str(protocol or "").strip().lower()
+    if h in ("127.0.0.1", "localhost", "::1"):
+        return True
+    if h == "" and p in ("", "file", "about"):
+        return True
+    return False
+
+
+def _find_wkwebview_in_window(ns_window: Any) -> Any | None:
+    if ns_window is None:
+        return None
+    try:
+        root_view = ns_window.contentView() if hasattr(ns_window, "contentView") else None
+    except Exception:
+        root_view = None
+    if root_view is None:
+        return None
+    stack = [root_view]
+    visited: set[int] = set()
+    while stack:
+        view = stack.pop()
+        if view is None or id(view) in visited:
+            continue
+        visited.add(id(view))
+        try:
+            if hasattr(view, "configuration") and (hasattr(view, "UIDelegate") or hasattr(view, "setUIDelegate_")):
+                return view
+        except Exception:
+            pass
+        try:
+            subs = view.subviews() if hasattr(view, "subviews") else None
+            if subs:
+                for child in subs:
+                    stack.append(child)
+        except Exception:
+            pass
+    return None
+
+
+def enable_macos_wkwebview_microphone(window: Any) -> bool:
+    """Auto-grant WKMediaCaptureTypeMicrophone (1) strictly for local RunNote WKWebView origins."""
+    if sys.platform != "darwin" or window is None:
+        return False
+    installed = [False]
+
+    def _setup() -> None:
+        try:
+            import Foundation  # type: ignore[import-not-found]
+            import objc  # type: ignore[import-not-found]
+
+            ns_win = window if hasattr(window, "contentView") else get_webview_nswindow(window)
+            wk_view = _find_wkwebview_in_window(ns_win)
+            if wk_view is None:
+                return
+
+            try:
+                cfg = wk_view.configuration()
+                prefs = cfg.preferences() if cfg is not None and hasattr(cfg, "preferences") else None
+                if prefs is not None and hasattr(prefs, "setValue_forKey_"):
+                    prefs.setValue_forKey_(True, "mediaDevicesEnabled")
+            except Exception:
+                pass
+
+            sel_name = b"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:"
+            ns_int_sig = getattr(objc, "_C_NSInteger", b"q")
+            sig = b"v@:@@@" + ns_int_sig + b"@?"
+
+            def _media_perm(self, webview_obj, origin, frame, capture_type, decision_handler):
+                try:
+                    host = str(origin.host() or "") if (origin is not None and hasattr(origin, "host")) else ""
+                    proto = str(origin.protocol() or "") if (origin is not None and hasattr(origin, "protocol")) else ""
+                    if is_allowed_local_mic_origin(host, proto, int(capture_type)):
+                        decision_handler(1)
+                    else:
+                        decision_handler(2)
+                except Exception:
+                    try:
+                        decision_handler(0)
+                    except Exception:
+                        pass
+
+            ui_del = wk_view.UIDelegate() if hasattr(wk_view, "UIDelegate") else None
+            if ui_del is not None:
+                cls = type(ui_del)
+                if not getattr(cls, "_runnote_mic_hooked", False):
+                    try:
+                        objc.classAddMethod(cls, sel_name, objc.selector(_media_perm, signature=sig))
+                    except Exception:
+                        pass
+                    setattr(cls, "_runnote_mic_hooked", True)
+                installed[0] = True
+            elif hasattr(wk_view, "setUIDelegate_"):
+                class _RunNoteWKUIDelegate(Foundation.NSObject):  # type: ignore[misc]
+                    pass
+
+                try:
+                    objc.classAddMethod(_RunNoteWKUIDelegate, sel_name, objc.selector(_media_perm, signature=sig))
+                    new_del = _RunNoteWKUIDelegate.alloc().init()
+                    _MIC_UI_DELEGATES.append(new_del)
+                    wk_view.setUIDelegate_(new_del)
+                    installed[0] = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    call_on_main_thread(_setup)
+    return installed[0]
+
+
+def patch_pywebview_cocoa() -> bool:
+    """Guard pywebview Cocoa `FileFilterChooser` (`*.*` -> `None`) and `WebKitHost.keyDown_` (`selectedRange` & `Cmd+Q`)."""
+    global _COCOA_PATCHED
+    if sys.platform != "darwin":
+        return False
+    if _COCOA_PATCHED:
+        return True
+    try:
+        import AppKit  # type: ignore[import-not-found]
+        import objc  # type: ignore[import-not-found]
+        import webview.platforms.cocoa as cocoa  # type: ignore[import-not-found]
+
+        bv = getattr(cocoa, "BrowserView", None)
+        if bv is None:
+            return False
+
+        chooser_cls = getattr(bv, "FileFilterChooser", None)
+        if chooser_cls is not None and not getattr(chooser_cls, "_runnote_patched", False):
+            def _safe_on_change(self, sender):
+                try:
+                    idx = int(sender.indexOfSelectedItem())
+                    exts = self.filter[idx][1] if (0 <= idx < len(self.filter)) else None
+                    if hasattr(self, "file_dlg") and self.file_dlg is not None:
+                        self.file_dlg.setAllowedFileTypes_(exts if exts else None)
+                except Exception:
+                    pass
+
+            try:
+                chooser_cls.onChange_ = _safe_on_change
+                setattr(chooser_cls, "_runnote_patched", True)
+            except Exception:
+                pass
+
+        orig_cfd = getattr(cocoa, "create_file_dialog", None)
+        if callable(orig_cfd) and not getattr(cocoa, "_runnote_cfd_patched", False):
+            parse_ft = getattr(cocoa, "parse_file_type", None)
+            if callable(parse_ft):
+                def _patched_create_file_dialog(dialog_type, directory, allow_multiple, save_filename, file_types, uid):
+                    file_filter = []
+                    for s in file_types or ():
+                        desc, extensions = parse_ft(s)
+                        exts = [i.lstrip("*.") for i in extensions.split(";") if i and i != "*.*"]
+                        file_filter.append([desc, exts if exts else None])
+                    inst = bv.instances.get(uid)
+                    if inst is None:
+                        return None
+                    return inst.create_file_dialog(dialog_type, directory, allow_multiple, save_filename, file_filter)
+
+                cocoa.create_file_dialog = _patched_create_file_dialog
+                setattr(cocoa, "_runnote_cfd_patched", True)
+
+        wk_host_cls = getattr(bv, "WebKitHost", None)
+        if wk_host_cls is not None and not getattr(wk_host_cls, "_runnote_keydown_patched", False):
+            cmd_mask = int(getattr(AppKit, "NSCommandKeyMask", getattr(AppKit, "NSEventModifierFlagCommand", 1 << 20)))
+            shift_mask = int(getattr(AppKit, "NSShiftKeyMask", getattr(AppKit, "NSEventModifierFlagShift", 1 << 17)))
+
+            def _safe_key_down(self, event):
+                try:
+                    flags = int(event.modifierFlags())
+                    if flags & cmd_mask:
+                        raw_ch = event.charactersIgnoringModifiers() if hasattr(event, "charactersIgnoringModifiers") else event.characters()
+                        ch = str(raw_ch or "").lower()
+                        win = self.window()
+                        responder = win.firstResponder() if win is not None else None
+                        if ch == "q":
+                            app = AppKit.NSApplication.sharedApplication()
+                            if app is not None:
+                                app.terminate_(self)
+                            return
+                        if ch == "w" and win is not None:
+                            win.performClose_(event)
+                            return
+                        if responder is not None and ch in ("x", "c", "v", "a", "z"):
+                            has_sel = True
+                            try:
+                                if hasattr(responder, "respondsToSelector_") and responder.respondsToSelector_(b"selectedRange"):
+                                    rng = responder.selectedRange()
+                                    has_sel = len(rng) > 0
+                            except Exception:
+                                has_sel = True
+                            if ch == "x" and has_sel and hasattr(responder, "cut_"):
+                                responder.cut_(self)
+                                return
+                            if ch == "c" and has_sel and hasattr(responder, "copy_"):
+                                responder.copy_(self)
+                                return
+                            if ch == "v" and hasattr(responder, "paste_"):
+                                responder.paste_(self)
+                                return
+                            if ch == "a" and hasattr(responder, "selectAll_"):
+                                responder.selectAll_(self)
+                                return
+                            if ch == "z":
+                                um = responder.undoManager() if hasattr(responder, "undoManager") else None
+                                if flags & shift_mask:
+                                    if hasattr(responder, "redo_"):
+                                        responder.redo_(self)
+                                    elif um is not None and um.canRedo():
+                                        um.redo()
+                                else:
+                                    if hasattr(responder, "undo_"):
+                                        responder.undo_(self)
+                                    elif um is not None and um.canUndo():
+                                        um.undo()
+                                return
+                except Exception:
+                    pass
+                try:
+                    objc.super(wk_host_cls, self).keyDown_(event)
+                except Exception:
+                    pass
+
+            try:
+                wk_host_cls.keyDown_ = _safe_key_down
+                setattr(wk_host_cls, "_runnote_keydown_patched", True)
+            except Exception:
+                pass
+
+        _COCOA_PATCHED = True
+    except Exception:
+        pass
+    return _COCOA_PATCHED
 
 
 def get_webview_nswindow(window: Any) -> Any | None:
