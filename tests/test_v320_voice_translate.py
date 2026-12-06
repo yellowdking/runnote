@@ -159,12 +159,34 @@ class V320VoiceAndTranslateTests(unittest.TestCase):
                 self.assertNotIn(expected_host, text, f"Plaintext official IP leaked in {path}")
 
     def test_vhp_v1_ping_transcribe_and_four_lang_translate(self) -> None:
+        from unittest import mock
+        from runnote.api import RunNoteApi
+
         clear_voice_session_cache()
+
+        # 1. Default mode="builtin" MUST be disabled (默认不通，测试也不通) with zero unsealing/network calls
+        with mock.patch("runnote.voice_client._unseal_builtin_voice_endpoint") as m_unseal:
+            self.assertEqual(voice_ping(mode="builtin"), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+            self.assertEqual(voice_ping(), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+            self.assertEqual(
+                voice_transcribe_bytes(b"fake-m4a", mode="builtin"),
+                {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"},
+            )
+            self.assertEqual(
+                voice_translate_text("你好", target_lang="en", mode="builtin"),
+                {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"},
+            )
+            m_unseal.assert_not_called()
+
         server = HTTPServer(("127.0.0.1", 0), _MockVoiceHubHandler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            # Direct 2-arg custom host ping works cleanly
+            ping_direct = voice_ping("127.0.0.1", port)
+            self.assertTrue(ping_direct["ok"], ping_direct)
+
             ping_res = voice_ping("127.0.0.1", port, mode="custom")
             self.assertTrue(ping_res["ok"], ping_res)
             self.assertIn("已连通", ping_res["statusText"])
@@ -189,6 +211,52 @@ class V320VoiceAndTranslateTests(unittest.TestCase):
                 )
                 self.assertTrue(tr_res["ok"], tr_res)
                 self.assertTrue(tr_res["text"].startswith(f"[{lang}]"))
+
+            # 2. RunNoteApi default disabled vs 7-tap passcode unlock ("builtin_cn")
+            cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
+            with tempfile.TemporaryDirectory() as tmp:
+                vm = VaultManager(Path(tmp) / "vault")
+                vm.init_vault("local", "")
+                api = RunNoteApi(vm)
+                try:
+                    vcfg0 = api.voice_get_config()
+                    self.assertEqual(vcfg0["mode"], "builtin")
+                    self.assertFalse(vcfg0["configured"])
+                    self.assertEqual(vcfg0["statusText"], "官方中继")
+
+                    b64_audio = base64.b64encode(b"m4a-audio-data").decode("ascii")
+                    aid, _ = vm.save_asset(f"data:audio/mp4;base64,{b64_audio}", "audio/mp4")
+                    with mock.patch("runnote.voice_client._unseal_builtin_voice_endpoint") as m_api_unseal:
+                        self.assertEqual(api.voice_ping(), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+                        self.assertEqual(api.voice_ping("", 0, "builtin"), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+                        self.assertEqual(api.voice_transcribe_asset(aid), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+                        self.assertEqual(api.voice_translate("你好", "en"), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+                        m_api_unseal.assert_not_called()
+
+                    self.assertEqual(api.voice_use_cn_relay("wrong"), {"ok": False, "error": "口令错误"})
+                    ok_cn = api.voice_use_cn_relay(cn_code)
+                    self.assertTrue(ok_cn["ok"])
+                    self.assertEqual(ok_cn["mode"], "builtin_cn")
+                    self.assertTrue(ok_cn["configured"])
+                    self.assertEqual(ok_cn["statusText"], "真·官方中继")
+
+                    with mock.patch(
+                        "runnote.voice_client._unseal_builtin_voice_endpoint",
+                        return_value=("127.0.0.1", port),
+                    ):
+                        p_cn = api.voice_ping()
+                        self.assertTrue(p_cn["ok"], p_cn)
+                        tr_cn = api.voice_translate("你好世界", "en")
+                        self.assertTrue(tr_cn["ok"], tr_cn)
+                        asr_cn = api.voice_transcribe_asset(aid)
+                        self.assertTrue(asr_cn["ok"], asr_cn)
+                finally:
+                    api.shutdown()
+
+            voice_js = (REPO_ROOT / "web" / "js" / "editors" / "voice-editor.js").read_text(encoding="utf-8")
+            self.assertIn(">官方默认</button>", voice_js)
+            self.assertIn("api.voice_use_cn_relay(", voice_js)
+            self.assertIn("openCnRelayPasscodePrompt", voice_js)
         finally:
             server.shutdown()
             server.server_close()

@@ -390,6 +390,17 @@ class V342AuditHardeningTests(unittest.TestCase):
             self.assertTrue(r2["ok"])
             m_https.assert_called_once_with("https://ocr.sec.example", 18443)
 
+        # Default builtin voice is disabled; voice_use_cn_relay unlocks builtin_cn and save_config preserves it
+        self.assertEqual(self.api.voice_ping(), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+        cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
+        v_cn = self.api.voice_use_cn_relay(cn_code)
+        self.assertTrue(v_cn["ok"])
+        self.assertEqual(v_cn["mode"], "builtin_cn")
+        self.assertTrue(v_cn["configured"])
+        self.assertEqual(v_cn["statusText"], "真·官方中继")
+        kept_cn = self.vm.save_config({"voice": {"port": 18630}})["voice"]
+        self.assertEqual(kept_cn["mode"], "builtin_cn")
+
         # VoiceClient bare IPv6 bracketing + session cache invalidation on voice_save_config
         vc6 = VoiceClient("::1", 18630, scheme="https")
         self.assertEqual(vc6.host, "::1")
