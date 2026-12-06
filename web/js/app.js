@@ -119,6 +119,7 @@ const els = {
   btnOpenSettings: $('btn-open-settings'),
   btnOpenSearch: $('btn-open-search'),
   iconSearchSlot: $('icon-search-slot'),
+  btnQuickCapture: $('btn-quick-capture'),
   btnNewNote: $('btn-new-note'),
   typeFilterBar: $('type-filter-bar'),
   navSection: $('nav-section'),
@@ -996,6 +997,7 @@ function initStaticUI() {
   els.btnQuickLock.innerHTML = icons.ui('lock', 16);
   els.btnOpenSettings.innerHTML = icons.ui('settings', 16);
   els.iconSearchSlot.innerHTML = icons.ui('search', 14);
+  if (els.btnQuickCapture) els.btnQuickCapture.innerHTML = `${icons.ui('zap', 13)}<span>速记</span>`;
   els.btnNewNote.innerHTML = `${icons.ui('plus', 14)}<span>新建</span>`;
   if (els.btnNotePreview) els.btnNotePreview.innerHTML = PRESENTER_ICON_SVG;
   els.btnNotePin.innerHTML = icons.ui('pin', 15);
@@ -1050,6 +1052,10 @@ function initStaticUI() {
 
   els.btnThemeToggle.addEventListener('click', () => {
     applyTheme(state.config.theme === 'dark' ? 'light' : 'dark', true);
+  });
+
+  els.btnQuickCapture?.addEventListener('click', () => {
+    openQuickCaptureModal();
   });
 
   els.btnNewNote.addEventListener('click', (e) => {
@@ -1481,5 +1487,13 @@ async function bootstrap() {
 
   renderUnlockScreen();
 }
+
+window.__runnoteOnExternalVaultChange = async (changedNoteId = '') => {
+  if (!state.status?.unlocked || state.restoringBackup || state.lockingInProgress) return;
+  await refreshNoteList();
+  if (changedNoteId && state.activeNote?.id === changedNoteId && !state.pendingSave) {
+    await openNoteById(changedNoteId);
+  }
+};
 
 bootstrap();

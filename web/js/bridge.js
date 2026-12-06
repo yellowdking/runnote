@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.6.0',
+        appVersion: '3.7.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -421,6 +421,75 @@ function browserFallback(method, ...args) {
       });
       return created;
     }
+    case 'quick_capture_read_clipboard':
+      return { ok: true, kind: 'empty', text: '', dataUrl: '' };
+    case 'quick_capture_toggle':
+    case 'quick_capture_hide':
+      return { ok: true, visible: false, action: 'hidden' };
+    case 'quick_capture_submit': {
+      const p = args[0] || {};
+      const rawText = String(p.text || '').trim();
+      const imgs = Array.isArray(p.images) ? p.images : [];
+      const hasAudio = Boolean(p.audioDataUrl);
+      if (!rawText && !imgs.length && !hasAudio) {
+        return { ok: false, code: 'INVALID_ARGUMENT', error: '请输入内容' };
+      }
+      const inlineTags = [...rawText.matchAll(/(?<![A-Za-z0-9_:/?&=.\-#])#([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]{0,31})/g)].map((m) => m[1]);
+      const mergedTags = [...new Set([...(p.tags || []), ...inlineTags, '速记'])];
+      const imgHtml = imgs
+        .map((u) => {
+          const saved = browserFallback('save_asset', u, 'image/png');
+          return `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${saved.assetId}" data-width="100"><img data-asset-id="${saved.assetId}" alt="图片" /></figure>`;
+        })
+        .join('');
+      const now = new Date();
+      const hhmm = now.toTimeString().slice(0, 5);
+      if (p.appendToDaily) {
+        const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const dailyTitle = `速记 · ${ymd}`;
+        const entryHtml = `<p><strong>${hhmm}</strong> ${rawText}</p>${imgHtml}`;
+        const existing = _fb.notes.find((n) => !n.trashed && n.type === 'text' && n.title === dailyTitle);
+        if (existing) {
+          existing.tags = [...new Set([...(existing.tags || []), ...mergedTags])];
+          existing.content = { ...(existing.content || {}), html: String(existing.content?.html || '') + entryHtml };
+          const saved = browserFallback('save_note', existing);
+          return { ...saved, note: structuredClone(existing), appended: true };
+        }
+        return {
+          ...browserFallback('create_note', {
+            type: 'text',
+            title: dailyTitle,
+            tags: mergedTags,
+            content: { html: entryHtml, embeds: [] },
+          }),
+          appended: false,
+        };
+      }
+      if (hasAudio && !rawText && !imgs.length) {
+        const aSaved = browserFallback('save_asset', p.audioDataUrl, p.audioMime || 'audio/webm');
+        const durMs = Number(p.audioDurationMs) || 1000;
+        return browserFallback('create_note', {
+          type: 'voice',
+          title: `速记 ${hhmm}`,
+          tags: mergedTags,
+          content: {
+            segments: [{ assetId: aSaved.assetId, mime: aSaved.mime, durationMs: durMs, createdAt: _fbNow() }],
+            durationMs: durMs,
+            transcript: '',
+            transcriptSegments: [],
+            translation: null,
+            annotations: [],
+            summaryNote: '',
+          },
+        });
+      }
+      return browserFallback('create_note', {
+        type: 'text',
+        title: (rawText.split('\n')[0] || `速记 ${hhmm}`).slice(0, 36),
+        tags: mergedTags,
+        content: { html: (rawText ? `<p>${rawText}</p>` : '') + imgHtml || '<p></p>', embeds: [] },
+      });
+    }
     case 'update_tray_settings':
       _fb.config.minimizeToTray = Boolean(args[0]);
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
@@ -623,7 +692,7 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '3.6.0',
+        appVersion: '3.7.0',
         count: 0,
         entries: [],
       };
@@ -738,6 +807,10 @@ export const api = {
 
   /* ---------- v2 托盘与速记 ---------- */
   quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),
+  quick_capture_submit: (payload) => callPy('quick_capture_submit', payload),
+  quick_capture_read_clipboard: () => callPy('quick_capture_read_clipboard'),
+  quick_capture_toggle: () => callPy('quick_capture_toggle'),
+  quick_capture_hide: (reset = false) => callPy('quick_capture_hide', reset),
   update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
     callPy('update_tray_settings', minimizeToTray, hotkey),
 

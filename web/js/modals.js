@@ -506,12 +506,16 @@ export function openSettingsModal(focusPassword = false) {
           </div>
           <div class="setting-row">
             <span>速记快捷键</span>
-            <select id="set-tray-hotkey" class="run-select">
-              <option value="Ctrl+Alt+N">${IS_MAC ? '⌃⌥N' : 'Ctrl+Alt+N'}</option>
-              <option value="Alt+Shift+N">${IS_MAC ? '⌥⇧N' : 'Alt+Shift+N'}</option>
-              <option value="Ctrl+Shift+Space">${IS_MAC ? '⌃⇧Space' : 'Ctrl+Shift+Space'}</option>
-              ${IS_MAC ? '<option value="Cmd+Shift+Space">⌘⇧Space</option>' : ''}
-            </select>
+            <div style="display:inline-flex;align-items:center;gap:6px;">
+              <button id="btn-set-hotkey-altspace" class="btn btn-soft btn-sm" type="button">Alt+Space</button>
+              <select id="set-tray-hotkey" class="run-select">
+                <option value="Alt+Space">${IS_MAC ? '⌥Space' : 'Alt+Space'}</option>
+                <option value="Ctrl+Alt+N">${IS_MAC ? '⌃⌥N' : 'Ctrl+Alt+N'}</option>
+                <option value="Alt+Shift+N">${IS_MAC ? '⌥⇧N' : 'Alt+Shift+N'}</option>
+                <option value="Ctrl+Shift+Space">${IS_MAC ? '⌃⇧Space' : 'Ctrl+Shift+Space'}</option>
+                ${IS_MAC ? '<option value="Cmd+Shift+Space">⌘⇧Space</option>' : ''}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -541,7 +545,14 @@ export function openSettingsModal(focusPassword = false) {
   idleSelect.value = isProtected ? String(state.config.idleLockMin ?? 0) : '0';
   themeSelect.value = state.config.theme || 'light';
   trayMinToggle.checked = Boolean(state.config.minimizeToTray);
-  trayHotkeySelect.value = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
+  const curHotkey = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
+  if (![...trayHotkeySelect.options].some((o) => o.value === curHotkey)) {
+    const customOpt = document.createElement('option');
+    customOpt.value = curHotkey;
+    customOpt.textContent = curHotkey;
+    trayHotkeySelect.appendChild(customOpt);
+  }
+  trayHotkeySelect.value = curHotkey;
 
   const saveTrayCfg = async () => {
     const minTray = trayMinToggle.checked;
@@ -557,6 +568,10 @@ export function openSettingsModal(focusPassword = false) {
   };
   trayMinToggle.addEventListener('change', saveTrayCfg);
   trayHotkeySelect.addEventListener('change', saveTrayCfg);
+  $('btn-set-hotkey-altspace')?.addEventListener('click', () => {
+    trayHotkeySelect.value = 'Alt+Space';
+    saveTrayCfg();
+  });
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
   bindEyeToggles(backdrop);
 
@@ -745,12 +760,16 @@ export function openQuickCaptureModal() {
         </div>
         <button class="icon-btn" id="qc-close">${icons.ui('close', 16)}</button>
       </div>
-      <div class="modal-body" style="gap:12px;">
-        <textarea id="qc-text" class="quick-capture-textarea" placeholder="记下此刻灵感，或粘贴截图…"></textarea>
-        <input id="qc-tags" class="run-input" style="height:36px;" type="text" placeholder="#标签（可选，空格分隔）" autocomplete="off" />
-        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">
-          <button id="qc-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
-          <button id="qc-save" class="btn btn-primary btn-sm" type="button">保存 (${IS_MAC ? '⌘Enter' : 'Ctrl+Enter'})</button>
+      <div class="modal-body" style="gap:10px;">
+        <textarea id="qc-text" class="quick-capture-textarea" placeholder="随手记…" spellcheck="false"></textarea>
+        <div id="qc-thumbs" class="qc-modal-thumbs hidden"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button id="qc-clipboard" class="btn btn-soft btn-sm qc-modal-pill" type="button">剪贴板</button>
+            <button id="qc-record" class="btn btn-soft btn-sm qc-modal-pill" type="button"><span id="qc-rec-label">录音</span></button>
+            <button id="qc-daily" class="btn btn-soft btn-sm qc-modal-pill" type="button" aria-pressed="false">今日汇总</button>
+          </div>
+          <button id="qc-save" class="btn btn-primary btn-sm" type="button">保存</button>
         </div>
       </div>
     </div>
@@ -758,79 +777,267 @@ export function openQuickCaptureModal() {
   els.modalRoot.appendChild(backdrop);
 
   const textEl = $('qc-text');
-  const tagsEl = $('qc-tags');
+  const thumbsEl = $('qc-thumbs');
+  const dailyBtn = $('qc-daily');
+  const recBtn = $('qc-record');
+  const recLabelEl = $('qc-rec-label');
+  const cropBtn = $('qc-crop-btn');
+  const saveBtn = $('qc-save');
 
-  const submitCapture = async () => {
-    const text = textEl.value.trim();
-    if (!text) return notify('请输入内容', 'warn');
-    const tags = tagsEl.value
-      .split(/[\s,，]+/)
-      .map((t) => t.replace(/^#/, '').trim())
-      .filter(Boolean);
-    const res = await api.quick_capture(text, tags);
-    if (!res.ok) {
-      if (res.code === 'LOCKED') {
-        state.pendingQuickCapture = true;
-        closeModals();
-        renderUnlockScreen();
-      } else {
-        notify(res.error || '保存失败', 'error');
+  let qcImages = [];
+  let qcAudio = null;
+  let appendToDaily = false;
+  let submitting = false;
+  let mediaStream = null;
+  let recorder = null;
+  let recChunks = [];
+  let recMime = 'audio/webm';
+  let recStartTs = 0;
+  let recTimer = null;
+
+  const formatSec = (ms) => {
+    const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  };
+
+  const blobToDataUrl = (blob) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+
+  const stopRec = async (discard = false) => {
+    if (recTimer) {
+      clearInterval(recTimer);
+      recTimer = null;
+    }
+    const cur = recorder;
+    const chunks = recChunks;
+    const mime = recMime;
+    const durMs = Math.max(500, Date.now() - recStartTs);
+    recorder = null;
+    recChunks = [];
+    recBtn?.classList.remove('recording');
+    if (recLabelEl) recLabelEl.textContent = '录音';
+    if (cur) {
+      const blob = await new Promise((resolve) => {
+        cur.onstop = () => resolve(new Blob(chunks, { type: mime }));
+        try {
+          if (cur.state !== 'inactive') cur.stop();
+          else resolve(new Blob(chunks, { type: mime }));
+        } catch {
+          resolve(new Blob(chunks, { type: mime }));
+        }
+      });
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (!discard && blob.size > 0 && backdrop.isConnected) {
+        const durl = await blobToDataUrl(blob);
+        if (durl.startsWith('data:')) {
+          qcAudio = { dataUrl: durl, mime, durationMs: durMs };
+          renderThumbs();
+        }
+      }
+    } else if (mediaStream) {
+      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream = null;
+    }
+  };
+
+  state.activeModalCleanup = () => {
+    stopRec(true);
+  };
+
+  const renderThumbs = () => {
+    if (!thumbsEl) return;
+    cropBtn?.classList.toggle('hidden', qcImages.length !== 1);
+    if (!qcImages.length && !qcAudio) {
+      thumbsEl.classList.add('hidden');
+      thumbsEl.innerHTML = '';
+      return;
+    }
+    thumbsEl.classList.remove('hidden');
+    const imgsHtml = qcImages
+      .map(
+        (u, idx) =>
+          `<div class="qc-modal-thumb"><img src="${u}" alt="" /><button type="button" data-del-qc-img="${idx}">×</button></div>`
+      )
+      .join('');
+    const audioHtml = qcAudio
+      ? `<div class="qc-modal-audio-chip">${VOICE_ICON_SVG}<span>${formatSec(qcAudio.durationMs)}</span><button type="button" data-del-qc-audio="1">×</button></div>`
+      : '';
+    thumbsEl.innerHTML = imgsHtml + audioHtml;
+  };
+
+  const addImage = (dataUrl) => {
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) return;
+    if (qcImages.length >= 12) return notify('图片已达上限', 'warn');
+    qcImages.push(dataUrl);
+    renderThumbs();
+  };
+
+  const insertAtCursor = (str) => {
+    if (!textEl || !str) return;
+    const s = textEl.selectionStart ?? textEl.value.length;
+    const e = textEl.selectionEnd ?? textEl.value.length;
+    textEl.value = textEl.value.slice(0, s) + str + textEl.value.slice(e);
+    textEl.selectionStart = textEl.selectionEnd = s + str.length;
+    textEl.focus();
+  };
+
+  thumbsEl?.addEventListener('click', (e) => {
+    const delImg = e.target.closest('[data-del-qc-img]');
+    if (delImg) {
+      const idx = Number(delImg.dataset.delQcImg);
+      if (Number.isInteger(idx) && idx >= 0 && idx < qcImages.length) {
+        qcImages.splice(idx, 1);
+        renderThumbs();
       }
       return;
     }
-    closeModals();
-    await refreshNoteList();
-    notify('已保存', 'info');
+    if (e.target.closest('[data-del-qc-audio]')) {
+      qcAudio = null;
+      renderThumbs();
+    }
+  });
+
+  cropBtn?.addEventListener('click', () => {
+    if (qcImages.length !== 1) return;
+    openPerspectiveCropModal({
+      dataUrl: qcImages[0],
+      canReplaceAsset: false,
+      onNotify: notify,
+      onConfirm: async ({ dataUrl: warpedUrl }) => {
+        if (!backdrop.isConnected || !state.status?.unlocked || !warpedUrl) return;
+        qcImages[0] = warpedUrl;
+        renderThumbs();
+      },
+    });
+  });
+
+  $('qc-clipboard')?.addEventListener('click', async () => {
+    const res = await api.quick_capture_read_clipboard();
+    if (!backdrop.isConnected) return;
+    if (res?.ok) {
+      if (res.kind === 'image' && res.dataUrl) {
+        addImage(res.dataUrl);
+        textEl?.focus();
+        return;
+      }
+      if (res.kind === 'text' && res.text) {
+        insertAtCursor(res.text);
+        return;
+      }
+    } else if (!api.isDesktop() && navigator.clipboard?.readText) {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          insertAtCursor(txt);
+          return;
+        }
+      } catch {}
+    }
+    notify('剪贴板为空', 'info');
+  });
+
+  recBtn?.addEventListener('click', async () => {
+    if (recorder) {
+      await stopRec(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) return notify('麦克风不可用', 'error');
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+    } catch {
+      return notify('麦克风不可用', 'error');
+    }
+    if (!backdrop.isConnected) {
+      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream = null;
+      return;
+    }
+    recChunks = [];
+    recStartTs = Date.now();
+    const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
+    const sup = typeof MediaRecorder?.isTypeSupported === 'function' ? candidates.find((m) => MediaRecorder.isTypeSupported(m)) : '';
+    recorder = sup ? new MediaRecorder(mediaStream, { mimeType: sup, audioBitsPerSecond: 32000 }) : new MediaRecorder(mediaStream);
+    recMime = (recorder.mimeType && recorder.mimeType.split(';')[0]) || 'audio/webm';
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+    };
+    recorder.start(500);
+    recBtn.classList.add('recording');
+    if (recLabelEl) recLabelEl.textContent = '00:00';
+    recTimer = setInterval(() => {
+      if (recLabelEl && recorder) recLabelEl.textContent = formatSec(Date.now() - recStartTs);
+    }, 250);
+  });
+
+  dailyBtn?.addEventListener('click', () => {
+    appendToDaily = !appendToDaily;
+    dailyBtn.classList.toggle('active', appendToDaily);
+    dailyBtn.setAttribute('aria-pressed', appendToDaily ? 'true' : 'false');
+    textEl?.focus();
+  });
+
+  const submitCapture = async () => {
+    if (submitting) return;
+    submitting = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      if (recorder) await stopRec(false);
+      const text = (textEl?.value || '').trim();
+      if (!text && !qcImages.length && !qcAudio) {
+        notify('请输入内容', 'warn');
+        textEl?.focus();
+        return;
+      }
+      const res = await api.quick_capture_submit({
+        text,
+        images: [...qcImages],
+        audioDataUrl: qcAudio?.dataUrl || '',
+        audioMime: qcAudio?.mime || '',
+        audioDurationMs: qcAudio?.durationMs || 0,
+        appendToDaily,
+      });
+      if (!res?.ok) {
+        if (res?.code === 'LOCKED' || res?.code === 'VAULT_LOCKED') {
+          state.pendingQuickCapture = true;
+          closeModals();
+          renderUnlockScreen();
+        } else {
+          notify(res?.error || '保存失败', 'error');
+        }
+        return;
+      }
+      const changedId = res.note?.id || '';
+      closeModals();
+      await refreshNoteList();
+      if (res.appended && changedId && state.activeNote?.id === changedId && !state.pendingSave) {
+        await openNoteById(changedId);
+      }
+      notify('已保存', 'info');
+    } finally {
+      submitting = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
   };
 
   $('qc-close').addEventListener('click', closeModals);
-  $('qc-cancel').addEventListener('click', closeModals);
-  $('qc-save').addEventListener('click', submitCapture);
-  const onQcKeyDown = (e) => {
+  saveBtn?.addEventListener('click', submitCapture);
+  textEl.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229 || Date.now() - lastImeEndTs < 35) return;
     const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
     if (mod && e.key === 'Enter') {
       e.preventDefault();
       submitCapture();
     }
-  };
-  textEl.addEventListener('keydown', onQcKeyDown);
-  tagsEl.addEventListener('keydown', onQcKeyDown);
-  let lastPastedImg = null;
-  const cropBtn = $('qc-crop-btn');
-  cropBtn?.addEventListener('click', () => {
-    if (!lastPastedImg?.dataUrl) return;
-    openPerspectiveCropModal({
-      dataUrl: lastPastedImg.dataUrl,
-      canReplaceAsset: false,
-      onNotify: notify,
-      onConfirm: async ({ dataUrl: warpedUrl }) => {
-        if (!backdrop.isConnected || !state.status?.unlocked) return;
-        const ocrPill = $('qc-ocr-pill');
-        ocrPill?.classList.remove('hidden');
-        try {
-          const res = await api.ocr_recognize_data_url(warpedUrl, null, false, 'text');
-          if (!backdrop.isConnected || !state.status?.unlocked) return;
-          if (res.ok && res.text) {
-            const s = lastPastedImg.start;
-            const e = lastPastedImg.end;
-            if (typeof s === 'number' && typeof e === 'number' && textEl.value.slice(s, e) === lastPastedImg.inserted) {
-              textEl.value = textEl.value.slice(0, s) + res.text + textEl.value.slice(e);
-              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: s, end: s + res.text.length, inserted: res.text };
-              textEl.selectionStart = textEl.selectionEnd = lastPastedImg.end;
-            } else {
-              const cur = textEl.selectionStart ?? textEl.value.length;
-              textEl.value = textEl.value.slice(0, cur) + res.text + textEl.value.slice(cur);
-              lastPastedImg = { dataUrl: lastPastedImg.dataUrl, start: cur, end: cur + res.text.length, inserted: res.text };
-            }
-          } else {
-            notify(res.error || '未识别到文字', 'warn');
-          }
-        } finally {
-          ocrPill?.classList.add('hidden');
-        }
-      },
-    });
   });
 
   textEl.addEventListener('paste', async (e) => {
@@ -839,47 +1046,37 @@ export function openQuickCaptureModal() {
     for (const item of items) {
       const f = item.kind === 'file' ? item.getAsFile() : null;
       const isPdf = Boolean(f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')));
-      if ((item.type && item.type.startsWith('image/')) || isPdf) {
+      if (item.type && item.type.startsWith('image/')) {
         e.preventDefault();
         const file = f || item.getAsFile();
-        if (!file) return;
+        if (!file) continue;
         if (file.size > 15 * 1024 * 1024) {
+          notify('文件体积过大', 'error');
+          continue;
+        }
+        try {
+          const dataUrl = await blobToDataUrl(file);
+          if (backdrop.isConnected) addImage(dataUrl);
+        } catch {}
+      } else if (isPdf && f) {
+        e.preventDefault();
+        if (f.size > 15 * 1024 * 1024) {
           notify('文件体积过大', 'error');
           return;
         }
         const ocrPill = $('qc-ocr-pill');
         ocrPill?.classList.remove('hidden');
         try {
-          const dataUrl = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-          });
-          if (!backdrop.isConnected || !state.status?.unlocked) return;
-          const res = await api.ocr_recognize_data_url(dataUrl, null, false, isPdf ? 'markdown' : 'text');
-          if (!backdrop.isConnected || !state.status?.unlocked) return;
-          if (!isPdf) {
-            lastPastedImg = { dataUrl, start: null, end: null, inserted: '' };
-            cropBtn?.classList.remove('hidden');
-          }
-          if (res.ok && res.text) {
-            const start = textEl.selectionStart ?? textEl.value.length;
-            const end = textEl.selectionEnd ?? textEl.value.length;
-            textEl.value = textEl.value.slice(0, start) + res.text + textEl.value.slice(end);
-            textEl.selectionStart = textEl.selectionEnd = start + res.text.length;
-            if (!isPdf) {
-              lastPastedImg = { dataUrl, start, end: start + res.text.length, inserted: res.text };
-            }
-          } else {
+          const dataUrl = await blobToDataUrl(f);
+          const res = await api.ocr_recognize_data_url(dataUrl, null, false, 'markdown');
+          if (backdrop.isConnected && res.ok && res.text) {
+            insertAtCursor(res.text);
+          } else if (backdrop.isConnected) {
             notify(res.error || '未识别到文字', 'warn');
           }
-        } catch {
-          notify('识别失败', 'error');
         } finally {
           ocrPill?.classList.add('hidden');
         }
-        return;
       }
     }
   });
