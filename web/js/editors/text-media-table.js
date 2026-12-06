@@ -124,7 +124,7 @@ export function openZoomLightbox(src, icons) {
   };
 
   const setScale = (next) => {
-    scale = Math.max(0.5, Math.min(5, next));
+    scale = Math.max(0.25, Math.min(5, next));
     if (scale <= 1.02) {
       tx = 0;
       ty = 0;
@@ -136,8 +136,7 @@ export function openZoomLightbox(src, icons) {
     'wheel',
     (e) => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
-      setScale(scale * factor);
+      setScale(scale * Math.exp(-e.deltaY * 0.0018));
     },
     { passive: false }
   );
@@ -191,6 +190,27 @@ export function openZoomLightbox(src, icons) {
       lb.remove();
     }
   });
+
+  let lbClosed = false;
+  const origRemove = lb.remove.bind(lb);
+  const closeLb = () => {
+    if (lbClosed) return;
+    lbClosed = true;
+    window.removeEventListener('runnote:close-modals', closeLb);
+    window.removeEventListener('keydown', onLbKey, true);
+    origRemove();
+  };
+  lb.remove = closeLb;
+  const onLbKey = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeLb();
+    }
+  };
+  window.addEventListener('runnote:close-modals', closeLb);
+  window.addEventListener('keydown', onLbKey, true);
 
   applyTransform();
   document.body.appendChild(lb);
@@ -376,6 +396,7 @@ export function bindMediaAndTableController({
   });
 
   const onTableKeyDown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key !== 'Tab') return;
     const cell = findSelectionCell();
     if (!cell) return;

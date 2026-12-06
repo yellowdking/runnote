@@ -81,6 +81,7 @@ function buildGlobalPalette768() {
 }
 
 const GLOBAL_PALETTE = buildGlobalPalette768();
+const SHARED_LZW_TABLE = new Int32Array(4096 * 256);
 
 function quantizePixelDithered(r, g, b, x, y) {
   const d = BAYER_4X4[y & 3][x & 3];
@@ -105,7 +106,7 @@ function lzwEncodeIndices(indices, outBytes) {
   const eoiCode = 257;
   outBytes.push(minCodeSize);
 
-  const table = new Int32Array(4096 * 256);
+  const table = SHARED_LZW_TABLE;
   table.fill(-1);
 
   let codeSize = 9;
@@ -283,6 +284,9 @@ function uint8ToBase64DataUrl(u8, mime = 'image/gif') {
 }
 
 function seekVideoTo(video, timeSec) {
+  if (timeSec === 0 && video.currentTime === 0 && video.readyState >= 2) {
+    return Promise.resolve();
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     const done = () => {
@@ -322,21 +326,31 @@ export async function convertVideoFileToGifDataUrl(file) {
 
   try {
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('无法读取视频'));
+      }, 6000);
       const onLoaded = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve();
       };
       const onErr = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new Error('无法读取视频'));
       };
       const cleanup = () => {
+        clearTimeout(timer);
         video.removeEventListener('loadeddata', onLoaded);
-        video.removeEventListener('loadedmetadata', onLoaded);
         video.removeEventListener('error', onErr);
       };
       video.addEventListener('loadeddata', onLoaded, { once: true });
-      video.addEventListener('loadedmetadata', onLoaded, { once: true });
       video.addEventListener('error', onErr, { once: true });
       video.src = objUrl;
       video.load();

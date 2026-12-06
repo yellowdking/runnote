@@ -112,16 +112,33 @@ export function openInsertDocPopover(anchorBtn, { onImportFile, onCreateBlank })
   pop.style.left = `${left}px`;
   pop.style.top = `${top}px`;
 
+  let closed = false;
   const close = () => {
-    pop.remove();
+    if (closed) return;
+    closed = true;
+    window.removeEventListener('runnote:close-modals', close);
+    window.removeEventListener('keydown', onPopKey, true);
     document.removeEventListener('mousedown', onDocDown, true);
+    pop.remove();
+  };
+  const onPopKey = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
   };
   const onDocDown = (e) => {
     if (!pop.contains(e.target) && e.target !== anchorBtn && !anchorBtn.contains(e.target)) {
       close();
     }
   };
-  setTimeout(() => document.addEventListener('mousedown', onDocDown, true), 0);
+  window.addEventListener('runnote:close-modals', close);
+  window.addEventListener('keydown', onPopKey, true);
+  setTimeout(() => {
+    if (!closed) document.addEventListener('mousedown', onDocDown, true);
+  }, 0);
 
   pop.addEventListener('click', (e) => {
     const item = e.target.closest('[data-act]');
@@ -186,11 +203,14 @@ export function mountDocBlockController({ hostEl, docData, ctx, readOnly = false
       ctx,
       readOnly,
       startInEditMode: startInEditMode && !readOnly,
-      onSaved(updated) {
-        state = { ...state, ...updated, updatedAt: new Date().toISOString() };
-        render();
-        onMutate?.(state);
-      },
+      onUpdateDoc:
+        !readOnly && onMutate
+          ? (updated) => {
+              state = { ...state, ...updated, updatedAt: new Date().toISOString() };
+              render();
+              onMutate(state);
+            }
+          : null,
     });
   }
 
@@ -231,12 +251,17 @@ export async function openDocPreviewAndEditModal({
   ctx,
   readOnly = false,
   startInEditMode = false,
-  onSaved,
+  onUpdateDoc: rawOnUpdateDoc = null,
+  onSaved = null,
 }) {
   if (!docData?.assetId) {
     ctx.onNotify?.('文档资源缺失', 'error');
     return;
   }
+  const onUpdateDoc = !readOnly ? rawOnUpdateDoc || onSaved : null;
+  const IS_MAC =
+    /Mac|iPod|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ||
+    (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'macos');
 
   const backdrop = document.createElement('div');
   backdrop.className = 'doc-modal-backdrop';
@@ -255,6 +280,7 @@ export async function openDocPreviewAndEditModal({
 
   let closed = false;
   let isEditing = false;
+  let saving = false;
   let parsed = null;
   let pdfSessionId = '';
   let pdfPage = 1;
@@ -270,6 +296,7 @@ export async function openDocPreviewAndEditModal({
   const cleanupAndClose = () => {
     if (closed) return;
     closed = true;
+    window.removeEventListener('runnote:close-modals', cleanupAndClose);
     window.removeEventListener('keydown', onKeyDown, true);
     if (pdfSessionId && ctx.api?.pdf_close_session) {
       ctx.api.pdf_close_session(pdfSessionId).catch(() => {});
@@ -283,8 +310,16 @@ export async function openDocPreviewAndEditModal({
       e.preventDefault();
       e.stopImmediatePropagation();
       cleanupAndClose();
+      return;
+    }
+    const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (isEditing) saveEdits();
     }
   };
+  window.addEventListener('runnote:close-modals', cleanupAndClose);
   window.addEventListener('keydown', onKeyDown, true);
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) cleanupAndClose();
@@ -301,7 +336,7 @@ export async function openDocPreviewAndEditModal({
 
   function renderHeader() {
     const kind = parsed?.docKind || docData.docKind || 'doc';
-    const canEdit = Boolean(parsed?.editable) && !readOnly;
+    const canEdit = Boolean(parsed?.editable && !parsed?.truncated && onUpdateDoc);
     const canOpenExt = Boolean(ctx.api?.isDesktop?.() && ctx.api?.office_open_external);
     headEl.innerHTML = `
       <div class="doc-modal-head-left">
@@ -315,8 +350,8 @@ export async function openDocPreviewAndEditModal({
       <div class="doc-modal-head-actions">
         ${
           isEditing
-            ? `<button type="button" class="btn btn-primary btn-sm" data-m-act="save">保存</button>
-               <button type="button" class="btn btn-soft btn-sm" data-m-act="cancel-edit">取消</button>`
+            ? `<button type="button" class="btn btn-primary btn-sm" data-m-act="save" ${saving ? 'disabled' : ''}>保存</button>
+               <button type="button" class="btn btn-soft btn-sm" data-m-act="cancel-edit" ${saving ? 'disabled' : ''}>取消</button>`
             : `${canEdit ? '<button type="button" class="btn btn-primary btn-sm" data-m-act="edit">编辑</button>' : ''}
                ${canOpenExt ? '<button type="button" class="btn btn-soft btn-sm" data-m-act="open-ext">外部打开</button>' : ''}
                <button type="button" class="btn btn-soft btn-sm" data-m-act="export">导出</button>
@@ -476,7 +511,7 @@ export async function openDocPreviewAndEditModal({
         </div>
         <div class="doc-ppt-edit-form">
           <input id="doc-ppt-title-inp" class="doc-ppt-title-field" type="text" placeholder="页标题" value="${esc(cur.title || '')}" />
-          <textarea id="doc-ppt-body-ta" class="doc-ppt-body-field" placeholder="页内容（每行一条要点）">${esc(cur.body || '')}</textarea>
+          <textarea id="doc-ppt-body-ta" class="doc-ppt-body-field" placeholder="页内容">${esc(cur.body || '')}</textarea>
         </div>
       `;
       const tInp = bodyEl.querySelector('#doc-ppt-title-inp');
@@ -537,45 +572,54 @@ export async function openDocPreviewAndEditModal({
   }
 
   async function saveEdits() {
+    if (saving || !isEditing || !onUpdateDoc) return;
     if (!ctx.api?.office_save_edited) {
       ctx.onNotify?.('当前环境不支持保存', 'error');
       return;
     }
-    const cleanName = (draftName || '').trim() || docData.fileName || '未命名文档';
-    const payload = {
-      docKind: parsed.docKind,
-      editableText: draftText,
-      sheets: draftSheets,
-      slides: draftSlides,
-    };
-    const saveRes = await ctx.api.office_save_edited(payload, cleanName, docData.mime);
-    if (!saveRes?.ok) {
-      ctx.onNotify?.(saveRes?.error || '保存失败', 'error');
-      return;
+    saving = true;
+    renderHeader();
+    try {
+      const cleanName = (draftName || '').trim() || docData.fileName || '未命名文档';
+      const payload = {
+        docKind: parsed.docKind,
+        editableText: draftText,
+        sheets: draftSheets,
+        slides: draftSlides,
+      };
+      const saveRes = await ctx.api.office_save_edited(payload, cleanName, docData.mime);
+      if (closed) return;
+      if (!saveRes?.ok) {
+        ctx.onNotify?.(saveRes?.error || '保存失败', 'error');
+        return;
+      }
+      docData = {
+        ...docData,
+        assetId: saveRes.assetId,
+        fileName: saveRes.fileName,
+        mime: saveRes.mime,
+        docKind: saveRes.docKind,
+        sizeBytes: saveRes.sizeBytes,
+      };
+      const reParsed = await ctx.api.office_parse_asset(docData.assetId, docData.fileName, docData.mime);
+      if (closed) return;
+      if (reParsed?.ok) {
+        parsed = reParsed;
+        resetDraftFromParsed();
+      }
+      isEditing = false;
+      onUpdateDoc({
+        assetId: docData.assetId,
+        fileName: docData.fileName,
+        mime: docData.mime,
+        docKind: docData.docKind,
+        sizeBytes: docData.sizeBytes,
+      });
+      ctx.onNotify?.('已保存', 'info');
+    } finally {
+      saving = false;
+      if (!closed) renderAll();
     }
-    docData = {
-      ...docData,
-      assetId: saveRes.assetId,
-      fileName: saveRes.fileName,
-      mime: saveRes.mime,
-      docKind: saveRes.docKind,
-      sizeBytes: saveRes.sizeBytes,
-    };
-    const reParsed = await ctx.api.office_parse_asset(docData.assetId, docData.fileName, docData.mime);
-    if (reParsed?.ok) {
-      parsed = reParsed;
-      resetDraftFromParsed();
-    }
-    isEditing = false;
-    renderAll();
-    onSaved?.({
-      assetId: docData.assetId,
-      fileName: docData.fileName,
-      mime: docData.mime,
-      docKind: docData.docKind,
-      sizeBytes: docData.sizeBytes,
-    });
-    ctx.onNotify?.('已保存', 'info');
   }
 
   backdrop.addEventListener('input', (e) => {
@@ -705,7 +749,7 @@ export async function openDocPreviewAndEditModal({
       pdfPage = 1;
     }
     resetDraftFromParsed();
-    isEditing = Boolean(startInEditMode && parsed.editable && !readOnly);
+    isEditing = Boolean(startInEditMode && parsed.editable && !parsed.truncated && onUpdateDoc);
     renderAll();
   } catch (err) {
     if (!closed) {
