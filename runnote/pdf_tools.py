@@ -571,6 +571,8 @@ class _PdfSession:
     file_path: Path | None = None
     raw_bytes: bytes | None = None
     owns_temp_file: bool = False
+    active_refs: int = 0
+    closed: bool = False
 
 
 @dataclass
@@ -626,12 +628,16 @@ class PdfSessionManager:
             file_path=p,
             raw_bytes=None,
         )
+        evicted_paths: list[Path] = []
         with self._lock:
-            # Cap concurrent cached sessions to 6
             while len(self._sessions) >= 6:
                 oldest_id = next(iter(self._sessions))
-                self._cleanup_session_unlocked(oldest_id)
+                p_old = self._cleanup_session_unlocked(oldest_id)
+                if p_old is not None:
+                    evicted_paths.append(p_old)
             self._sessions[sid] = sess
+        for p_old in evicted_paths:
+            self._secure_unlink_temp(p_old)
 
         try:
             first_preview = self.render_page(sid, 1, max_side=1200)
@@ -717,11 +723,16 @@ class PdfSessionManager:
             raw_bytes=raw_mem,
             owns_temp_file=(spooled_path is not None),
         )
+        evicted_paths: list[Path] = []
         with self._lock:
             while len(self._sessions) >= 6:
                 oldest_id = next(iter(self._sessions))
-                self._cleanup_session_unlocked(oldest_id)
+                p_old = self._cleanup_session_unlocked(oldest_id)
+                if p_old is not None:
+                    evicted_paths.append(p_old)
             self._sessions[sid] = sess
+        for p_old in evicted_paths:
+            self._secure_unlink_temp(p_old)
 
         try:
             first_preview = self.render_page(sid, 1, max_side=1200)
@@ -738,53 +749,88 @@ class PdfSessionManager:
     def _get_session(self, session_id: str) -> _PdfSession:
         with self._lock:
             sess = self._sessions.get(str(session_id or ""))
-        if sess is None:
-            raise KeyError("PDF 会话已过期")
+            if sess is None or sess.closed:
+                raise KeyError("PDF 会话已过期")
         return sess
 
-    def _cleanup_session_unlocked(self, session_id: str) -> None:
+    def _acquire_session(self, session_id: str) -> _PdfSession:
+        with self._lock:
+            sess = self._sessions.get(str(session_id or ""))
+            if sess is None or sess.closed:
+                raise KeyError("PDF 会话已过期")
+            sess.active_refs += 1
+            return sess
+
+    def _release_session(self, sess: _PdfSession) -> None:
+        unlink_path: Path | None = None
+        with self._lock:
+            sess.active_refs = max(0, sess.active_refs - 1)
+            if sess.closed and sess.active_refs == 0 and sess.owns_temp_file and sess.file_path:
+                unlink_path = sess.file_path
+                sess.file_path = None
+        if unlink_path is not None:
+            self._secure_unlink_temp(unlink_path)
+
+    def _cleanup_session_unlocked(self, session_id: str) -> Path | None:
         sess = self._sessions.pop(session_id, None)
-        if sess and sess.owns_temp_file and sess.file_path:
-            self._secure_unlink_temp(sess.file_path)
+        if sess is None:
+            return None
+        sess.closed = True
+        if sess.active_refs == 0 and sess.owns_temp_file and sess.file_path:
+            p = sess.file_path
+            sess.file_path = None
+            return p
+        return None
 
     def close_session(self, session_id: str) -> None:
         with self._lock:
-            self._cleanup_session_unlocked(str(session_id or ""))
+            p = self._cleanup_session_unlocked(str(session_id or ""))
+        if p is not None:
+            self._secure_unlink_temp(p)
 
     def close_all(self) -> None:
+        unlink_paths: list[Path] = []
         with self._lock:
             for j in self._jobs.values():
                 j.cancelled.set()
             self._jobs.clear()
             for sid in list(self._sessions.keys()):
-                self._cleanup_session_unlocked(sid)
+                p = self._cleanup_session_unlocked(sid)
+                if p is not None:
+                    unlink_paths.append(p)
+        for p in unlink_paths:
+            self._secure_unlink_temp(p)
 
     def render_page_rgb(self, session_id: str, page_1based: int, max_side: int = 1280) -> tuple[bytes, int, int, int, float, float]:
         """Render 1-based page upright to `(rgb_bytes, width_px, height_px, stride, width_pt, height_pt)`."""
-        sess = self._get_session(session_id)
-        p_idx = int(page_1based) - 1
-        if p_idx < 0 or p_idx >= sess.page_count:
-            raise ValueError("页码超出范围")
-
-        doc = self._open_pdfium_doc(sess)
+        sess = self._acquire_session(session_id)
         try:
-            page = doc[p_idx]
-            try:
-                w_pt, h_pt = page.get_size()
-                long_pt = max(w_pt, h_pt, 1.0)
-                scale = max(0.25, min(4.2, float(max_side) / long_pt))
-                bmp = page.render(scale=scale, rev_byteorder=True)
-                try:
-                    raw_rgb = bytes(bmp.buffer)
-                    w_px, h_px, stride = int(bmp.width), int(bmp.height), int(bmp.stride)
-                finally:
-                    bmp.close()
-            finally:
-                page.close()
-        finally:
-            doc.close()
+            p_idx = int(page_1based) - 1
+            if p_idx < 0 or p_idx >= sess.page_count:
+                raise ValueError("页码超出范围")
+            clamped_side = max(128, min(4096, int(max_side or 1280)))
 
-        return raw_rgb, w_px, h_px, stride, float(w_pt), float(h_pt)
+            doc = self._open_pdfium_doc(sess)
+            try:
+                page = doc[p_idx]
+                try:
+                    w_pt, h_pt = page.get_size()
+                    long_pt = max(w_pt, h_pt, 1.0)
+                    scale = min(max(0.25, min(4.2, float(clamped_side) / long_pt)), 4096.0 / long_pt)
+                    bmp = page.render(scale=scale, rev_byteorder=True)
+                    try:
+                        raw_rgb = bytes(bmp.buffer)
+                        w_px, h_px, stride = int(bmp.width), int(bmp.height), int(bmp.stride)
+                    finally:
+                        bmp.close()
+                finally:
+                    page.close()
+            finally:
+                doc.close()
+
+            return raw_rgb, w_px, h_px, stride, float(w_pt), float(h_pt)
+        finally:
+            self._release_session(sess)
 
     def render_page(self, session_id: str, page_1based: int = 1, max_side: int = 1280) -> dict[str, Any]:
         raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, page_1based, max_side=max_side)
@@ -811,54 +857,56 @@ class PdfSessionManager:
         If a chunk exceeds `max_bytes`, recursively splits it; if a single page sub-PDF exceeds
         `MAX_SINGLE_SUBPDF_BYTES` (`14 MiB`), falls back to a crisp `2200px` upright PNG for that page.
         """
-        sess = self._get_session(session_id)
+        sess = self._acquire_session(session_id)
         import pypdfium2 as pdfium
 
         batches: list[tuple[list[int], bytes, str]] = []
-        doc = self._open_pdfium_doc(sess)
         try:
-            def _slice_chunk(chunk_pages: list[int]) -> None:
-                zero_idx = [p - 1 for p in chunk_pages]
-                sub = pdfium.PdfDocument.new()
-                try:
-                    sub.import_pages(doc, pages=zero_idx)
-                    bio = io.BytesIO()
-                    sub.save(bio)
-                    sub_bytes = bio.getvalue()
-                finally:
-                    sub.close()
-
-                if len(sub_bytes) <= max_bytes:
-                    batches.append((chunk_pages, sub_bytes, "application/pdf"))
-                    return
-                if len(chunk_pages) > 1:
-                    mid = len(chunk_pages) // 2
-                    _slice_chunk(chunk_pages[:mid])
-                    _slice_chunk(chunk_pages[mid:])
-                    return
-                if len(sub_bytes) <= MAX_SINGLE_SUBPDF_BYTES:
-                    batches.append((chunk_pages, sub_bytes, "application/pdf"))
-                    return
-                # Giant single-page PDF fallback: render upright 2200px PNG
-                p1 = chunk_pages[0]
-                page = doc[p1 - 1]
-                try:
-                    w_pt, h_pt = page.get_size()
-                    scale = max(0.5, min(4.0, 2200.0 / max(w_pt, h_pt, 1.0)))
-                    bmp = page.render(scale=scale, rev_byteorder=True)
+            doc = self._open_pdfium_doc(sess)
+            try:
+                def _slice_chunk(chunk_pages: list[int]) -> None:
+                    zero_idx = [p - 1 for p in chunk_pages]
+                    sub = pdfium.PdfDocument.new()
                     try:
-                        png_b = encode_rgb_png(bytes(bmp.buffer), int(bmp.width), int(bmp.height), int(bmp.stride))
+                        sub.import_pages(doc, pages=zero_idx)
+                        bio = io.BytesIO()
+                        sub.save(bio)
+                        sub_bytes = bio.getvalue()
                     finally:
-                        bmp.close()
-                finally:
-                    page.close()
-                batches.append((chunk_pages, png_b, "image/png"))
+                        sub.close()
 
-            step = max(1, min(20, int(max_pages)))
-            for i in range(0, len(pages_1based), step):
-                _slice_chunk(pages_1based[i : i + step])
+                    if len(sub_bytes) <= max_bytes:
+                        batches.append((chunk_pages, sub_bytes, "application/pdf"))
+                        return
+                    if len(chunk_pages) > 1:
+                        mid = len(chunk_pages) // 2
+                        _slice_chunk(chunk_pages[:mid])
+                        _slice_chunk(chunk_pages[mid:])
+                        return
+                    if len(sub_bytes) <= MAX_SINGLE_SUBPDF_BYTES:
+                        batches.append((chunk_pages, sub_bytes, "application/pdf"))
+                        return
+                    p1 = chunk_pages[0]
+                    page = doc[p1 - 1]
+                    try:
+                        w_pt, h_pt = page.get_size()
+                        scale = max(0.5, min(4.0, 2200.0 / max(w_pt, h_pt, 1.0)))
+                        bmp = page.render(scale=scale, rev_byteorder=True)
+                        try:
+                            png_b = encode_rgb_png(bytes(bmp.buffer), int(bmp.width), int(bmp.height), int(bmp.stride))
+                        finally:
+                            bmp.close()
+                    finally:
+                        page.close()
+                    batches.append((chunk_pages, png_b, "image/png"))
+
+                step = max(1, min(20, int(max_pages)))
+                for i in range(0, len(pages_1based), step):
+                    _slice_chunk(pages_1based[i : i + step])
+            finally:
+                doc.close()
         finally:
-            doc.close()
+            self._release_session(sess)
 
         return batches
 
