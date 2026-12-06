@@ -4,7 +4,7 @@
  */
 
 import api from '../bridge.js';
-import { formatCustomEndpointInput, splitPastedHostPort } from '../ocr_settings.js';
+import { formatCustomEndpointInput, openCnRelayPasscodePrompt, splitPastedHostPort } from '../ocr_settings.js';
 import { copyToClipboard } from '../sync_modal.js';
 
 let lastImeEndTs = 0;
@@ -66,9 +66,33 @@ export function normalizeVoiceConfig(raw = {}) {
   const scheme = explicitHttps || parsed.scheme === 'https' ? 'https' : 'http';
   const host = parsed.host;
   const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18630)) || (scheme === 'https' ? 443 : 18630);
-  const mode = raw?.mode === 'custom' ? 'custom' : raw?.mode === 'builtin' ? 'builtin' : host ? 'custom' : 'builtin';
-  const configured = typeof raw?.configured === 'boolean' ? raw.configured : mode === 'builtin' ? true : Boolean(host);
-  const statusText = raw?.statusText || (mode === 'builtin' ? '官方中继' : host ? '自定义中继' : '未配置自定义中继');
+  const mode =
+    raw?.mode === 'custom'
+      ? 'custom'
+      : raw?.mode === 'builtin_cn'
+      ? 'builtin_cn'
+      : raw?.mode === 'builtin'
+      ? 'builtin'
+      : host
+      ? 'custom'
+      : 'builtin';
+  const configured =
+    typeof raw?.configured === 'boolean'
+      ? raw.configured
+      : mode === 'builtin_cn'
+      ? true
+      : mode === 'builtin'
+      ? false
+      : Boolean(host);
+  const statusText =
+    raw?.statusText ||
+    (mode === 'builtin_cn'
+      ? '真·官方中继'
+      : mode === 'builtin'
+      ? '官方中继'
+      : host
+      ? '自定义中继'
+      : '未配置自定义中继');
   return { mode, hasBuiltinVoice: true, scheme, host, port, configured, statusText };
 }
 
@@ -93,6 +117,8 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
   let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
+  let voiceTapCount = 0;
+  let voiceLastTapAt = 0;
 
   const syncDraft = () => {
     const hEl = $('set-voice-host');
@@ -110,21 +136,34 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   const renderBox = () => {
     if (!boxEl.isConnected) return;
     const isCustomSaved = savedCfg.mode === 'custom';
+    const isCnSaved = savedCfg.mode === 'builtin_cn';
     const dotCls =
-      pingOk === true ? 'ok' : pingOk === false ? 'err' : choice === 'custom' && !isCustomSaved && !hostDraft ? 'warn' : 'ok';
+      pingOk === true
+        ? 'ok'
+        : pingOk === false
+        ? 'err'
+        : choice === 'custom' && !isCustomSaved && !hostDraft
+        ? 'warn'
+        : '';
     const defaultLabel =
-      choice === 'builtin' ? '官方中继' : isCustomSaved && savedCfg.host ? '自定义中继' : '未配置自定义中继';
+      choice === 'builtin'
+        ? isCnSaved
+          ? '真·官方中继'
+          : '官方中继'
+        : isCustomSaved && savedCfg.host
+        ? '自定义中继'
+        : '未配置自定义中继';
     const statusLabel = pingText || defaultLabel;
 
     boxEl.innerHTML = `
       <div class="relay-bar-head">
         <span class="relay-status-chip">
-          <span class="relay-dot ${dotCls}"></span>
+          <span class="relay-dot${dotCls ? ` ${dotCls}` : ''}"></span>
           <span>${escapeHtml(statusLabel)}</span>
         </span>
         <div class="relay-bar-controls">
           <div class="pill-tabs pill-tabs-sm">
-            <button id="btn-set-voice-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方中继</button>
+            <button id="btn-set-voice-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方默认</button>
             <button id="btn-set-voice-custom" class="pill-tab${choice === 'custom' ? ' active' : ''}" type="button">自定义中继</button>
           </div>
           <button id="btn-set-voice-ping" class="btn btn-soft btn-sm" type="button">测试</button>
@@ -175,7 +214,37 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     $('btn-set-voice-copy-cmd')?.addEventListener('click', () => copyToClipboard(VOICE_DEPLOY_CMD, '已复制命令'));
 
     $('btn-set-voice-builtin')?.addEventListener('click', async () => {
+      const now = Date.now();
+      voiceTapCount = now - voiceLastTapAt <= 2500 ? voiceTapCount + 1 : 1;
+      voiceLastTapAt = now;
       choice = 'builtin';
+
+      if (voiceTapCount >= 7) {
+        voiceTapCount = 0;
+        if (savedCfg.mode === 'builtin_cn') {
+          const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'builtin');
+          if (!res?.ok) return notify(res?.error || '切换失败', 'error');
+          savedCfg = normalizeVoiceConfig(res);
+          state.voiceConfig = savedCfg;
+          pingText = '';
+          pingOk = null;
+          notify('已切换为官方中继', 'info');
+          renderBox();
+          return;
+        }
+        const code = await openCnRelayPasscodePrompt();
+        if (code === null) return;
+        const res = await api.voice_use_cn_relay(code);
+        if (!res?.ok) return notify(res?.error || '口令错误', 'error');
+        savedCfg = normalizeVoiceConfig(res);
+        state.voiceConfig = savedCfg;
+        pingText = '';
+        pingOk = null;
+        notify('已切换为真·官方中继', 'info');
+        renderBox();
+        return;
+      }
+
       pingText = '';
       pingOk = null;
       if (savedCfg.mode === 'custom') {
@@ -189,6 +258,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     });
 
     $('btn-set-voice-custom')?.addEventListener('click', () => {
+      voiceTapCount = 0;
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -222,16 +292,18 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       pingOk = null;
       renderBox();
       const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18630);
+      const builtinMode = savedCfg.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
       const res =
         choice === 'builtin'
-          ? await api.voice_ping('', 18630, 'builtin')
+          ? await api.voice_ping('', 18630, builtinMode)
           : schemeDraft === 'https'
           ? await api.voice_ping(`https://${hostCleanDraft}`, cleanPort, 'custom', 'https')
           : await api.voice_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
         pingOk = true;
-        pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        pingText = choice === 'builtin' && builtinMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
         pingOk = false;
         pingText = res?.error || '连接失败';
@@ -982,11 +1054,11 @@ export function mountVoiceClipController({
     const dotsHtml =
       state.durationMs > 0
         ? sortedAnns
-             .map((a) => {
-               const pct = Math.max(0, Math.min(100, ((a.timestampMs || 0) / state.durationMs) * 100));
-               return `<span class="voice-ann-dot" style="left:${pct.toFixed(2)}%;" data-v-seek="${a.timestampMs || 0}" title="${escapeHtml(formatMmSs(a.timestampMs))} ${escapeHtml(a.text)}"></span>`;
-             })
-             .join('')
+            .map((a) => {
+              const pct = Math.max(0, Math.min(100, ((a.timestampMs || 0) / state.durationMs) * 100));
+              return `<span class="voice-ann-dot" style="left:${pct.toFixed(2)}%;" data-v-seek="${a.timestampMs || 0}" title="${escapeHtml(formatMmSs(a.timestampMs))} ${escapeHtml(a.text)}"></span>`;
+            })
+            .join('')
         : '';
 
     const recControlsHtml = readOnly
