@@ -108,8 +108,7 @@ def _unseal_builtin_ocr_endpoint() -> tuple[str, int]:
 
 def has_builtin_ocr() -> bool:
     """Return True when the built-in official OCR endpoint is available."""
-    host, _ = _unseal_builtin_ocr_endpoint()
-    return bool(host)
+    return bool((_BUILTIN_OCR_SEALED_HEX or "").strip())
 
 
 def is_builtin_ocr_host(host: str) -> bool:

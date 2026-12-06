@@ -78,8 +78,7 @@ def _unseal_builtin_voice_endpoint() -> tuple[str, int]:
 
 
 def has_builtin_voice() -> bool:
-    host, _ = _unseal_builtin_voice_endpoint()
-    return bool(host)
+    return bool((_BUILTIN_VOICE_SEALED_HEX or "").strip())
 
 
 def parse_voice_endpoint(host_or_url: str, port: int | str | None = DEFAULT_VOICE_PORT) -> ParsedVoiceEndpoint:
@@ -400,12 +399,14 @@ def _get_cached_client(host: str, port: int, scheme: str = "http") -> VoiceClien
 
 def _resolve_target(host: str = "", port: int | str = 0, mode: str = "", scheme: str = "") -> ParsedVoiceEndpoint:
     eff_mode = (mode or "").strip().lower()
-    if eff_mode == "builtin" or (not eff_mode and not str(host or "").strip()):
+    clean_host = str(host or "").strip()
+    if (eff_mode == "builtin" or not eff_mode) and not clean_host:
+        raise VoiceClientError("连接失败", code="VOICE_DISABLED")
+    if eff_mode == "builtin_cn" and not clean_host:
         b_host, b_port = _unseal_builtin_voice_endpoint()
         if not b_host:
             raise VoiceClientError("未配置服务地址", code="NOT_CONFIGURED")
         return parse_voice_endpoint(b_host, b_port)
-    clean_host = str(host or "").strip()
     if not clean_host:
         raise VoiceClientError("未配置服务地址", code="NOT_CONFIGURED")
     if "://" not in clean_host and str(scheme or "").strip().lower() == "https":
@@ -422,6 +423,8 @@ def voice_ping(
     scheme: str = "",
     timeout: float = 8.0,
 ) -> dict[str, Any]:
+    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+        return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     try:
         ep = _resolve_target(host, port, mode, scheme)
         client = _get_cached_client(ep.host, ep.port, ep.scheme)
@@ -447,6 +450,8 @@ def voice_transcribe_bytes(
     lang: str = "zh",
     timeout: float = 180.0,
 ) -> dict[str, Any]:
+    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+        return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     if not audio_bytes:
         return {"ok": False, "code": "BAD_REQUEST", "error": "音频内容为空"}
     if len(audio_bytes) > MAX_VOICE_SEGMENT_BYTES:
@@ -499,6 +504,8 @@ def voice_translate_text(
     scheme: str = "",
     timeout: float = 90.0,
 ) -> dict[str, Any]:
+    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+        return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     clean_text = (text or "").strip()
     if not clean_text:
         return {"ok": False, "code": "BAD_REQUEST", "error": "待翻译内容为空"}
@@ -622,10 +629,13 @@ def get_voice_public_config(raw_voice: dict[str, Any] | None) -> dict[str, Any]:
     raw_scheme = str(vcfg.get("scheme") or "http").strip().lower()
     scheme = "https" if raw_scheme == "https" else "http"
     raw_mode = str(vcfg.get("mode") or "").strip().lower()
-    mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
+    mode = raw_mode if raw_mode in ("builtin", "builtin_cn", "custom") else ("custom" if host else "builtin")
     has_builtin = has_builtin_voice()
-    if mode == "builtin":
+    if mode == "builtin_cn":
         configured = bool(has_builtin)
+        status_text = "真·官方中继"
+    elif mode == "builtin":
+        configured = False
         status_text = "官方中继"
     else:
         configured = bool(host)
@@ -660,12 +670,12 @@ def normalize_voice_config_for_save(
     req_scheme = str(scheme or "").strip().lower()
     if raw_mode == "":
         eff_mode = "custom" if raw_host else "builtin"
-    elif raw_mode in ("builtin", "custom"):
+    elif raw_mode in ("builtin", "builtin_cn", "custom"):
         eff_mode = raw_mode
     else:
         raise ValueError("无效的中继模式")
 
-    if eff_mode == "builtin":
+    if eff_mode in ("builtin", "builtin_cn"):
         if raw_host:
             try:
                 ep_in = raw_host
@@ -680,9 +690,10 @@ def normalize_voice_config_for_save(
             except ValueError:
                 saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
         else:
-            saved_host = cur_host if raw_mode == "builtin" else ""
-            saved_scheme = cur_scheme if raw_mode == "builtin" else "http"
-            if port in (None, "", 0, "0") and raw_mode == "builtin":
+            keep_cur = raw_mode in ("builtin", "builtin_cn")
+            saved_host = cur_host if keep_cur else ""
+            saved_scheme = cur_scheme if keep_cur else "http"
+            if port in (None, "", 0, "0") and keep_cur:
                 saved_port = cur_port
             else:
                 try:
