@@ -223,6 +223,14 @@ def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
     for pid, pinfo in peers_in.items():
         if not pid or not isinstance(pinfo, dict):
             continue
+        raw_saids = pinfo.get("syncedAssetIds") if isinstance(pinfo.get("syncedAssetIds"), list) else []
+        clean_saids = list(
+            dict.fromkeys(
+                str(a).strip().lower()
+                for a in raw_saids
+                if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
+            )
+        )
         clean_peers[str(pid)] = {
             "label": str(pinfo.get("label") or "已配对设备"),
             "platform": str(pinfo.get("platform") or ""),
@@ -231,6 +239,7 @@ def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
             "peerLastHash": str(pinfo.get("peerLastHash") or ""),
             "lastSyncedAt": str(pinfo.get("lastSyncedAt") or ""),
             "autoPush": bool(pinfo.get("autoPush", False)),
+            "syncedAssetIds": clean_saids,
         }
     ocr_aids = [
         str(a).strip().lower()
@@ -796,6 +805,8 @@ def make_index_entry(
     prev_ocr_text: str = "",
     fallback_sort_order: float | None = None,
 ) -> dict[str, Any]:
+    from .domains.fts_search import extract_note_doc_refs, extract_note_pure_body_text, extract_note_voice_text
+
     search_text, excerpt = extract_search_and_excerpt(note)
     sync_meta = _normalize_sync_meta(note.get("syncMeta"), note)
     badge, peers_list, auto_push = summarize_sync_meta(sync_meta)
@@ -804,6 +815,7 @@ def make_index_entry(
         sort_val = fallback_sort_order if fallback_sort_order is not None else 0.0
     is_trashed = bool(note.get("trashed", False))
     trashed_at = str(note.get("trashedAt") or "").strip() or None if is_trashed else None
+    content = note.get("content") if isinstance(note.get("content"), dict) else {}
     return {
         "id": note["id"],
         "type": note.get("type", "text"),
@@ -823,6 +835,10 @@ def make_index_entry(
         "autoPush": auto_push,
         "excerpt": excerpt,
         "searchText": search_text,
+        "bodyText": extract_note_pure_body_text(note),
+        "voiceText": extract_note_voice_text(note),
+        "docAssets": extract_note_doc_refs(note),
+        "hasVoice": str(note.get("type") or "") == "voice" or bool(content.get("voiceClips")),
         "ocrText": (prev_ocr_text or sync_meta.get("ocrText") or note.get("ocrText") or "")[:4000],
     }
 
@@ -1309,6 +1325,8 @@ def purge_expired_trash_in_vault(
             shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
             vault._last_snapshot_meta.pop(note_id, None)
             vault._index.pop(note_id, None)
+            if hasattr(vault, "_fts"):
+                vault._fts.remove_note(note_id)
             purged += 1
             index_dirty = True
     return purged, index_dirty
@@ -1325,6 +1343,8 @@ def empty_all_trash_in_vault(vault: Any) -> int:
         shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
         vault._last_snapshot_meta.pop(note_id, None)
         vault._index.pop(note_id, None)
+        if hasattr(vault, "_fts"):
+            vault._fts.remove_note(note_id)
         removed += 1
     return removed
 
@@ -1336,6 +1356,7 @@ def mutate_peer_meta_in_vault(
     *,
     new_label: str | None = None,
     clear_autopush: bool = False,
+    clear_synced_assets: bool = False,
 ) -> int:
     """Update peer display label or clear autoPush across all notes synced with `peer_id`."""
     pid = str(peer_id or "").strip().lower()
@@ -1366,11 +1387,16 @@ def mutate_peer_meta_in_vault(
         if clear_autopush and pinfo.get("autoPush"):
             pinfo["autoPush"] = False
             changed = True
+        if clear_synced_assets and pinfo.get("syncedAssetIds"):
+            pinfo["syncedAssetIds"] = []
+            changed = True
         if changed:
             note["syncMeta"] = sync_meta
             atomic_write_bytes(npath, encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id))
             prev_ocr = str(entry.get("ocrText", ""))
             vault._index[note_id] = make_index_entry(note, prev_ocr_text=prev_ocr)
+            if hasattr(vault, "_fts"):
+                vault._fts.upsert_note(vault._index[note_id], note=note, vault=vault)
             updated += 1
     return updated
 
@@ -1433,6 +1459,28 @@ def apply_incoming_sync_note_in_vault(
         note_id = str(uuid.uuid4())
         inc["id"] = note_id
 
+    if isinstance(meta.get("_presentAssetIds"), list):
+        present_aids = list(
+            dict.fromkeys(
+                str(a).strip().lower()
+                for a in meta["_presentAssetIds"]
+                if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
+            )
+        )
+    else:
+        from .qr_codec import collect_note_asset_ids
+
+        cand_aids = list(
+            dict.fromkeys(
+                str(a).strip().lower()
+                for a in (meta.get("allAssetIds") or collect_note_asset_ids(inc))
+                if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
+            )
+        )
+        present_aids = [
+            aid for aid in cand_aids if (vault.has_asset(aid) if hasattr(vault, "has_asset") else False)
+        ]
+
     if not vault._note_path(note_id).is_file():
         inc["ocrText"] = inc_ocr_text
         created = vault._create_note_internal(inc, persist_index=False)
@@ -1445,6 +1493,7 @@ def apply_incoming_sync_note_in_vault(
             "peerLastHash": inc_hash,
             "lastSyncedAt": utc_now_iso(),
             "autoPush": False,
+            "syncedAssetIds": list(present_aids),
         }
         created["syncMeta"] = {
             "rev": inc_rev,
@@ -1457,6 +1506,8 @@ def apply_incoming_sync_note_in_vault(
         }
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(created, dek, kind=KIND_NOTE, file_id=note_id))
         vault._index[note_id] = make_index_entry(created, prev_ocr_text=inc_ocr_text)
+        if hasattr(vault, "_fts"):
+            vault._fts.upsert_note(vault._index[note_id], note=created, vault=vault)
         vault._persist_index()
         return {"action": "created", "note": created, "summary": public_summary(vault._index[created["id"]])}
 
@@ -1480,6 +1531,7 @@ def apply_incoming_sync_note_in_vault(
         summary = vault.record_note_synced(
             note_id, peer_key, sender_label, sender_platform,
             synced_hash=local_hash, peer_last_hash=inc_hash, synced_rev=max(local_sync["rev"], inc_rev),
+            synced_asset_ids=present_aids,
         )
         return {"action": "unchanged", "note": vault.get_note(note_id), "summary": summary}
 
@@ -1520,10 +1572,13 @@ def apply_incoming_sync_note_in_vault(
 
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(merged_note, dek, kind=KIND_NOTE, file_id=note_id))
         vault._index[note_id] = make_index_entry(merged_note, prev_ocr_text=eff_ocr)
+        if hasattr(vault, "_fts"):
+            vault._fts.upsert_note(vault._index[note_id], note=merged_note, vault=vault)
         vault._persist_index()
         summary = vault.record_note_synced(
             note_id, peer_key, sender_label, sender_platform,
             synced_hash=saved_hash, peer_last_hash=inc_hash, synced_rev=merged_sync["rev"],
+            synced_asset_ids=present_aids,
         )
         return {"action": "updated", "note": vault.get_note(note_id), "summary": summary}
 
@@ -1566,10 +1621,13 @@ def apply_incoming_sync_note_in_vault(
         main_note["syncMeta"] = main_sync
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(main_note, dek, kind=KIND_NOTE, file_id=note_id))
         vault._index[note_id] = make_index_entry(main_note, prev_ocr_text=inc_ocr_text or prev_ocr)
+        if hasattr(vault, "_fts"):
+            vault._fts.upsert_note(vault._index[note_id], note=main_note, vault=vault)
         vault._persist_index()
         main_summary = vault.record_note_synced(
             note_id, peer_key, sender_label, sender_platform,
             synced_hash=saved_hash, peer_last_hash=inc_hash, synced_rev=main_sync["rev"],
+            synced_asset_ids=present_aids,
         )
         return {"action": "conflict", "note": vault.get_note(note_id), "summary": main_summary, "conflictCopy": conflict_summary}
 
@@ -1588,5 +1646,6 @@ def apply_incoming_sync_note_in_vault(
     main_summary = vault.record_note_synced(
         note_id, peer_key, sender_label, sender_platform,
         synced_hash=inc_hash, peer_last_hash=inc_hash, synced_rev=max(local_sync["rev"], inc_rev),
+        synced_asset_ids=present_aids,
     )
     return {"action": "conflict", "note": vault.get_note(note_id), "summary": main_summary, "conflictCopy": conflict_summary}
