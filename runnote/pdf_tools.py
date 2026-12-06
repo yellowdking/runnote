@@ -955,10 +955,12 @@ class PdfSessionManager:
         mirror_even: bool = False,
         page_spec: str = "",
         job_id: str = "",
+        mode: str = "",
         on_progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         """Execute multi-zone OCR across selected pages using `v0.6.0` `zones_v1` or local crop fallback."""
         from . import ocr_client
+        from .domains.offline_ai import offline_ocr_recognize_bytes
 
         sess = self._get_session(session_id)
         selected_pages = parse_page_selection(page_spec, sess.page_count)
@@ -966,9 +968,10 @@ class PdfSessionManager:
         if not active_zones:
             raise ValueError("请至少启用一个识图区域")
 
+        is_offline = str(mode or "").strip().lower() == "offline"
         job = self.start_job(job_id, len(selected_pages))
-        caps = ocr_client.ocr_capabilities(host, port)
-        has_zones_v1 = "zones_v1" in caps
+        caps = set() if is_offline else ocr_client.ocr_capabilities(host, port)
+        has_zones_v1 = (not is_offline) and ("zones_v1" in caps)
 
         # Determine portrait majority for landscape foldout guard
         sel_sizes = [sess.page_sizes[p - 1] for p in selected_pages if 1 <= p <= len(sess.page_sizes)]
@@ -1082,20 +1085,31 @@ class PdfSessionManager:
                     if z_main is not None:
                         eff_m = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
                         crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
-                        r_txt = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="text")
-                        if not r_txt.get("ok"):
-                            job.status = "failed"
-                            return r_txt
-                        r_md = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="markdown")
-                        m_txt = str(r_txt.get("text") or "")
-                        m_md = str(r_md.get("text") or m_txt) if r_md.get("ok") else m_txt
+                        if is_offline:
+                            r_txt = offline_ocr_recognize_bytes(crop_png, mime_type="image/png")
+                            if not r_txt.get("ok"):
+                                job.status = "failed"
+                                return r_txt
+                            m_txt = m_md = str(r_txt.get("text") or "")
+                        else:
+                            r_txt = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="text")
+                            if not r_txt.get("ok"):
+                                job.status = "failed"
+                                return r_txt
+                            r_md = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="markdown")
+                            m_txt = str(r_txt.get("text") or "")
+                            m_md = str(r_md.get("text") or m_txt) if r_md.get("ok") else m_txt
                         main_txt_pages.append((p1, m_txt))
                         main_md_pages.append((p1, m_md))
 
                     if z_header is not None:
                         eff_h = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
                         crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
-                        r_h = ocr_client.ocr_recognize_bytes(crop_h, mime="image/png", host=host, port=port, fmt="text")
+                        r_h = (
+                            offline_ocr_recognize_bytes(crop_h, mime_type="image/png")
+                            if is_offline
+                            else ocr_client.ocr_recognize_bytes(crop_h, mime="image/png", host=host, port=port, fmt="text")
+                        )
                         if not r_h.get("ok"):
                             job.status = "failed"
                             return r_h
@@ -1104,7 +1118,11 @@ class PdfSessionManager:
                     if z_footer is not None:
                         eff_f = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
                         crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
-                        r_f = ocr_client.ocr_recognize_bytes(crop_f, mime="image/png", host=host, port=port, fmt="text")
+                        r_f = (
+                            offline_ocr_recognize_bytes(crop_f, mime_type="image/png")
+                            if is_offline
+                            else ocr_client.ocr_recognize_bytes(crop_f, mime="image/png", host=host, port=port, fmt="text")
+                        )
                         if not r_f.get("ok"):
                             job.status = "failed"
                             return r_f
