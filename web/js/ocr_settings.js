@@ -42,7 +42,9 @@ export function normalizeOcrConfig(raw = {}) {
   const host = parsed.host;
   const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18620)) || (scheme === 'https' ? 443 : 18620);
   const mode =
-    raw?.mode === 'custom'
+    raw?.mode === 'offline'
+      ? 'offline'
+      : raw?.mode === 'custom'
       ? 'custom'
       : raw?.mode === 'builtin_cn'
       ? 'builtin_cn'
@@ -55,14 +57,16 @@ export function normalizeOcrConfig(raw = {}) {
   const configured =
     typeof raw?.configured === 'boolean'
       ? raw.configured
-      : mode === 'builtin' || mode === 'builtin_cn'
+      : mode === 'offline' || mode === 'builtin' || mode === 'builtin_cn'
       ? true
       : Boolean(host);
   const statusText =
     raw?.statusText === '官方默认中继'
       ? '官方中继'
       : raw?.statusText ||
-        (mode === 'builtin_cn'
+        (mode === 'offline'
+          ? '本地离线'
+          : mode === 'builtin_cn'
           ? '真·官方中继'
           : mode === 'builtin'
           ? '官方中继'
@@ -151,7 +155,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   if (!boxEl) return;
 
   let savedCfg = normalizeOcrConfig(state.ocrConfig);
-  let choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
+  let choice = savedCfg.mode === 'custom' ? 'custom' : savedCfg.mode === 'offline' ? 'offline' : 'builtin';
   let pingText = '';
   let pingOk = null;
   let schemeDraft = savedCfg.scheme || 'http';
@@ -187,7 +191,9 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
         : '';
 
     const defaultLabel =
-      choice === 'builtin'
+      choice === 'offline'
+        ? '本地离线'
+        : choice === 'builtin'
         ? isCnSaved
           ? '真·官方中继'
           : '官方中继'
@@ -204,6 +210,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
         </span>
         <div class="relay-bar-controls">
           <div class="pill-tabs pill-tabs-sm">
+            <button id="btn-set-ocr-offline" class="pill-tab${choice === 'offline' ? ' active' : ''}" type="button">本地离线</button>
             <button id="btn-set-ocr-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方默认</button>
             <button id="btn-set-ocr-custom" class="pill-tab${choice === 'custom' ? ' active' : ''}" type="button">自定义中继</button>
           </div>
@@ -253,6 +260,26 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
 
     const buildHostArg = (h, sch) => (sch === 'https' && h ? `https://${h}` : h);
 
+    $('btn-set-ocr-offline')?.addEventListener('click', async () => {
+      ocrTapTracker.reset();
+      choice = 'offline';
+      pingText = '';
+      pingOk = null;
+      if (savedCfg.mode !== 'offline') {
+        const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
+        const portNum = Number(portDraft) || savedCfg.port || 18620;
+        const res = await api.ocr_save_config(hostCleanDraft, portNum, autoIdx, 'offline');
+        if (!res?.ok) {
+          notify(res?.error || '切换失败', 'error');
+          return;
+        }
+        savedCfg = normalizeOcrConfig(res);
+        state.ocrConfig = savedCfg;
+        notify('已切换为本地离线', 'info');
+      }
+      renderBox();
+    });
+
     $('btn-set-ocr-builtin')?.addEventListener('click', async () => {
       choice = 'builtin';
 
@@ -291,7 +318,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
 
       pingText = '';
       pingOk = null;
-      if (savedCfg.mode === 'custom') {
+      if (savedCfg.mode === 'custom' || savedCfg.mode === 'offline') {
         const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
         const portNum = Number(portDraft) || savedCfg.port || 18620;
         const res = await api.ocr_save_config(hostCleanDraft, portNum, autoIdx, 'builtin');
@@ -348,7 +375,9 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18620);
       const builtinMode = savedCfg.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
       const res =
-        choice === 'builtin'
+        choice === 'offline'
+          ? await api.ocr_ping('', 18620, 'offline')
+          : choice === 'builtin'
           ? await api.ocr_ping('', 18620, builtinMode)
           : schemeDraft === 'https'
           ? await api.ocr_ping(buildHostArg(hostCleanDraft, 'https'), cleanPort, 'custom', 'https')
@@ -401,6 +430,8 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     const effMode =
       savedCfg.mode === 'custom' && savedCfg.host
         ? 'custom'
+        : savedCfg.mode === 'offline'
+        ? 'offline'
         : savedCfg.mode === 'builtin_cn'
         ? 'builtin_cn'
         : 'builtin';
@@ -428,7 +459,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     if (!res?.ok || !boxEl.isConnected) return;
     savedCfg = normalizeOcrConfig(res);
     state.ocrConfig = savedCfg;
-    choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
+    choice = savedCfg.mode === 'custom' ? 'custom' : savedCfg.mode === 'offline' ? 'offline' : 'builtin';
     schemeDraft = savedCfg.scheme || 'http';
     if (!hostCleanDraft && savedCfg.host) {
       hostCleanDraft = savedCfg.host;

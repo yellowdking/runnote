@@ -71,7 +71,9 @@ export function normalizeVoiceConfig(raw = {}) {
   const host = parsed.host;
   const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18630)) || (scheme === 'https' ? 443 : 18630);
   const mode =
-    raw?.mode === 'custom'
+    raw?.mode === 'offline'
+      ? 'offline'
+      : raw?.mode === 'custom'
       ? 'custom'
       : raw?.mode === 'builtin_cn'
       ? 'builtin_cn'
@@ -83,14 +85,16 @@ export function normalizeVoiceConfig(raw = {}) {
   const configured =
     typeof raw?.configured === 'boolean'
       ? raw.configured
-      : mode === 'builtin_cn'
+      : mode === 'offline' || mode === 'builtin_cn'
       ? true
       : mode === 'builtin'
       ? false
       : Boolean(host);
   const statusText =
     raw?.statusText ||
-    (mode === 'builtin_cn'
+    (mode === 'offline'
+      ? '本地离线'
+      : mode === 'builtin_cn'
       ? '真·官方中继'
       : mode === 'builtin'
       ? '官方中继'
@@ -114,9 +118,11 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   if (!boxEl) return;
 
   let savedCfg = normalizeVoiceConfig(state.voiceConfig || state.config?.voice);
-  let choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
+  let choice = savedCfg.mode === 'custom' ? 'custom' : savedCfg.mode === 'offline' ? 'offline' : 'builtin';
   let pingText = '';
   let pingOk = null;
+  let needOfflineDownload = false;
+  let downloadingOffline = false;
   let schemeDraft = savedCfg.scheme || 'http';
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
@@ -149,7 +155,9 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
         ? 'warn'
         : '';
     const defaultLabel =
-      choice === 'builtin'
+      choice === 'offline'
+        ? '本地离线'
+        : choice === 'builtin'
         ? isCnSaved
           ? '真·官方中继'
           : '官方中继'
@@ -166,10 +174,16 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
         </span>
         <div class="relay-bar-controls">
           <div class="pill-tabs pill-tabs-sm">
+            <button id="btn-set-voice-offline" class="pill-tab${choice === 'offline' ? ' active' : ''}" type="button">本地离线</button>
             <button id="btn-set-voice-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方默认</button>
             <button id="btn-set-voice-custom" class="pill-tab${choice === 'custom' ? ' active' : ''}" type="button">自定义中继</button>
           </div>
           <button id="btn-set-voice-ping" class="btn btn-soft btn-sm" type="button">测试</button>
+          ${
+            choice === 'offline' && needOfflineDownload
+              ? `<button id="btn-set-voice-dl" class="btn btn-primary btn-sm" type="button" ${downloadingOffline ? 'disabled' : ''}>${downloadingOffline ? '下载中…' : '下载离线包'}</button>`
+              : ''
+          }
         </div>
       </div>
       ${
@@ -216,8 +230,55 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     hostInput?.addEventListener('paste', () => setTimeout(syncDraft, 0));
     $('btn-set-voice-copy-cmd')?.addEventListener('click', () => copyToClipboard(VOICE_DEPLOY_CMD, '已复制命令'));
 
+    $('btn-set-voice-offline')?.addEventListener('click', async () => {
+      voiceTapTracker.reset();
+      choice = 'offline';
+      pingText = '';
+      pingOk = null;
+      if (savedCfg.mode !== 'offline') {
+        const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'offline');
+        if (!res?.ok) return notify(res?.error || '切换失败', 'error');
+        savedCfg = normalizeVoiceConfig(res);
+        state.voiceConfig = savedCfg;
+        notify('已切换为本地离线', 'info');
+      }
+      const probe = await api.voice_ping('', 18630, 'offline');
+      if (!boxEl.isConnected) return;
+      if (probe?.code === 'OFFLINE_MODELS_MISSING') {
+        needOfflineDownload = true;
+        pingOk = false;
+        pingText = probe?.error || '未安装离线包';
+      } else if (probe?.ok) {
+        needOfflineDownload = false;
+      }
+      renderBox();
+    });
+
+    $('btn-set-voice-dl')?.addEventListener('click', async () => {
+      if (downloadingOffline) return;
+      downloadingOffline = true;
+      pingText = '下载中…';
+      pingOk = null;
+      renderBox();
+      const res = await api.voice_prepare_offline_models();
+      downloadingOffline = false;
+      if (!boxEl.isConnected) return;
+      if (res?.ok) {
+        needOfflineDownload = false;
+        pingOk = true;
+        pingText = res.statusText || '已就绪';
+        notify('已就绪', 'info');
+      } else {
+        pingOk = false;
+        pingText = res?.error || '下载失败';
+        notify(pingText, 'error');
+      }
+      renderBox();
+    });
+
     $('btn-set-voice-builtin')?.addEventListener('click', async () => {
       choice = 'builtin';
+      needOfflineDownload = false;
 
       if (voiceTapTracker.tap()) {
         if (savedCfg.mode === 'builtin_cn') {
@@ -246,7 +307,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
 
       pingText = '';
       pingOk = null;
-      if (savedCfg.mode === 'custom') {
+      if (savedCfg.mode === 'custom' || savedCfg.mode === 'offline') {
         const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'builtin');
         if (!res?.ok) return notify(res?.error || '切换失败', 'error');
         savedCfg = normalizeVoiceConfig(res);
@@ -259,6 +320,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     $('btn-set-voice-custom')?.addEventListener('click', () => {
       voiceTapTracker.reset();
       choice = 'custom';
+      needOfflineDownload = false;
       pingText = '';
       pingOk = null;
       renderBox();
@@ -293,17 +355,21 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18630);
       const builtinMode = savedCfg.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
       const res =
-        choice === 'builtin'
+        choice === 'offline'
+          ? await api.voice_ping('', 18630, 'offline')
+          : choice === 'builtin'
           ? await api.voice_ping('', 18630, builtinMode)
           : schemeDraft === 'https'
           ? await api.voice_ping(`https://${hostCleanDraft}`, cleanPort, 'custom', 'https')
           : await api.voice_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
+        needOfflineDownload = false;
         pingOk = true;
         const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
         pingText = choice === 'builtin' && builtinMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
+        needOfflineDownload = choice === 'offline' && res?.code === 'OFFLINE_MODELS_MISSING';
         pingOk = false;
         pingText = res?.error || '连接失败';
       }
@@ -338,13 +404,24 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     if (!res?.ok || !boxEl.isConnected) return;
     savedCfg = normalizeVoiceConfig(res);
     state.voiceConfig = savedCfg;
-    choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
+    choice = savedCfg.mode === 'custom' ? 'custom' : savedCfg.mode === 'offline' ? 'offline' : 'builtin';
     schemeDraft = savedCfg.scheme || 'http';
     if (!hostCleanDraft && savedCfg.host) {
       hostCleanDraft = savedCfg.host;
       hostDraft = formatCustomEndpointInput(savedCfg);
     }
     portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
+    if (choice === 'offline') {
+      api.voice_ping('', 18630, 'offline').then((pr) => {
+        if (!boxEl.isConnected || choice !== 'offline') return;
+        if (pr?.code === 'OFFLINE_MODELS_MISSING') {
+          needOfflineDownload = true;
+          pingOk = false;
+          pingText = pr.error || '未安装离线包';
+          renderBox();
+        }
+      });
+    }
     renderBox();
   });
 }
