@@ -786,7 +786,13 @@ def collect_note_asset_ids(note: dict[str, Any]) -> list[str]:
                 for m in _URI_ASSET_RE.findall(obj):
                     _add(m.lower())
 
-    _walk(note.get("content"))
+    content = note.get("content")
+    _walk(content)
+    if isinstance(content, dict):
+        from .domains.registry import attachment_block_registry
+
+        for extra_aid in attachment_block_registry.extract_asset_ids(content):
+            _add(extra_aid)
     return found
 
 
