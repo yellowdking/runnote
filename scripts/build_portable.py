@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -44,9 +45,85 @@ EXCLUDED_STDLIB_MODULES = [
     "doctest",
     "xmlrpc",
     "test",
-    "PIL",
-    "numpy",
 ]
+
+VISION_OCR_SWIFT_SOURCE = """import Foundation
+import Vision
+import ImageIO
+
+struct OcrOut: Codable { let ok: Bool; let lines: [String] }
+guard CommandLine.arguments.count > 1 else {
+    print("{\\"ok\\":false,\\"lines\\":[]}")
+    exit(1)
+}
+let fileURL = URL(fileURLWithPath: CommandLine.arguments[1])
+guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+      let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+    print("{\\"ok\\":false,\\"lines\\":[]}")
+    exit(2)
+}
+var recognized: [String] = []
+let req = VNRecognizeTextRequest { request, _ in
+    guard let obs = request.results as? [VNRecognizedTextObservation] else { return }
+    for item in obs {
+        if let top = item.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty {
+            recognized.append(top)
+        }
+    }
+}
+req.recognitionLevel = .accurate
+req.usesLanguageCorrection = true
+req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+do {
+    try handler.perform([req])
+    let data = try JSONEncoder().encode(OcrOut(ok: true, lines: recognized))
+    if let jsonStr = String(data: data, encoding: .utf8) { print(jsonStr) }
+} catch {
+    print("{\\"ok\\":false,\\"lines\\":[]}")
+    exit(3)
+}
+"""
+
+
+def _optional_offline_ai_flags() -> list[str]:
+    flags: list[str] = []
+    for pkg in ("sherpa_onnx", "ctranslate2", "tokenizers"):
+        if importlib.util.find_spec(pkg) is not None:
+            flags.extend(["--collect-all", pkg])
+    if importlib.util.find_spec("av") is not None:
+        flags.extend(["--collect-binaries", "av", "--collect-submodules", "av"])
+    if importlib.util.find_spec("PIL") is not None:
+        flags.extend(["--collect-submodules", "PIL"])
+    return flags
+
+
+def ensure_offline_models(target_dir: Path | None = None) -> Path | None:
+    """Provision Paraformer ASR + Silero VAD + NLLB-600M int8 models into `vendor/offline_models`."""
+    if os.environ.get("RUNNOTE_SKIP_OFFLINE_MODELS", "").strip() == "1":
+        return None
+    from runnote.domains.offline_ai import ensure_offline_models as _provision
+
+    dest = target_dir if target_dir is not None else (VENDOR_DIR / "offline_models")
+    print(f"[INFO] Ensuring offline AI models in {dest} ...")
+    return _provision(dest)
+
+
+def compile_macos_vision_ocr_helper(dest_bin: Path) -> Path | None:
+    """Compile native macOS `Vision` framework CLI helper via `xcrun swiftc -O`."""
+    if sys.platform != "darwin":
+        return None
+    swift_src = BUILD_DIR / "runnote_vision_ocr.swift"
+    swift_src.parent.mkdir(parents=True, exist_ok=True)
+    dest_bin.parent.mkdir(parents=True, exist_ok=True)
+    swift_src.write_text(VISION_OCR_SWIFT_SOURCE, encoding="utf-8")
+    cmd = ["xcrun", "swiftc", "-O", str(swift_src), "-o", str(dest_bin)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not dest_bin.is_file():
+        print(f"[WARN] swiftc Vision helper build failed: {proc.stderr}", file=sys.stderr)
+        return None
+    os.chmod(dest_bin, 0o755)
+    return dest_bin
 
 
 def read_app_version() -> str:
@@ -441,7 +518,7 @@ def sign_macos_app_bundle(app_bundle: Path, entitlements_path: Path) -> list[lis
             if p.is_symlink() or p == main_bin:
                 continue
             is_shared_ext = fn.endswith(".dylib") or fn.endswith(".so")
-            is_synctool = fn == "synctool"
+            is_synctool = fn in ("synctool", "runnote_vision_ocr")
             is_fw_binary = enclosing_fw_stem is not None and fn == enclosing_fw_stem and "." not in fn
             if is_shared_ext or is_synctool or is_fw_binary:
                 if p not in seen_leafs:
@@ -519,7 +596,13 @@ def patch_macos_info_plist(plist_path: Path, version: str) -> dict[str, Any]:
     return info
 
 
-def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_flags: list[str]) -> int:
+def _build_macos(
+    web_dir: Path,
+    synctool_bin: Path,
+    entry_script: Path,
+    exclude_flags: list[str],
+    models_dir: Path | None = None,
+) -> int:
     from runnote.tray import make_template_tray_png
 
     version = read_app_version()
@@ -573,6 +656,7 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         "pypdfium2",
         "--collect-submodules",
         "runnote",
+        *_optional_offline_ai_flags(),
         "--hidden-import",
         "objc",
         "--hidden-import",
@@ -624,13 +708,21 @@ def _build_macos(web_dir: Path, synctool_bin: Path, entry_script: Path, exclude_
         print(f"[ERROR] Expected macOS app bundle missing: {app_bundle}", file=sys.stderr)
         return 1
 
-    # Ensure executable permissions on main launcher & bundled synctool binaries
+    # Compile native Vision OCR helper & bundle offline models into Contents/Resources/models
+    compile_macos_vision_ocr_helper(app_bundle / "Contents" / "MacOS" / "runnote_vision_ocr")
+    if models_dir is not None and models_dir.is_dir():
+        res_models = app_bundle / "Contents" / "Resources" / "models"
+        if res_models.exists():
+            shutil.rmtree(res_models, ignore_errors=True)
+        shutil.copytree(models_dir, res_models)
+
+    # Ensure executable permissions on main launcher & bundled helper binaries
     main_bin = app_bundle / "Contents" / "MacOS" / "RunNote"
     if main_bin.is_file():
         os.chmod(main_bin, 0o755)
     for dirpath, _dirnames, filenames in os.walk(app_bundle / "Contents"):
         for fn in filenames:
-            if fn == "synctool":
+            if fn in ("synctool", "runnote_vision_ocr"):
                 p = Path(dirpath) / fn
                 if not p.is_symlink():
                     os.chmod(p, 0o755)
@@ -691,6 +783,8 @@ def build() -> int:
         print("[ERROR] Missing synctool binary; refusing to build incomplete package.", file=sys.stderr)
         return 1
 
+    models_dir = ensure_offline_models()
+
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     entry_script = BUILD_DIR / "_pyinstaller_entry.py"
     entry_script.write_text("from runnote.app import main\nraise SystemExit(main())\n", encoding="utf-8")
@@ -700,7 +794,7 @@ def build() -> int:
         exclude_flags.extend(["--exclude-module", mod])
 
     if sys.platform == "darwin":
-        return _build_macos(web_dir, synctool_bin, entry_script, exclude_flags)
+        return _build_macos(web_dir, synctool_bin, entry_script, exclude_flags, models_dir=models_dir)
 
     ico = generate_ico(ICON_ICO_PATH)
     sep = ";" if sys.platform == "win32" else ":"
@@ -770,6 +864,7 @@ def build() -> int:
         "pypdfium2",
         "--collect-submodules",
         "runnote",
+        *_optional_offline_ai_flags(),
         *win_collect_flags,
         "--hidden-import",
         "cryptography.hazmat.primitives.kdf.argon2",
@@ -817,8 +912,13 @@ def build() -> int:
 
     zip_path = DIST_DIR / "RunNote-windows-x64.zip"
     tmp_zip = DIST_DIR / f".RunNote-windows-x64.{os.getpid()}.zip.tmp"
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         zf.write(exe_path, arcname="RunNote.exe")
+        if models_dir is not None and models_dir.is_dir():
+            for mfile in sorted(models_dir.rglob("*")):
+                if mfile.is_file() and not mfile.name.startswith("."):
+                    rel = mfile.relative_to(models_dir).as_posix()
+                    zf.write(mfile, arcname=f"models/{rel}")
     _replace_with_retry(tmp_zip, zip_path)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)

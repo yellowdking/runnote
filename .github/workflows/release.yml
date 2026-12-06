@@ -36,12 +36,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Fetch synctool binary
+      - name: Cache offline AI models
+        uses: actions/cache@v4
+        with:
+          path: vendor/offline_models
+          key: offline-models-v1
+
+      - name: Fetch synctool binary & offline AI models
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool.exe'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: pwsh
@@ -102,12 +109,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Fetch synctool binary
+      - name: Cache offline AI models
+        uses: actions/cache@v4
+        with:
+          path: vendor/offline_models
+          key: offline-models-v1
+
+      - name: Fetch synctool binary & offline AI models
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: bash
@@ -208,12 +222,19 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Fetch synctool binary
+      - name: Cache offline AI models
+        uses: actions/cache@v4
+        with:
+          path: vendor/offline_models
+          key: offline-models-v1
+
+      - name: Fetch synctool binary & offline AI models
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: bash
