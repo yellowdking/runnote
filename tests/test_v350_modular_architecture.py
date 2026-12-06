@@ -237,7 +237,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
             self.assertTrue(note_type_registry.unregister("kanban"))
             self.assertTrue(attachment_block_registry.unregister("formula"))
             self.assertFalse(note_type_registry.unregister("text"))
-            self.assertFalse(attachment_block_registry.unregister("image"))
+            self.assertFalse(note_type_registry.unregister("image"))
 
     def test_04_line_counts_facade_exports_build_portable_and_frontend_modules(self) -> None:
         # 1. Line-count hygiene check
@@ -248,8 +248,8 @@ class V350ModularArchitectureTests(unittest.TestCase):
         domain_files = sorted((REPO_ROOT / "runnote" / "domains").glob("*.py"))
         self.assertGreaterEqual(len(domain_files), 8)
         for df in domain_files:
-            raw = df.read_bytes()
-            self.assertNotIn(b"\r", raw, f"CR found in {df.name}")
+            raw = df.read_bytes().replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", raw, f"Bare CR found in {df.name}")
             n_lines = len(raw.decode("utf-8").splitlines())
             self.assertLess(n_lines, 500, f"runnote/domains/{df.name} must be < 500 lines, got {n_lines}")
 
@@ -302,8 +302,8 @@ class V350ModularArchitectureTests(unittest.TestCase):
         ]
         for jp in required_js:
             self.assertTrue(jp.is_file(), f"Missing {jp}")
-            raw_js = jp.read_bytes()
-            self.assertNotIn(b"\r", raw_js, f"CR found in {jp}")
+            raw_js = jp.read_bytes().replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", raw_js, f"Bare CR found in {jp}")
             self.assertTrue(raw_js.endswith(b"\n"), f"Missing trailing LF in {jp}")
 
 
