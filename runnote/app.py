@@ -300,6 +300,7 @@ def run_self_test() -> int:
     import webview  # noqa: F401
 
     from . import (  # noqa: F401
+        domains,
         lan_scan,
         ocr_client,
         office_codec,
