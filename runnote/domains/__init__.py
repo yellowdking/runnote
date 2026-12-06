@@ -12,6 +12,19 @@ from .links_api import (
     normalize_node_links,
 )
 from .media_office_api import MediaOfficeApiMixin, SAFE_EXTERNAL_DOC_EXTS
+from .note_lock_api import (
+    NOTE_LOCK_PBKDF2_ITERATIONS,
+    NoteLockApiMixin,
+    build_locked_note_payload,
+    build_note_lock_dict,
+    check_biometric_available,
+    clear_biometric_cache,
+    derive_note_lock_verifier,
+    is_note_lock_enabled,
+    normalize_note_lock,
+    verify_note_lock_passcode,
+    verify_os_biometrics,
+)
 from .notes_api import NotesApiMixin
 from .pdf_export_api import (
     A4_DPI,
@@ -81,8 +94,11 @@ __all__ = [
     "LinksApiMixin",
     "MAX_LOCAL_SNAPSHOTS",
     "MediaOfficeApiMixin",
+    "NOTE_LOCK_PBKDF2_ITERATIONS",
+    "NoteLockApiMixin",
     "NoteTypeDescriptor",
     "NoteTypeRegistry",
+    "NotesApiMixin",
     "PDFExportApiMixin",
     "PdfExportApiMixin",
     "QC_WINDOW_HEIGHT",
@@ -101,7 +117,12 @@ __all__ = [
     "VALID_DIAG_DOMAINS",
     "VALID_SEARCH_SCOPES",
     "attachment_block_registry",
+    "build_locked_note_payload",
+    "build_note_lock_dict",
+    "check_biometric_available",
+    "clear_biometric_cache",
     "composite_strokes_on_image",
+    "derive_note_lock_verifier",
     "detect_script_lang",
     "diag_logger",
     "ensure_offline_models",
@@ -109,9 +130,11 @@ __all__ = [
     "extract_inline_tags",
     "extract_note_todos",
     "extract_note_wikilinks",
+    "is_note_lock_enabled",
     "mutate_note_todo_content",
     "normalize_due_at",
     "normalize_node_links",
+    "normalize_note_lock",
     "normalize_pdf_page_annotations",
     "note_type_registry",
     "offline_models_ready",
@@ -127,4 +150,6 @@ __all__ = [
     "slice_long_image_to_a4_pages",
     "tokenize_for_fts",
     "unload_offline_models",
+    "verify_note_lock_passcode",
+    "verify_os_biometrics",
 ]
