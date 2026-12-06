@@ -97,6 +97,7 @@ const _fb = {
   },
   notes: [],
   assets: new Map(),
+  snapshots: [],
   sync: {
     relayMode: 'builtin',
     deviceLabel: DEFAULT_DEVICE_LABEL,
@@ -136,7 +137,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '4.0.0',
+        appVersion: '4.1.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -300,10 +301,62 @@ function browserFallback(method, ...args) {
     }
     case 'search_notes': {
       const q = (args[0] || '').trim().toLowerCase();
+      const scope = String(args[1] || 'all').trim().toLowerCase();
       const results = _fb.notes
-        .filter((n) => !n.trashed && (!q || n.title.toLowerCase().includes(q)))
-        .map((n) => ({ ..._fbSummary(n), snippet: n.title }));
+        .filter((n) => {
+          if (n.trashed) return false;
+          if (scope === 'text' && n.type !== 'text') return false;
+          if (scope === 'voice' && n.type !== 'voice') return false;
+          if (scope === 'attachment' && !(n.content?.docAttachments?.length > 0)) return false;
+          if (scope === 'ocr' && !n.ocrText) return false;
+          return !q || String(n.title || '').toLowerCase().includes(q);
+        })
+        .map((n) => ({
+          ..._fbSummary(n),
+          snippet: n.title,
+          matchSource: scope === 'attachment' || scope === 'voice' || scope === 'ocr' ? scope : 'content',
+        }));
       return { ok: true, results };
+    }
+    case 'list_local_snapshots':
+      return { ok: true, snapshots: [..._fb.snapshots] };
+    case 'create_local_snapshot': {
+      const snap = {
+        id: `snap_${Date.now()}_0001.rnbak`,
+        createdAt: _fbNow(),
+        sizeBytes: 1258291,
+        notesSnapshot: structuredClone(_fb.notes),
+      };
+      _fb.snapshots = [snap, ..._fb.snapshots].slice(0, 5);
+      const pub = _fb.snapshots.map(({ id, createdAt, sizeBytes }) => ({ id, createdAt, sizeBytes }));
+      return { ok: true, snapshot: pub[0], snapshots: pub };
+    }
+    case 'restore_local_snapshot': {
+      const [sid = ''] = args;
+      const found = _fb.snapshots.find((s) => s.id === sid);
+      if (!found) return { ok: false, error: '找不到该快照' };
+      if (Array.isArray(found.notesSnapshot)) {
+        _fb.notes = structuredClone(found.notesSnapshot);
+      }
+      if (_fb.authMode === 'password') {
+        _fb.unlocked = false;
+        return { ok: true, status: browserFallback('get_vault_status'), needsUnlock: true };
+      }
+      return {
+        ok: true,
+        status: browserFallback('get_vault_status'),
+        needsUnlock: false,
+        config: _fb.config,
+        notes: _fb.notes.map(_fbSummary),
+      };
+    }
+    case 'delete_local_snapshot': {
+      const [sid = ''] = args;
+      _fb.snapshots = _fb.snapshots.filter((s) => s.id !== sid);
+      return {
+        ok: true,
+        snapshots: _fb.snapshots.map(({ id, createdAt, sizeBytes }) => ({ id, createdAt, sizeBytes })),
+      };
     }
     case 'get_templates':
       return { ok: true, templates: [] };
@@ -692,7 +745,7 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '4.0.0',
+        appVersion: '4.1.0',
         count: 0,
         entries: [],
       };
@@ -958,7 +1011,8 @@ export const api = {
   empty_trash: () => callPy('empty_trash'),
   restore_note: (noteId) => callPy('restore_note', noteId),
   duplicate_note: (noteId) => callPy('duplicate_note', noteId),
-  search_notes: (query) => callPy('search_notes', query),
+  search_notes: (query = '', scope = 'all') => callPy('search_notes', query, scope),
+  searchNotes: (query = '', scope = 'all') => callPy('search_notes', query, scope),
 
   get_templates: () => callPy('get_templates'),
   create_from_template: (templateId, notebookId = null) =>
@@ -1002,6 +1056,14 @@ export const api = {
     callPy('export_file', defaultName, contentOrDataUrl, isBase64),
   export_backup: () => callPy('export_backup'),
   restore_backup: () => callPy('restore_backup'),
+  list_local_snapshots: () => callPy('list_local_snapshots'),
+  listLocalSnapshots: () => callPy('list_local_snapshots'),
+  create_local_snapshot: () => callPy('create_local_snapshot'),
+  createLocalSnapshot: () => callPy('create_local_snapshot'),
+  restore_local_snapshot: (snapshotId) => callPy('restore_local_snapshot', snapshotId),
+  restoreLocalSnapshot: (snapshotId) => callPy('restore_local_snapshot', snapshotId),
+  delete_local_snapshot: (snapshotId) => callPy('delete_local_snapshot', snapshotId),
+  deleteLocalSnapshot: (snapshotId) => callPy('delete_local_snapshot', snapshotId),
   open_data_dir: () => callPy('open_data_dir'),
   export_diagnostics: () => callPy('export_diagnostics'),
   exportDiagnostics: () => callPy('export_diagnostics'),
