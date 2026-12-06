@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.7.0',
+        appVersion: '3.8.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -692,11 +692,41 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '3.7.0',
+        appVersion: '3.8.0',
         count: 0,
         entries: [],
       };
       return { ok: true, report, json: JSON.stringify(report, null, 2) };
+    }
+    case 'office_import_attachment': {
+      const [src = '', fileName = '文档.pdf'] = args;
+      if (!src) return { ok: false, cancelled: true, error: '已取消' };
+      const saved = browserFallback('save_asset', src, 'application/pdf');
+      return {
+        ok: true,
+        kind: 'pdf',
+        docKind: 'pdf',
+        pageCount: 1,
+        fileName,
+        fileSize: src.length,
+        sizeBytes: src.length,
+        mime: 'application/pdf',
+        assetId: saved.assetId,
+        previewText: '',
+      };
+    }
+    case 'pdf_attachment_render_page':
+    case 'pdf_attachment_export_annotated':
+    case 'export_note_pdf':
+      return { ok: false, error: '仅桌面版支持 PDF 渲染与导出' };
+    case 'export_note_long_image': {
+      const [, dataUrl = ''] = args;
+      if (!dataUrl) return { ok: false, error: '仅桌面版支持导出长图' };
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = '润记长图.png';
+      a.click();
+      return { ok: true };
     }
     default:
       return { ok: false, error: `预览模式暂不支持 ${method}` };
@@ -863,8 +893,12 @@ export const api = {
   voice_translate: (text, targetLang = 'en', sourceLang = 'auto') =>
     callPy('voice_translate', text, targetLang, sourceLang),
 
-  /* ---------- 内嵌文档 / 表格 / 演示 ---------- */
-  office_pick_file: () => callPy('office_pick_file'),
+  /* ---------- 内嵌文档 / 表格 / 演示 / PDF 批注与长图导出 ---------- */
+  office_pick_file: (noteId = null) => callPy('office_pick_file', noteId),
+  office_import_attachment: (filePathOrDataUrl = '', fileName = '', noteId = null) =>
+    callPy('office_import_attachment', filePathOrDataUrl, fileName, noteId),
+  officeImportAttachment: (filePathOrDataUrl = '', fileName = '', noteId = null) =>
+    callPy('office_import_attachment', filePathOrDataUrl, fileName, noteId),
   office_create_blank: (kind = 'doc') => callPy('office_create_blank', kind),
   office_parse_asset: (assetId, fileName = '', mime = '') =>
     callPy('office_parse_asset', assetId, fileName, mime),
@@ -872,6 +906,22 @@ export const api = {
     callPy('office_save_edited', payload, fileName, mime),
   office_export_asset: (assetId, fileName = '') => callPy('office_export_asset', assetId, fileName),
   office_open_external: (assetId, fileName = '') => callPy('office_open_external', assetId, fileName),
+  pdf_attachment_render_page: (assetId, pageIndex = 0, scale = 1.8) =>
+    callPy('pdf_attachment_render_page', assetId, pageIndex, scale),
+  pdfAttachmentRenderPage: (assetId, pageIndex = 0, scale = 1.8) =>
+    callPy('pdf_attachment_render_page', assetId, pageIndex, scale),
+  pdf_attachment_export_annotated: (assetId, pageAnnotations = {}, outputFilename = '') =>
+    callPy('pdf_attachment_export_annotated', assetId, pageAnnotations, outputFilename),
+  pdfAttachmentExportAnnotated: (assetId, pageAnnotations = {}, outputFilename = '') =>
+    callPy('pdf_attachment_export_annotated', assetId, pageAnnotations, outputFilename),
+  export_note_long_image: (noteId, renderedPngDataUrl = '') =>
+    callPy('export_note_long_image', noteId, renderedPngDataUrl),
+  exportNoteLongImage: (noteId, renderedPngDataUrl = '') =>
+    callPy('export_note_long_image', noteId, renderedPngDataUrl),
+  export_note_pdf: (noteId, renderedPngDataUrl = '') =>
+    callPy('export_note_pdf', noteId, renderedPngDataUrl),
+  exportNotePdf: (noteId, renderedPngDataUrl = '') =>
+    callPy('export_note_pdf', noteId, renderedPngDataUrl),
   insert_video_as_gif: (gifDataUrl, noteId = null) => callPy('insert_video_as_gif', gifDataUrl, noteId),
 };
 

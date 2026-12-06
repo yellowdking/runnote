@@ -222,6 +222,8 @@ export function openExportPopover() {
     els.btnExportMenu,
     `
       <div class="popover-section-label">导出</div>
+      <button class="menu-item" data-exp="pdf">${icons.ui('text', 15)}<span>导出 PDF</span></button>
+      <button class="menu-item" data-exp="long-img">${icons.ui('image', 15)}<span>导出长图</span></button>
       ${!isVoice ? `<button class="menu-item" data-exp="png">${icons.ui('image', 15)}<span>PNG 图片</span></button>` : ''}
       ${!isVoice ? `<button class="menu-item" data-exp="svg">${icons.ui('sparkle', 15)}<span>SVG 矢量</span></button>` : ''}
       ${canMd ? `<button class="menu-item" data-exp="md">${icons.ui('text', 15)}<span>Markdown</span></button>` : ''}
@@ -245,7 +247,17 @@ export function openExportPopover() {
           const safeTitle = (state.activeNote.title || '润记导出').replace(/[\\/:*?"<>|]/g, '_');
           const fmt = btn.dataset.exp;
           try {
-            if (fmt === 'png') {
+            if (fmt === 'pdf') {
+              const snap = (await targetEditor.exportLongPNG?.()) || (await targetEditor.exportPNG?.()) || '';
+              const res = await api.exportNotePdf(targetNoteId, snap);
+              if (res?.ok) notify('已导出 PDF', 'info');
+              else if (!res?.cancelled) notify(res?.error || '导出失败', 'error');
+            } else if (fmt === 'long-img') {
+              const snap = (await targetEditor.exportLongPNG?.()) || (await targetEditor.exportPNG?.()) || '';
+              const res = await api.exportNoteLongImage(targetNoteId, snap);
+              if (res?.ok) notify('已导出长图', 'info');
+              else if (!res?.cancelled) notify(res?.error || '导出失败', 'error');
+            } else if (fmt === 'png') {
               const dataUrl = await targetEditor.exportPNG?.();
               if (!dataUrl) return notify('暂不支持导出 PNG', 'warn');
               const res = await api.export_file(`${safeTitle}.png`, dataUrl, true);

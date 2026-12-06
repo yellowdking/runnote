@@ -4,6 +4,14 @@ import { createSevenTapTracker, promptRelayPasscodeModal } from './core/relay-ca
 import icons, { MODE_META } from './icons.js';
 
 export { createSevenTapTracker, noteTypeRegistry, promptRelayPasscodeModal };
+export async function exportActiveNoteAs(kind = 'pdf') {
+  if (!state.activeNote || !state.activeEditor) return { ok: false };
+  if (!(await flushPendingSave())) return { ok: false };
+  const snap = (await state.activeEditor.exportLongPNG?.()) || (await state.activeEditor.exportPNG?.()) || '';
+  return kind === 'long-img'
+    ? await api.exportNoteLongImage(state.activeNote.id, snap)
+    : await api.exportNotePdf(state.activeNote.id, snap);
+}
 import {
   bindModalsContext,
   openEmbedPickerModal,
