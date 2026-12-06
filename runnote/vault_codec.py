@@ -297,6 +297,7 @@ def _split_gfm_row(raw_line: str) -> list[str] | None:
             s = s[:-1]
     cells: list[str] = []
     buf: list[str] = []
+    in_wiki = 0
     i = 0
     n = len(s)
     while i < n:
@@ -305,7 +306,17 @@ def _split_gfm_row(raw_line: str) -> list[str] | None:
             buf.append("|")
             i += 2
             continue
-        if ch == "|":
+        if ch == "[" and i + 1 < n and s[i + 1] == "[":
+            in_wiki += 1
+            buf.append("[[")
+            i += 2
+            continue
+        if ch == "]" and i + 1 < n and s[i + 1] == "]" and in_wiki > 0:
+            in_wiki -= 1
+            buf.append("]]")
+            i += 2
+            continue
+        if ch == "|" and in_wiki == 0:
             cells.append("".join(buf).strip())
             buf = []
             i += 1
@@ -392,11 +403,37 @@ def markdown_to_html(md_text: str) -> str:
         list_mode = None
 
     def _inline(text: str) -> str:
-        esc = html.escape(text)
-        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        stashed: list[str] = []
+
+        def _put_stash(frag: str) -> str:
+            tok = f"\x00RNINL_{len(stashed)}\x00"
+            stashed.append(frag)
+            return tok
+
+        def _wiki_repl(m: re.Match) -> str:
+            raw_inner = m.group(1).strip()
+            if not raw_inner:
+                return html.escape(m.group(0))
+            nid, ntitle = "", raw_inner
+            if "|" in raw_inner:
+                cand_id, cand_title = raw_inner.split("|", 1)
+                if SAFE_ID_RE.match(cand_id.strip()) and cand_title.strip():
+                    nid, ntitle = cand_id.strip(), cand_title.strip()
+            esc_id = html.escape(nid, quote=True)
+            esc_title = html.escape(ntitle, quote=True)
+            esc_disp = html.escape(ntitle)
+            return _put_stash(
+                f'<a class="rn-wikilink" data-note-id="{esc_id}" data-note-title="{esc_title}">[[{esc_disp}]]</a>'
+            )
+
+        work = re.sub(r"`([^`]+)`", lambda m: _put_stash(f"<code>{html.escape(m.group(1))}</code>"), text)
+        work = re.sub(r"\[\[([^\[\]\r\n]+?)\]\]", _wiki_repl, work)
+        esc = html.escape(work)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
         esc = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", esc)
         esc = re.sub(r"==([^=]+)==", r"<mark>\1</mark>", esc)
+        for s_idx, frag in enumerate(stashed):
+            esc = esc.replace(f"\x00RNINL_{s_idx}\x00", frag)
         return esc
 
     idx = 0
@@ -555,8 +592,34 @@ def markdown_to_html(md_text: str) -> str:
     return "".join(out) or "<p></p>"
 
 
+def _wikilink_anchors_to_md(fragment: str) -> str:
+    def _repl(m: re.Match) -> str:
+        attrs, inner = m.group(1), m.group(2)
+        id_m = re.search(r'\bdata-note-id\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        title_m = re.search(r'\bdata-note-title\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        nid = html.unescape(id_m.group(1)).strip() if id_m else ""
+        if nid and not SAFE_ID_RE.match(nid):
+            nid = ""
+        ntitle = html.unescape(title_m.group(1)).strip() if title_m else ""
+        if not ntitle:
+            raw_txt = html.unescape(TAG_RE.sub("", inner)).strip()
+            if raw_txt.startswith("[[") and raw_txt.endswith("]]"):
+                raw_txt = raw_txt[2:-2].strip()
+            ntitle = raw_txt
+        if not ntitle:
+            return ""
+        return f"[[{nid}|{ntitle}]]" if nid else f"[[{ntitle}]]"
+
+    return re.sub(
+        r"<a\b([^>]*?(?:\brn-wikilink\b|\bdata-note-(?:id|title)\s*=)[^>]*?)>(.*?)</a>",
+        _repl,
+        fragment or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
 def _inline_html_to_md(fragment: str) -> str:
-    s = fragment
+    s = _wikilink_anchors_to_md(fragment)
     s = re.sub(r"<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>", r"**\1**", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"<(?:em|i)[^>]*>(.*?)</(?:em|i)>", r"*\1*", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(r"<code[^>]*>(.*?)</code>", r"`\1`", s, flags=re.IGNORECASE | re.DOTALL)
@@ -596,13 +659,13 @@ def html_to_markdown(html_text: str) -> str:
         prefix = "#" * lvl
         s = re.sub(
             rf"<h{lvl}[^>]*>(.*?)</h{lvl}>",
-            lambda m, p=prefix: f"\n{p} {_strip_html(m.group(1))}\n",
+            lambda m, p=prefix: f"\n{p} {_inline_html_to_md(m.group(1))}\n",
             s,
             flags=re.IGNORECASE | re.DOTALL,
         )
     s = re.sub(
         r"<blockquote[^>]*>(.*?)</blockquote>",
-        lambda m: "\n> " + _strip_html(m.group(1)) + "\n",
+        lambda m: "\n> " + _inline_html_to_md(m.group(1)) + "\n",
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -686,6 +749,7 @@ def html_to_markdown(html_text: str) -> str:
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    s = _wikilink_anchors_to_md(s)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
     s = TAG_RE.sub("", s)
     s = html.unescape(s)
