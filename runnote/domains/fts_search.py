@@ -283,18 +283,24 @@ class FtsSearchIndex:
                 return False
             title = str(entry.get("title") or "")
             tags_str = " ".join(str(t).strip() for t in (entry.get("tags") or []) if str(t).strip())
-            ocr_str, ntype = str(entry.get("ocrText") or ""), str((note or entry).get("type") or "text")
-            if note is not None:
+            locked_eff = bool(entry.get("noteLocked", False)) and (vault is None or nid not in getattr(vault, "_unlocked_note_ids", ()))
+            ntype = str((note or entry).get("type") or "text")
+            if locked_eff:
+                body_str = ocr_str = attach_str = voice_str = ""
+                cache_dirty = has_doc = has_voice = False
+            elif note is not None:
+                ocr_str = str(entry.get("ocrText") or "")
                 body_str, voice_str, refs = extract_note_pure_body_text(note, entry), extract_note_voice_text(note), extract_note_doc_refs(note)
                 has_voice = ntype == "voice" or bool((note.get("content") or {}).get("voiceClips") if isinstance(note.get("content"), dict) else False)
+                attach_str, cache_dirty, has_doc = self._resolve_attachment_text(vault, refs)
             else:
+                ocr_str = str(entry.get("ocrText") or "")
                 body_str = str(entry["bodyText"]) if "bodyText" in entry else ("" if ntype == "voice" else str(entry.get("searchText") or ""))
                 voice_str = str(entry["voiceText"]) if "voiceText" in entry else (str(entry.get("searchText") or "") if ntype == "voice" else "")
                 refs, has_voice = list(entry.get("docAssets") or []), ntype == "voice" or bool(voice_str) or bool(entry.get("hasVoice"))
-
-            attach_str, cache_dirty, has_doc = self._resolve_attachment_text(vault, refs)
+                attach_str, cache_dirty, has_doc = self._resolve_attachment_text(vault, refs)
             self._docs[nid] = {
-                "entry": entry, "title": title, "tags": tags_str, "body": body_str, "ocr": ocr_str, "attach": attach_str, "voice": voice_str,
+                "entry": entry, "locked": locked_eff, "title": title, "tags": tags_str, "body": body_str, "ocr": ocr_str, "attach": attach_str, "voice": voice_str,
                 "tl": _norm_low(title), "gl": _norm_low(tags_str), "bl": _norm_low(body_str),
                 "ol": _norm_low(ocr_str), "al": _norm_low(attach_str), "vl": _norm_low(voice_str),
                 "hasAttachment": bool(has_doc or attach_str), "hasVoice": bool(has_voice or voice_str),
@@ -340,12 +346,13 @@ class FtsSearchIndex:
                 out_empty: list[dict[str, Any]] = []
                 for e in base_list:
                     rec = self._docs.get(e["id"]) or {}
-                    if (sc == "text" and e.get("type") != "text") or (sc == "voice" and not (e.get("type") == "voice" or rec.get("hasVoice"))):
+                    is_lk = bool(rec.get("locked") or e.get("noteLocked"))
+                    if (sc == "text" and e.get("type") != "text") or (sc == "voice" and (is_lk or not (e.get("type") == "voice" or rec.get("hasVoice")))):
                         continue
-                    if (sc == "attachment" and not rec.get("hasAttachment")) or (sc == "ocr" and not str(e.get("ocrText") or "").strip()):
+                    if (sc == "attachment" and (is_lk or not rec.get("hasAttachment"))) or (sc == "ocr" and (is_lk or not str(e.get("ocrText") or "").strip())):
                         continue
                     msrc = sc if sc in ("voice", "attachment", "ocr") else "content"
-                    snip = str(e.get("ocrText") or "")[:80] if sc == "ocr" and e.get("ocrText") else e.get("excerpt", "")
+                    snip = "已加锁" if is_lk else (str(e.get("ocrText") or "")[:80] if sc == "ocr" and e.get("ocrText") else e.get("excerpt", ""))
                     out_empty.append(dict(public_summary(e), snippet=snip, matchSource=msrc))
                     if len(out_empty) >= min(20, max(1, int(limit))):
                         break
@@ -409,7 +416,7 @@ class FtsSearchIndex:
                     else:
                         msrc, snip = "ocr", _make_snippet(rec["ocr"], ol, clean_terms, exc, 20, 60)
                     item = public_summary(entry)
-                    item["snippet"], item["matchSource"] = snip, msrc
+                    item["snippet"], item["matchSource"] = ("已加锁" if rec.get("locked") else snip), msrc
                     res.append((score, str(item.get("updatedAt") or ""), item))
                 return res
 
