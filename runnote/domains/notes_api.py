@@ -108,6 +108,7 @@ class NotesApiMixin:
         )
         if res.get("ok"):
             self._restore_window_size_once(res.get("config"))
+            self._maybe_auto_local_snapshot()
             if self._vault.sync_state_path.is_file():
                 threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
         return res
@@ -245,8 +246,8 @@ class NotesApiMixin:
 
         return self._safe_call(_run)
 
-    def search_notes(self, query: str = "") -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "results": self._vault.search_notes(query or "")})
+    def search_notes(self, query: str = "", scope: str = "all") -> dict[str, Any]:
+        return self._safe_call(lambda: {"ok": True, "results": self._vault.search_notes(query or "", scope=scope or "all")})
 
     # ---- Version History ----
 
