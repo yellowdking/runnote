@@ -4,7 +4,16 @@
  */
 
 import api from '../bridge.js';
+import { formatCustomEndpointInput, splitPastedHostPort } from '../ocr_settings.js';
 import { copyToClipboard } from '../sync_modal.js';
+
+let lastImeEndTs = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
+  }, true);
+}
+const isImeEnter = (e) => e.isComposing || e.keyCode === 229 || Date.now() - lastImeEndTs < 35;
 
 export const VOICE_ICON_SVG =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0"/><path d="M12 17.5V21"/><path d="M8.5 21h7"/></svg>';
@@ -49,12 +58,18 @@ export function formatMmSs(ms = 0) {
 }
 
 export function normalizeVoiceConfig(raw = {}) {
-  const host = String(raw?.host || '').trim();
-  const port = Number(raw?.port || 18630) || 18630;
+  const rawHostStr = String(raw?.host || '').trim();
+  const explicitHttps = String(raw?.scheme || '').toLowerCase() === 'https' || /^https:\/\//i.test(rawHostStr);
+  const parsed = rawHostStr
+    ? splitPastedHostPort(rawHostStr, raw?.port || (explicitHttps ? 443 : 18630), 18630)
+    : { host: '', port: Number(raw?.port) || (explicitHttps ? 443 : 18630), scheme: explicitHttps ? 'https' : 'http' };
+  const scheme = explicitHttps || parsed.scheme === 'https' ? 'https' : 'http';
+  const host = parsed.host;
+  const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18630)) || (scheme === 'https' ? 443 : 18630);
   const mode = raw?.mode === 'custom' ? 'custom' : raw?.mode === 'builtin' ? 'builtin' : host ? 'custom' : 'builtin';
   const configured = typeof raw?.configured === 'boolean' ? raw.configured : mode === 'builtin' ? true : Boolean(host);
   const statusText = raw?.statusText || (mode === 'builtin' ? '官方中继' : host ? '自定义中继' : '未配置自定义中继');
-  return { mode, hasBuiltinVoice: true, host, port, configured, statusText };
+  return { mode, hasBuiltinVoice: true, scheme, host, port, configured, statusText };
 }
 
 export function renderVoiceSettingGroupHtml() {
@@ -74,30 +89,20 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   let choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
   let pingText = '';
   let pingOk = null;
-  let hostDraft = savedCfg.host || '';
-  let portDraft = String(savedCfg.port || 18630);
+  let schemeDraft = savedCfg.scheme || 'http';
+  let hostCleanDraft = savedCfg.host || '';
+  let hostDraft = formatCustomEndpointInput(savedCfg);
+  let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
 
   const syncDraft = () => {
     const hEl = $('set-voice-host');
     const pEl = $('set-voice-port');
     if (!hEl || !pEl) return;
-    let raw = String(hEl.value || '').trim();
-    if (raw.includes('://')) {
-      try {
-        const u = new URL(raw);
-        hostDraft = u.hostname;
-        portDraft = String(u.port || pEl.value || 18630);
-      } catch {
-        hostDraft = raw;
-      }
-    } else if (raw.includes(':') && !raw.startsWith('[')) {
-      const idx = raw.lastIndexOf(':');
-      hostDraft = raw.slice(0, idx).trim();
-      portDraft = String(Number(raw.slice(idx + 1)) || 18630);
-    } else {
-      hostDraft = raw;
-      portDraft = String(Number(pEl.value || portDraft) || 18630);
-    }
+    const split = splitPastedHostPort(hEl.value, pEl.value || portDraft || 18630, 18630);
+    schemeDraft = split.scheme || 'http';
+    hostCleanDraft = split.host;
+    portDraft = String(split.port || (schemeDraft === 'https' ? 443 : 18630));
+    hostDraft = schemeDraft === 'https' && hostCleanDraft ? `https://${hostCleanDraft}:${portDraft}` : hostCleanDraft;
     hEl.value = hostDraft;
     pEl.value = portDraft;
   };
@@ -150,13 +155,23 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       }
     `;
 
-    $('set-voice-host')?.addEventListener('input', (e) => {
+    const hostInput = $('set-voice-host');
+    const portInput = $('set-voice-port');
+    hostInput?.addEventListener('input', (e) => {
       hostDraft = e.target.value;
     });
-    $('set-voice-port')?.addEventListener('input', (e) => {
+    portInput?.addEventListener('input', (e) => {
       portDraft = e.target.value;
+      if (hostInput && /^https:\/\//i.test(hostInput.value)) {
+        const sp = splitPastedHostPort(hostInput.value, portDraft, 18630);
+        if (sp.host) {
+          hostDraft = portDraft ? `https://${sp.host}:${portDraft}` : `https://${sp.host}`;
+          hostInput.value = hostDraft;
+        }
+      }
     });
-    $('set-voice-host')?.addEventListener('blur', syncDraft);
+    hostInput?.addEventListener('blur', syncDraft);
+    hostInput?.addEventListener('paste', () => setTimeout(syncDraft, 0));
     $('btn-set-voice-copy-cmd')?.addEventListener('click', () => copyToClipboard(VOICE_DEPLOY_CMD, '已复制命令'));
 
     $('btn-set-voice-builtin')?.addEventListener('click', async () => {
@@ -164,7 +179,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       pingText = '';
       pingOk = null;
       if (savedCfg.mode === 'custom') {
-        const res = await api.voice_save_config(hostDraft.trim(), Number(portDraft) || 18630, 'builtin');
+        const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'builtin');
         if (!res?.ok) return notify(res?.error || '切换失败', 'error');
         savedCfg = normalizeVoiceConfig(res);
         state.voiceConfig = savedCfg;
@@ -182,7 +197,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
 
     $('btn-set-voice-reset')?.addEventListener('click', async () => {
       syncDraft();
-      const res = await api.voice_save_config(hostDraft.trim(), Number(portDraft) || 18630, 'builtin');
+      const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'builtin');
       if (!res?.ok) return notify(res?.error || '恢复失败', 'error');
       savedCfg = normalizeVoiceConfig(res);
       state.voiceConfig = savedCfg;
@@ -196,7 +211,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     $('btn-set-voice-ping')?.addEventListener('click', async () => {
       if (choice === 'custom') {
         syncDraft();
-        if (!hostDraft.trim()) {
+        if (!hostCleanDraft) {
           pingOk = false;
           pingText = '请输入服务地址';
           renderBox();
@@ -206,10 +221,13 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       pingText = '测试中…';
       pingOk = null;
       renderBox();
+      const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18630);
       const res =
         choice === 'builtin'
           ? await api.voice_ping('', 18630, 'builtin')
-          : await api.voice_ping(hostDraft.trim(), Number(portDraft) || 18630, 'custom');
+          : schemeDraft === 'https'
+          ? await api.voice_ping(`https://${hostCleanDraft}`, cleanPort, 'custom', 'https')
+          : await api.voice_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
         pingOk = true;
@@ -223,11 +241,19 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
 
     $('btn-set-voice-save')?.addEventListener('click', async () => {
       syncDraft();
-      if (!hostDraft.trim()) return notify('请输入服务地址', 'warn');
-      const res = await api.voice_save_config(hostDraft.trim(), Number(portDraft) || 18630, 'custom');
+      if (!hostCleanDraft) return notify('请输入服务地址', 'warn');
+      const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18630);
+      const res =
+        schemeDraft === 'https'
+          ? await api.voice_save_config(`https://${hostCleanDraft}`, cleanPort, 'custom', 'https')
+          : await api.voice_save_config(hostCleanDraft, cleanPort, 'custom');
       if (!res?.ok) return notify(res?.error || '保存失败', 'error');
-      savedCfg = normalizeVoiceConfig(res);
+      savedCfg = normalizeVoiceConfig({ ...res, scheme: res?.scheme || schemeDraft });
       state.voiceConfig = savedCfg;
+      schemeDraft = savedCfg.scheme || 'http';
+      hostCleanDraft = savedCfg.host || hostCleanDraft;
+      portDraft = String(savedCfg.port || cleanPort);
+      hostDraft = formatCustomEndpointInput(savedCfg);
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -242,8 +268,12 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     savedCfg = normalizeVoiceConfig(res);
     state.voiceConfig = savedCfg;
     choice = savedCfg.mode === 'custom' ? 'custom' : 'builtin';
-    if (!hostDraft && savedCfg.host) hostDraft = savedCfg.host;
-    portDraft = String(savedCfg.port || 18630);
+    schemeDraft = savedCfg.scheme || 'http';
+    if (!hostCleanDraft && savedCfg.host) {
+      hostCleanDraft = savedCfg.host;
+      hostDraft = formatCustomEndpointInput(savedCfg);
+    }
+    portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
     renderBox();
   });
 }
@@ -276,28 +306,50 @@ function blobToDataUrl(blob) {
   });
 }
 
-function probeAudioDurationMs(dataUrl) {
-  return new Promise((resolve) => {
+async function decodeAudioDurationFallbackMs(dataUrl) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || !dataUrl) return 0;
+  let ctx = null;
+  try {
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) return 0;
+    const bin = atob(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    ctx = new AC();
+    const buf = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    const d = buf?.duration;
+    return Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0;
+  } catch {
+    return 0;
+  } finally {
+    if (ctx) ctx.close().catch(() => {});
+  }
+}
+
+export async function probeAudioDurationMs(dataUrl) {
+  const metaMs = await new Promise((resolve) => {
     const a = new Audio();
     let settled = false;
+    let timer = null;
     const done = (ms) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       a.src = '';
       resolve(Math.max(0, Math.round(ms || 0)));
     };
     a.preload = 'metadata';
     a.onloadedmetadata = () => {
-      if (Number.isFinite(a.duration) && a.duration > 0) {
-        done(a.duration * 1000);
-      } else {
-        done(0);
-      }
+      const d = a.duration;
+      done(Number.isFinite(d) && d > 0 ? d * 1000 : 0);
     };
     a.onerror = () => done(0);
-    setTimeout(() => done(0), 2500);
+    timer = setTimeout(() => done(0), 1800);
     a.src = dataUrl;
   });
+  if (metaMs > 0) return metaMs;
+  return await decodeAudioDurationFallbackMs(dataUrl);
 }
 
 /**
@@ -351,7 +403,24 @@ export function openTranslateModal({
 
   const outEl = backdrop.querySelector('[data-tr-out]');
   const runBtn = backdrop.querySelector('[data-tr-run]');
-  const close = () => backdrop.remove();
+  let closed = false;
+  const onKey = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    window.removeEventListener('runnote:close-modals', close);
+    window.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
+  };
+  window.addEventListener('runnote:close-modals', close);
+  window.addEventListener('keydown', onKey, true);
 
   const runTranslate = async () => {
     if (busy) return;
@@ -451,19 +520,21 @@ export function mountVoiceClipController({
   let destroyed = false;
   // Recording state
   let mediaStream = null;
-  let mediaRecorder = null;
+  let activeSession = null; // { rec, chunks, baseMime }
   let audioCtx = null;
   let analyser = null;
   let levelRaf = null;
   let recState = 'idle'; // 'idle' | 'recording' | 'paused'
   let segStartWall = 0;
   let segAccumMs = 0;
-  let segChunks = [];
   let recTimer = null;
   let rotateTimer = null;
+  let stopInFlight = null;
+  const pendingSegTasks = new Set();
 
   // Playback state
   const audioEl = new Audio();
+  let pendingSeekFn = null;
   let playing = false;
   let curSegIdx = 0;
   let curGlobalMs = 0;
@@ -476,6 +547,7 @@ export function mountVoiceClipController({
   let selectedLang = state.translation?.targetLang || 'en';
   let addingAnn = false;
   let pendingAnnTsMs = 0;
+  let editingAnnId = '';
 
   const currentRecordingTotalMs = () => {
     const base = state.segments.reduce((a, s) => a + Math.max(0, Number(s?.durationMs || 0)), 0);
@@ -517,18 +589,27 @@ export function mountVoiceClipController({
     const localSec = Math.max(0, (clamped - offs[idx]) / 1000);
     const url = await ensureSegUrl(state.segments[idx]);
     if (!url || destroyed) return;
+    if (pendingSeekFn) {
+      audioEl.removeEventListener('loadedmetadata', pendingSeekFn);
+      pendingSeekFn = null;
+    }
     if (audioEl.src !== url) {
       audioEl.src = url;
     }
     audioEl.playbackRate = PLAYBACK_SPEEDS[speedIdx];
-    try {
-      audioEl.currentTime = localSec;
-    } catch {
-      audioEl.onloadedmetadata = () => {
+    if (audioEl.readyState >= 1) {
+      try {
+        audioEl.currentTime = localSec;
+      } catch {}
+    } else {
+      pendingSeekFn = () => {
+        pendingSeekFn = null;
+        if (destroyed) return;
         try {
           audioEl.currentTime = localSec;
         } catch {}
       };
+      audioEl.addEventListener('loadedmetadata', pendingSeekFn, { once: true });
     }
     curGlobalMs = clamped;
     try {
@@ -594,6 +675,7 @@ export function mountVoiceClipController({
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       audioCtx = new AC();
+      audioCtx.resume?.().catch(() => {});
       const src = audioCtx.createMediaStreamSource(stream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256;
@@ -615,39 +697,58 @@ export function mountVoiceClipController({
     } catch {}
   }
 
-  async function finalizeCurrentSegmentBlob(blob, baseMime, approxMs) {
-    if (!blob || blob.size < 64 || destroyed) return;
-    const dataUrl = await blobToDataUrl(blob);
-    if (destroyed) return;
-    const probedMs = await probeAudioDurationMs(dataUrl);
-    const durMs = probedMs > 0 ? probedMs : Math.max(500, approxMs);
-    const saved = await ctx.onSaveAsset(dataUrl, baseMime, noteId);
-    if (destroyed || !saved?.ok || !saved.assetId) {
-      ctx.onNotify?.(saved?.error || '保存录音失败', 'error');
-      return;
+  async function finalizeCurrentSegmentBlob(blob, baseMime, approxMs, { fastFlush = false } = {}) {
+    if (!blob || (fastFlush ? blob.size < 1 : blob.size < 64) || (!fastFlush && destroyed)) return;
+    const task = (async () => {
+      const dataUrl = await blobToDataUrl(blob);
+      if (!fastFlush && destroyed) return;
+      let durMs;
+      if (fastFlush) {
+        durMs = Math.max(1000, Math.round(approxMs || 0));
+      } else {
+        const probedMs = await probeAudioDurationMs(dataUrl);
+        durMs = probedMs > 0 ? probedMs : Math.max(500, Math.round(approxMs || 0));
+      }
+      const saved = await ctx.onSaveAsset(dataUrl, baseMime, noteId);
+      if ((!fastFlush && destroyed) || !saved?.ok || !saved.assetId) {
+        if (!fastFlush) ctx.onNotify?.(saved?.error || '保存录音失败', 'error');
+        return;
+      }
+      segUrlCache.set(saved.assetId, dataUrl);
+      state.segments.push({
+        assetId: saved.assetId,
+        mime: saved.mime || baseMime,
+        durationMs: durMs,
+        createdAt: new Date().toISOString(),
+      });
+      emit();
+      if (!destroyed) render();
+    })();
+    pendingSegTasks.add(task);
+    try {
+      await task;
+    } finally {
+      pendingSegTasks.delete(task);
     }
-    segUrlCache.set(saved.assetId, dataUrl);
-    state.segments.push({
-      assetId: saved.assetId,
-      mime: saved.mime || baseMime,
-      durationMs: durMs,
-      createdAt: new Date().toISOString(),
-    });
-    emit();
-    render();
   }
 
   function spawnRecorderOnStream(stream) {
     const { recorderMime, baseMime } = pickSupportedRecorderMime();
     const opts = recorderMime ? { mimeType: recorderMime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 };
-    segChunks = [];
+    const localChunks = [];
     segAccumMs = 0;
     segStartWall = Date.now();
-    const rec = new MediaRecorder(stream, opts);
+    let rec;
+    try {
+      rec = new MediaRecorder(stream, opts);
+    } catch {
+      rec = new MediaRecorder(stream);
+    }
+    const effMime = (rec.mimeType && rec.mimeType.split(';')[0]) || baseMime || 'audio/webm';
     rec.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) segChunks.push(ev.data);
+      if (ev.data && ev.data.size > 0) localChunks.push(ev.data);
     };
-    mediaRecorder = rec;
+    activeSession = { rec, chunks: localChunks, baseMime: effMime };
     rec.start(1000);
 
     if (rotateTimer) clearTimeout(rotateTimer);
@@ -656,16 +757,12 @@ export function mountVoiceClipController({
         rotateSegmentSeamlessly();
       }
     }, SEGMENT_MAX_MS);
-    return baseMime;
+    return effMime;
   }
 
-  let activeBaseMime = 'audio/mp4';
-
   function rotateSegmentSeamlessly() {
-    if (!mediaRecorder || !mediaStream || recState !== 'recording') return;
-    const prevRec = mediaRecorder;
-    const prevChunks = segChunks;
-    const prevMime = activeBaseMime;
+    if (!activeSession || !mediaStream || recState !== 'recording') return;
+    const { rec: prevRec, chunks: prevChunks, baseMime: prevMime } = activeSession;
     const approxMs = segAccumMs + (Date.now() - segStartWall);
 
     prevRec.onstop = () => {
@@ -675,7 +772,7 @@ export function mountVoiceClipController({
     try {
       prevRec.stop();
     } catch {}
-    activeBaseMime = spawnRecorderOnStream(mediaStream);
+    spawnRecorderOnStream(mediaStream);
   }
 
   async function startRecording() {
@@ -699,7 +796,7 @@ export function mountVoiceClipController({
       return;
     }
     recState = 'recording';
-    activeBaseMime = spawnRecorderOnStream(mediaStream);
+    spawnRecorderOnStream(mediaStream);
     startLevelMeter(mediaStream);
     if (recTimer) clearInterval(recTimer);
     recTimer = setInterval(() => {
@@ -710,9 +807,10 @@ export function mountVoiceClipController({
   }
 
   function togglePauseRecording() {
-    if (!mediaRecorder) return;
-    if (recState === 'recording' && mediaRecorder.state === 'recording') {
-      mediaRecorder.pause();
+    const rec = activeSession?.rec;
+    if (!rec) return;
+    if (recState === 'recording' && rec.state === 'recording') {
+      rec.pause();
       segAccumMs += Date.now() - segStartWall;
       recState = 'paused';
       if (rotateTimer) {
@@ -720,9 +818,10 @@ export function mountVoiceClipController({
         rotateTimer = null;
       }
       render();
-    } else if (recState === 'paused' && mediaRecorder.state === 'paused') {
+    } else if (recState === 'paused' && rec.state === 'paused') {
       segStartWall = Date.now();
-      mediaRecorder.resume();
+      rec.resume();
+      audioCtx?.resume?.().catch(() => {});
       recState = 'recording';
       const remain = Math.max(5000, SEGMENT_MAX_MS - segAccumMs);
       rotateTimer = setTimeout(() => {
@@ -732,39 +831,49 @@ export function mountVoiceClipController({
     }
   }
 
-  async function stopRecording() {
-    if (!mediaRecorder || recState === 'idle') return;
-    if (recTimer) {
-      clearInterval(recTimer);
-      recTimer = null;
+  async function stopRecording({ fastFlush = false } = {}) {
+    if (stopInFlight) return await stopInFlight;
+    if (!activeSession || recState === 'idle') {
+      if (pendingSegTasks.size) await Promise.all([...pendingSegTasks]);
+      return;
     }
-    if (rotateTimer) {
-      clearTimeout(rotateTimer);
-      rotateTimer = null;
-    }
-    const approxMs = recState === 'recording' ? segAccumMs + (Date.now() - segStartWall) : segAccumMs;
-    const prevChunks = segChunks;
-    const prevMime = activeBaseMime;
-    const rec = mediaRecorder;
-    mediaRecorder = null;
-    recState = 'idle';
-    stopLevelMeter();
-
-    const stoppedBlob = await new Promise((resolve) => {
-      rec.onstop = () => resolve(new Blob(prevChunks, { type: prevMime }));
-      try {
-        if (rec.state !== 'inactive') rec.stop();
-        else resolve(new Blob(prevChunks, { type: prevMime }));
-      } catch {
-        resolve(new Blob(prevChunks, { type: prevMime }));
+    stopInFlight = (async () => {
+      if (recTimer) {
+        clearInterval(recTimer);
+        recTimer = null;
       }
-    });
-    if (mediaStream) {
-      mediaStream.getTracks().forEach((t) => t.stop());
-      mediaStream = null;
+      if (rotateTimer) {
+        clearTimeout(rotateTimer);
+        rotateTimer = null;
+      }
+      const approxMs = recState === 'recording' ? segAccumMs + (Date.now() - segStartWall) : segAccumMs;
+      const { rec, chunks: prevChunks, baseMime: prevMime } = activeSession;
+      activeSession = null;
+      recState = 'idle';
+      stopLevelMeter();
+
+      const stoppedBlob = await new Promise((resolve) => {
+        rec.onstop = () => resolve(new Blob(prevChunks, { type: prevMime }));
+        try {
+          if (rec.state !== 'inactive') rec.stop();
+          else resolve(new Blob(prevChunks, { type: prevMime }));
+        } catch {
+          resolve(new Blob(prevChunks, { type: prevMime }));
+        }
+      });
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      await finalizeCurrentSegmentBlob(stoppedBlob, prevMime, approxMs, { fastFlush });
+      if (pendingSegTasks.size) await Promise.all([...pendingSegTasks]);
+      if (!destroyed) render();
+    })();
+    try {
+      await stopInFlight;
+    } finally {
+      stopInFlight = null;
     }
-    await finalizeCurrentSegmentBlob(stoppedBlob, prevMime, approxMs);
-    render();
   }
 
   async function importAudioFile(file) {
@@ -873,11 +982,11 @@ export function mountVoiceClipController({
     const dotsHtml =
       state.durationMs > 0
         ? sortedAnns
-            .map((a) => {
-              const pct = Math.max(0, Math.min(100, ((a.timestampMs || 0) / state.durationMs) * 100));
-              return `<span class="voice-ann-dot" style="left:${pct.toFixed(2)}%;" data-v-seek="${a.timestampMs || 0}" title="${escapeHtml(formatMmSs(a.timestampMs))} ${escapeHtml(a.text)}"></span>`;
-            })
-            .join('')
+             .map((a) => {
+               const pct = Math.max(0, Math.min(100, ((a.timestampMs || 0) / state.durationMs) * 100));
+               return `<span class="voice-ann-dot" style="left:${pct.toFixed(2)}%;" data-v-seek="${a.timestampMs || 0}" title="${escapeHtml(formatMmSs(a.timestampMs))} ${escapeHtml(a.text)}"></span>`;
+             })
+             .join('')
         : '';
 
     const recControlsHtml = readOnly
@@ -947,19 +1056,28 @@ export function mountVoiceClipController({
     const annListHtml = sortedAnns.length
       ? `<div class="voice-ann-list">
           ${sortedAnns
-            .map(
-              (a) => `
-                <div class="voice-ann-item">
-                  <button type="button" class="voice-ts-pill" data-v-seek="${a.timestampMs || 0}">${formatMmSs(a.timestampMs)}</button>
-                  <span class="voice-ann-text">${escapeHtml(a.text)}</span>
-                  ${
-                    readOnly
-                      ? ''
-                      : `<button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-edit-ann="${escapeHtml(a.id)}" title="编辑">✎</button>
-                         <button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-del-ann="${escapeHtml(a.id)}" title="删除">×</button>`
-                  }
-                </div>
-              `
+            .map((a) =>
+              a.id === editingAnnId && !readOnly
+                ? `
+                  <div class="voice-ann-item">
+                    <span class="voice-ts-pill">${formatMmSs(a.timestampMs)}</span>
+                    <input type="text" class="run-input" style="height:28px;font-size:12.5px;flex:1;" data-v-edit-ann-input value="${escapeHtml(a.text)}" placeholder="修改批注" aria-label="修改批注" autocomplete="off" />
+                    <button type="button" class="btn btn-primary btn-sm" data-v-act="save-edit-ann">保存</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-v-act="cancel-edit-ann">取消</button>
+                  </div>
+                `
+                : `
+                  <div class="voice-ann-item">
+                    <button type="button" class="voice-ts-pill" data-v-seek="${a.timestampMs || 0}">${formatMmSs(a.timestampMs)}</button>
+                    <span class="voice-ann-text">${escapeHtml(a.text)}</span>
+                    ${
+                      readOnly
+                        ? ''
+                        : `<button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-edit-ann="${escapeHtml(a.id)}" title="修改批注">✎</button>
+                           <button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-del-ann="${escapeHtml(a.id)}" title="删除">×</button>`
+                    }
+                  </div>
+                `
             )
             .join('')}
         </div>`
@@ -1073,12 +1191,34 @@ export function mountVoiceClipController({
     if (annInp) {
       setTimeout(() => annInp.focus(), 20);
       annInp.addEventListener('keydown', (e) => {
-        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') {
+          if (isImeEnter(e)) return;
           e.preventDefault();
           savePendingAnnotation(annInp.value);
         } else if (e.key === 'Escape') {
+          if (e.isComposing || e.keyCode === 229) return;
+          e.stopPropagation();
           addingAnn = false;
+          render();
+        }
+      });
+    }
+
+    const editAnnInp = hostEl.querySelector('[data-v-edit-ann-input]');
+    if (editAnnInp) {
+      setTimeout(() => {
+        editAnnInp.focus();
+        editAnnInp.select();
+      }, 20);
+      editAnnInp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          if (isImeEnter(e)) return;
+          e.preventDefault();
+          saveEditedAnnotation(editAnnInp.value);
+        } else if (e.key === 'Escape') {
+          if (e.isComposing || e.keyCode === 229) return;
+          e.stopPropagation();
+          editingAnnId = '';
           render();
         }
       });
@@ -1127,6 +1267,17 @@ export function mountVoiceClipController({
     render();
   }
 
+  function saveEditedAnnotation(rawText) {
+    const clean = String(rawText || '').trim();
+    const target = state.annotations.find((a) => a.id === editingAnnId);
+    editingAnnId = '';
+    if (target && clean) {
+      target.text = clean;
+      emit();
+    }
+    render();
+  }
+
   hostEl.addEventListener('click', async (e) => {
     const seekEl = e.target.closest('[data-v-seek]');
     if (seekEl) {
@@ -1146,6 +1297,7 @@ export function mountVoiceClipController({
     const delAnnBtn = e.target.closest('[data-v-del-ann]');
     if (delAnnBtn && !readOnly) {
       const id = delAnnBtn.dataset.vDelAnn;
+      if (editingAnnId === id) editingAnnId = '';
       state.annotations = state.annotations.filter((a) => a.id !== id);
       emit();
       render();
@@ -1154,15 +1306,9 @@ export function mountVoiceClipController({
 
     const editAnnBtn = e.target.closest('[data-v-edit-ann]');
     if (editAnnBtn && !readOnly) {
-      const id = editAnnBtn.dataset.vEditAnn;
-      const target = state.annotations.find((a) => a.id === id);
-      if (!target) return;
-      const next = window.prompt('编辑批注', target.text || '');
-      if (next !== null && next.trim()) {
-        target.text = next.trim();
-        emit();
-        render();
-      }
+      editingAnnId = editAnnBtn.dataset.vEditAnn || '';
+      addingAnn = false;
+      render();
       return;
     }
 
@@ -1178,19 +1324,25 @@ export function mountVoiceClipController({
       hostEl.querySelector('[data-v-file]')?.click();
     } else if (act === 'toggle-play') {
       if (playing) pausePlayback();
-      else await playFromGlobalMs(curGlobalMs >= state.durationMs - 200 ? 0 : curGlobalMs);
+      else await playFromGlobalMs(state.durationMs > 200 && curGlobalMs >= state.durationMs - 200 ? 0 : curGlobalMs);
     } else if (act === 'speed') {
       speedIdx = (speedIdx + 1) % PLAYBACK_SPEEDS.length;
       audioEl.playbackRate = PLAYBACK_SPEEDS[speedIdx];
       render();
     } else if (act === 'add-ann') {
       pendingAnnTsMs = recState !== 'idle' ? currentRecordingTotalMs() : curGlobalMs;
+      editingAnnId = '';
       addingAnn = true;
       render();
     } else if (act === 'save-ann') {
       savePendingAnnotation(hostEl.querySelector('[data-v-ann-input]')?.value);
     } else if (act === 'cancel-ann') {
       addingAnn = false;
+      render();
+    } else if (act === 'save-edit-ann') {
+      saveEditedAnnotation(hostEl.querySelector('[data-v-edit-ann-input]')?.value);
+    } else if (act === 'cancel-edit-ann') {
+      editingAnnId = '';
       render();
     } else if (act === 'transcribe') {
       await runTranscribeAll();
@@ -1223,14 +1375,22 @@ export function mountVoiceClipController({
       transcriptSegments: structuredClone(state.transcriptSegments),
       translation: state.translation ? structuredClone(state.translation) : null,
     }),
+    async flushBeforeSave() {
+      await stopRecording({ fastFlush: true });
+    },
     destroy() {
       destroyed = true;
       if (recTimer) clearInterval(recTimer);
       if (rotateTimer) clearTimeout(rotateTimer);
       stopLevelMeter();
+      if (pendingSeekFn) {
+        audioEl.removeEventListener('loadedmetadata', pendingSeekFn);
+        pendingSeekFn = null;
+      }
       try {
-        if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        if (activeSession?.rec && activeSession.rec.state !== 'inactive') activeSession.rec.stop();
       } catch {}
+      activeSession = null;
       if (mediaStream) {
         mediaStream.getTracks().forEach((t) => t.stop());
         mediaStream = null;
@@ -1245,7 +1405,14 @@ export function mountVoiceClipController({
  * 选取已有语音笔记插入到图文笔记
  */
 export async function openVoiceNotePickerModal(onPick) {
+  let aborted = false;
+  const onEarlyClose = () => {
+    aborted = true;
+  };
+  window.addEventListener('runnote:close-modals', onEarlyClose, { once: true });
   const res = await api.list_notes({ type: 'voice', trashed: false });
+  window.removeEventListener('runnote:close-modals', onEarlyClose);
+  if (aborted) return;
   const list = res?.ok && Array.isArray(res.notes) ? res.notes : [];
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
@@ -1278,7 +1445,24 @@ export async function openVoiceNotePickerModal(onPick) {
     </div>
   `;
   document.body.appendChild(backdrop);
-  const close = () => backdrop.remove();
+  let closed = false;
+  const onKey = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    window.removeEventListener('runnote:close-modals', close);
+    window.removeEventListener('keydown', onKey, true);
+    backdrop.remove();
+  };
+  window.addEventListener('runnote:close-modals', close);
+  window.addEventListener('keydown', onKey, true);
   backdrop.addEventListener('click', async (e) => {
     if (e.target === backdrop || e.target.closest('[data-vp-close]')) {
       close();
@@ -1353,6 +1537,13 @@ export function createEditor(container, note, ctx) {
   });
 
   return {
+    getContent: () => ({
+      ...ctrl.getState(),
+      summaryNote,
+    }),
+    async flushBeforeSave() {
+      await ctrl.flushBeforeSave();
+    },
     setTheme() {},
     async exportMarkdown() {
       const st = ctrl.getState();
