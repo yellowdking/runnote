@@ -150,8 +150,10 @@ function markdownToHtml(md = '') {
     if (todoMatch) {
       flushLists();
       const checked = todoMatch[1].toLowerCase() === 'x';
+      const dueMatch = todoMatch[2].match(/@(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)/);
+      const dueAttr = dueMatch ? ` data-due="${escapeHtml(dueMatch[1].replace('T', ' '))}"` : '';
       out.push(
-        `<div class="text-todo-item${checked ? ' done' : ''}" data-todo="1">` +
+        `<div class="text-todo-item${checked ? ' done' : ''}" data-todo="1"${dueAttr}>` +
           `<input type="checkbox" class="text-todo-checkbox"${checked ? ' checked' : ''} />` +
           `<span class="text-todo-text">${inlineFormat(todoMatch[2])}</span>` +
           `</div>`
@@ -250,6 +252,10 @@ function sanitizeHtml(html = '') {
       const item = document.createElement('div');
       item.className = `text-todo-item${checked ? ' done' : ''}`;
       item.dataset.todo = '1';
+      const dueAttr = (li.getAttribute('data-due') || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?$/.test(dueAttr)) {
+        item.dataset.due = dueAttr.replace('T', ' ');
+      }
       item.innerHTML = `<input type="checkbox" class="text-todo-checkbox"${checked ? ' checked' : ''} /><span class="text-todo-text">${li.innerHTML}</span>`;
       frag.appendChild(item);
     });
@@ -296,12 +302,14 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('contenteditable');
       } else if (tag === 'div') {
         allowedAttrs.add('data-todo');
+        allowedAttrs.add('data-due');
         allowedAttrs.add('data-voice-id');
         allowedAttrs.add('data-doc-id');
         allowedAttrs.add('data-pdf-annotations');
         allowedAttrs.add('contenteditable');
       } else if (tag === 'li') {
         allowedAttrs.add('data-checked');
+        allowedAttrs.add('data-due');
       } else if (tag === 'input') {
         allowedAttrs.add('type');
         allowedAttrs.add('checked');
@@ -328,6 +336,13 @@ function sanitizeHtml(html = '') {
         } else if (name === 'data-voice-id' || name === 'data-doc-id') {
           if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
             node.removeAttribute(name);
+          }
+        } else if (name === 'data-due') {
+          const cleanDue = val.trim().replace('T', ' ');
+          if (/^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?$/.test(cleanDue)) {
+            node.setAttribute('data-due', cleanDue);
+          } else {
+            node.removeAttribute('data-due');
           }
         } else if (name === 'data-pdf-annotations') {
           const cleanAnns = serializePdfAnnotationsAttr(val);
@@ -418,8 +433,11 @@ function domToMarkdown(rootEl, embeds = []) {
 
     if (child.classList.contains('text-todo-item')) {
       const checked = child.querySelector('.text-todo-checkbox')?.checked;
-      const text = child.querySelector('.text-todo-text')?.textContent || child.textContent || '';
-      lines.push(`- [${checked ? 'x' : ' '}] ${text.trim()}`);
+      const text = (child.querySelector('.text-todo-text')?.textContent || child.textContent || '').trim();
+      const attrDue = (child.dataset.due || '').trim();
+      const hasInlineDue = /@\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?/.test(text);
+      const suffix = attrDue && !hasInlineDue ? ` @${attrDue}` : '';
+      lines.push(`- [${checked ? 'x' : ' '}] ${text}${suffix}`.trimEnd());
     } else if (tag === 'h1') {
       lines.push(`# ${serializeInline(child).trim()}`);
     } else if (tag === 'h2') {
@@ -1121,6 +1139,9 @@ export function createEditor(container, note, ctx) {
         if (cb.checked) cb.setAttribute('checked', 'checked');
         else cb.removeAttribute('checked');
       }
+      const txt = item.querySelector('.text-todo-text')?.textContent || '';
+      const dm = txt.match(/@(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)/);
+      if (dm) item.setAttribute('data-due', dm[1].replace('T', ' '));
     });
     clone.querySelectorAll('img[data-asset-id]').forEach((img) => {
       if (img.dataset.assetId) {
