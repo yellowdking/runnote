@@ -85,6 +85,11 @@ class RelayGate:
         return "未配置自定义中继"
 
     @classmethod
+    def disabled_error_code(cls, service: str) -> str:
+        svc = cls.normalize_service(service)
+        return _DISABLED_CODES[svc]
+
+    @classmethod
     def describe_state(
         cls,
         service: str,
@@ -110,8 +115,3 @@ class RelayGate:
             "statusText": cls.status_label(norm_mode, target, configured=eff_configured),
             "disabledCode": _DISABLED_CODES[svc],
         }
-
-    @classmethod
-    def disabled_error_code(cls, service: str) -> str:
-        svc = cls.normalize_service(service)
-        return _DISABLED_CODES[svc]
