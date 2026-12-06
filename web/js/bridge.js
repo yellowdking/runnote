@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.9.0',
+        appVersion: '4.0.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -692,7 +692,7 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '3.9.0',
+        appVersion: '4.0.0',
         count: 0,
         entries: [],
       };
@@ -780,6 +780,125 @@ function browserFallback(method, ...args) {
       return { ok: true, counts: browserFallback('list_global_todos', 'all').counts };
     case 'todo_poll_due_alerts':
       return { ok: true, alerts: [] };
+    case 'links_resolve_or_create': {
+      const [raw = '', createIfMissing = true] = args;
+      const clean = String(raw || '').replace(/^\[\[|\]\]$/g, '').trim();
+      if (!clean) return { ok: false, error: '笔记名称不能为空' };
+      const pipeIdx = clean.indexOf('|');
+      const candId = pipeIdx > 0 ? clean.slice(0, pipeIdx).trim() : clean;
+      const candTitle = pipeIdx > 0 ? clean.slice(pipeIdx + 1).trim() : clean;
+      const byId = _fb.notes.find((n) => !n.trashed && n.id === candId);
+      if (byId) return { ok: true, note: structuredClone(byId), created: false };
+      const byTitle = _fb.notes.find((n) => !n.trashed && String(n.title || '').trim().toLowerCase() === candTitle.toLowerCase());
+      if (byTitle) return { ok: true, note: structuredClone(byTitle), created: false };
+      if (!createIfMissing) return { ok: true, note: null, created: false };
+      const cr = browserFallback('create_note', {
+        type: 'text',
+        title: candTitle,
+        content: { html: '<p><br></p>', markdown: '', embeds: [] },
+      });
+      return { ok: true, note: cr.note, summary: cr.summary, created: true };
+    }
+    case 'links_mount_node_note': {
+      const [diagId, nodeId, targetId = '', createTitle = '', createType = 'text'] = args;
+      const diag = _fb.notes.find((n) => !n.trashed && n.id === diagId);
+      if (!diag || !nodeId) return { ok: false, error: '未找到笔记' };
+      let target = targetId ? _fb.notes.find((n) => !n.trashed && n.id === targetId) : null;
+      let created = false;
+      if (!target && createTitle) {
+        const cr = browserFallback('create_note', { type: createType || 'text', title: createTitle });
+        target = _fb.notes.find((n) => n.id === cr.note.id);
+        created = true;
+      }
+      if (!target || target.id === diag.id) return { ok: false, error: '目标不可用' };
+      diag.content = diag.content || {};
+      diag.content.nodeLinks = diag.content.nodeLinks || {};
+      const list = Array.isArray(diag.content.nodeLinks[nodeId]) ? diag.content.nodeLinks[nodeId] : [];
+      if (!list.some((x) => x.noteId === target.id)) {
+        list.push({ noteId: target.id, noteTitle: target.title });
+      }
+      diag.content.nodeLinks[nodeId] = list;
+      diag.updatedAt = _fbNow();
+      return {
+        ok: true,
+        diagramNoteId: diag.id,
+        nodeId,
+        targetNote: structuredClone(target),
+        created,
+        nodeLinks: structuredClone(diag.content.nodeLinks),
+        updatedAt: diag.updatedAt,
+        summary: _fbSummary(diag),
+      };
+    }
+    case 'links_unmount_node_note': {
+      const [diagId, nodeId, targetId] = args;
+      const diag = _fb.notes.find((n) => !n.trashed && n.id === diagId);
+      if (!diag) return { ok: false, error: '未找到笔记' };
+      const map = diag.content?.nodeLinks || {};
+      if (Array.isArray(map[nodeId])) {
+        map[nodeId] = map[nodeId].filter((x) => x.noteId !== targetId);
+        if (!map[nodeId].length) delete map[nodeId];
+      }
+      diag.updatedAt = _fbNow();
+      return { ok: true, diagramNoteId: diag.id, nodeId, nodeLinks: structuredClone(map), updatedAt: diag.updatedAt, summary: _fbSummary(diag) };
+    }
+    case 'links_get_note_relations': {
+      const [noteId] = args;
+      const cur = _fb.notes.find((n) => !n.trashed && n.id === noteId);
+      if (!cur) return { ok: false, error: '未找到笔记' };
+      const backlinks = [];
+      for (const o of _fb.notes) {
+        if (o.trashed || o.id === noteId) continue;
+        const nLinks = o.content?.nodeLinks || {};
+        for (const [nid, arr] of Object.entries(nLinks)) {
+          if (Array.isArray(arr) && arr.some((m) => m.noteId === noteId)) {
+            const devName = Array.isArray(o.content?.nodes)
+              ? o.content.nodes.find((d) => d.id === nid)?.name || nid
+              : o.content?.nodes?.[nid]?.text || nid;
+            backlinks.push({
+              sourceNoteId: o.id,
+              sourceTitle: o.title,
+              sourceType: o.type,
+              kind: 'node_mount',
+              contextSnippet: `${o.type === 'topology' ? '拓扑' : '导图'} · ${devName}`,
+              viaNodeId: nid,
+              viaNodeLabel: devName,
+            });
+          }
+        }
+        const html = String(o.content?.html || '');
+        if (html.includes(`data-note-id="${noteId}"`) || (cur.title && html.includes(`[[${cur.title}]]`))) {
+          backlinks.push({
+            sourceNoteId: o.id,
+            sourceTitle: o.title,
+            sourceType: o.type,
+            kind: 'wikilink',
+            contextSnippet: o.title,
+            viaNodeId: '',
+            viaNodeLabel: '',
+          });
+        }
+      }
+      return { ok: true, noteId, outgoing: [], backlinks, nodeLinks: structuredClone(cur.content?.nodeLinks || {}) };
+    }
+    case 'links_get_graph': {
+      const active = _fb.notes.filter((n) => !n.trashed);
+      const nodes = active.map((n) => ({ id: n.id, title: n.title, type: n.type, linkCount: 0 }));
+      const byId = new Map(nodes.map((n) => [n.id, n]));
+      const edges = [];
+      for (const n of active) {
+        for (const [nid, arr] of Object.entries(n.content?.nodeLinks || {})) {
+          for (const m of arr || []) {
+            if (byId.has(m.noteId) && m.noteId !== n.id) {
+              edges.push({ source: n.id, target: m.noteId, kind: 'node_mount', label: nid });
+              byId.get(n.id).linkCount++;
+              byId.get(m.noteId).linkCount++;
+            }
+          }
+        }
+      }
+      return { ok: true, nodes, edges };
+    }
     case 'office_import_attachment': {
       const [src = '', fileName = '文档.pdf'] = args;
       if (!src) return { ok: false, cancelled: true, error: '已取消' };
@@ -1017,6 +1136,24 @@ export const api = {
   todoQuickAdd: (text, dueAt = '', noteId = '') => callPy('todo_quick_add', text, dueAt, noteId),
   todo_poll_due_alerts: () => callPy('todo_poll_due_alerts'),
   todoPollDueAlerts: () => callPy('todo_poll_due_alerts'),
+
+  /* ---------- v4.0 双向链接、节点挂载与关系图谱 ---------- */
+  links_get_note_relations: (noteId) => callPy('links_get_note_relations', noteId),
+  linksGetNoteRelations: (noteId) => callPy('links_get_note_relations', noteId),
+  links_mount_node_note: (diagramNoteId, nodeId, targetNoteId = '', createTitle = '', createType = 'text') =>
+    callPy('links_mount_node_note', diagramNoteId, nodeId, targetNoteId, createTitle, createType),
+  linksMountNodeNote: (diagramNoteId, nodeId, targetNoteId = '', createTitle = '', createType = 'text') =>
+    callPy('links_mount_node_note', diagramNoteId, nodeId, targetNoteId, createTitle, createType),
+  links_unmount_node_note: (diagramNoteId, nodeId, targetNoteId) =>
+    callPy('links_unmount_node_note', diagramNoteId, nodeId, targetNoteId),
+  linksUnmountNodeNote: (diagramNoteId, nodeId, targetNoteId) =>
+    callPy('links_unmount_node_note', diagramNoteId, nodeId, targetNoteId),
+  links_resolve_or_create: (titleOrId, createIfMissing = true) =>
+    callPy('links_resolve_or_create', titleOrId, createIfMissing),
+  linksResolveOrCreate: (titleOrId, createIfMissing = true) =>
+    callPy('links_resolve_or_create', titleOrId, createIfMissing),
+  links_get_graph: () => callPy('links_get_graph'),
+  linksGetGraph: () => callPy('links_get_graph'),
 };
 
 export function exportDiagnostics() {
