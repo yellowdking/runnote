@@ -100,9 +100,9 @@ class V350ModularArchitectureTests(unittest.TestCase):
             self.assertNotIn(sample_hash, det)
             self.assertNotIn("iVBORw0KGgo", det)
 
-        rep = ring.export_report("3.9.0")
+        rep = ring.export_report("4.0.0")
         self.assertEqual(rep["schema"], "runnote.diag.v1")
-        self.assertEqual(rep["appVersion"], "3.9.0")
+        self.assertEqual(rep["appVersion"], "4.0.0")
         self.assertEqual(rep["count"], 200)
 
         # Headless RunNoteApi.export_diagnostics() returns sanitized report + JSON
@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "3.9.0")
+        self.assertEqual(parsed_json["appVersion"], "4.0.0")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
