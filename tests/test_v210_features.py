@@ -151,6 +151,10 @@ class TestV210Features(unittest.TestCase):
 
     def test_passive_manifest_rename_piggyback_profile_burn_and_anti_rollback(self) -> None:
         cfg_dir = self._seed_paired_keystore(relay_mode="builtin")
+        with mock.patch("runnote.sync_engine.subprocess.run") as m_dis_chk:
+            self.assertEqual(self.engine.check_inbox(), {"ok": True, "count": 0, "items": []})
+            m_dis_chk.assert_not_called()
+        cfg_dir = self._seed_paired_keystore(relay_mode="builtin_cn")
         peer_id = "b" * 32
         self.engine._write_sync_meta(cfg_dir, {"deviceLastTransferAt": {peer_id: 1_715_000_000}})
         self.engine._persist_state()
@@ -246,7 +250,7 @@ class TestV210Features(unittest.TestCase):
         self.assertEqual(self.engine._read_keystore_dict(cfg_dir)["devices"][peer_id]["label"], "我的新 Pixel")
 
     def test_7day_inactive_device_prune_migration_guards_and_autopush_clear(self) -> None:
-        cfg_dir = self._seed_paired_keystore(relay_mode="builtin")
+        cfg_dir = self._seed_paired_keystore(relay_mode="builtin_cn")
         peer_id = "b" * 32
         note, _ = self.vault.create_note({"type": "text", "title": "同步文档", "content": {"html": "<p>1</p>", "embeds": []}})
         self.vault.record_note_synced(note["id"], peer_id, "我的手机", "android", auto_push=True)

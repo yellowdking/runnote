@@ -50,10 +50,10 @@ class TestV310Features(unittest.TestCase):
         cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
         cn_uri = unseal_cn_builtin_relay_uri()
         primary_uri = _unseal_builtin_relay_uri()
+        self.assertEqual(primary_uri, "")
         self.assertTrue(cn_uri.startswith(f"synctool://relay?v=1&u=https%3A%2F%2F{cn_host}%3A36125"))
         self.assertIn("pin=18f6783428fa59c878547fdd29b5de971c8b67d8ba5c129bcad3234568a32b27", cn_uri)
         self.assertIn("#k=", cn_uri)
-        self.assertNotEqual(cn_uri, primary_uri)
 
         # Passcode verification
         self.assertTrue(verify_cn_relay_passcode(cn_code))
@@ -61,16 +61,29 @@ class TestV310Features(unittest.TestCase):
         self.assertFalse(verify_cn_relay_passcode(""))
         self.assertFalse(verify_cn_relay_passcode("wrongpass"))
 
-        # Ensure zero plaintext IP or passcode in Python & JS source
-        for src_path in [*(ROOT / "runnote").glob("*.py"), *(ROOT / "web").rglob("*.js")]:
+        # Ensure zero plaintext IP or passcode in Python, JS, & test source
+        old_sync_host = ".".join(("43", "155", "231", "14"))
+        for src_path in [
+            *(ROOT / "runnote").glob("*.py"),
+            *(ROOT / "web").rglob("*.js"),
+            *(ROOT / "tests").glob("*.py"),
+        ]:
             src = src_path.read_text(encoding="utf-8")
             self.assertNotIn(cn_host, src, f"Plaintext CN IP leaked in {src_path.name}")
+            self.assertNotIn(old_sync_host, src, f"Plaintext old IP leaked in {src_path.name}")
             self.assertNotIn(cn_code, src, f"Plaintext passcode leaked in {src_path.name}")
 
-        # Default status is 官方中继
+        # Default Sync & OCR statuses are 官方中继, disabled by default (默认不通，测试也不通)
         st0 = self.api.sync_get_status()
         self.assertEqual(st0["relayMode"], "builtin")
         self.assertEqual(st0["statusText"], "官方中继")
+        self.assertEqual(self.api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
+        self.assertEqual(self.api.ocr_ping(), {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
+        self.assertFalse(self.api.ocr_use_cn_relay("bad")["ok"])
+        ocr_cn = self.api.ocr_use_cn_relay(cn_code)
+        self.assertTrue(ocr_cn["ok"])
+        self.assertEqual(ocr_cn["mode"], "builtin_cn")
+        self.assertEqual(ocr_cn["statusText"], "真·官方中继")
 
         seen_stdin: list[str] = []
 
@@ -78,7 +91,7 @@ class TestV310Features(unittest.TestCase):
             seen_stdin.append(input or "")
             cfg_dir = Path(env["SYNCTOOL_CONFIG"])
             lbl = cmd[cmd.index("--label") + 1] if "--label" in cmd else "润记"
-            ep = "https://cn.relay.invalid:36125" if (input and "36125" in input) else "https://primary.relay.invalid:54843"
+            ep = "https://cn.relay.invalid:36125"
             (cfg_dir / "keystore.json").write_text(
                 json.dumps(
                     {
@@ -105,12 +118,15 @@ class TestV310Features(unittest.TestCase):
             self.assertEqual(ok_cn["status"]["statusText"], "真·官方中继")
             self.assertEqual(seen_stdin[-1], cn_uri + "\n")
 
-            # Switch back to primary official relay
+            # Switch back to disabled default official relay (zero CLI calls!)
+            prev_calls = len(seen_stdin)
             back = self.api.sync_use_default_relay("主力机")
             self.assertTrue(back["ok"])
             self.assertEqual(back["relayMode"], "builtin")
+            self.assertEqual(back["statusText"], "官方中继")
             self.assertEqual(back["status"]["statusText"], "官方中继")
-            self.assertEqual(seen_stdin[-1], primary_uri + "\n")
+            self.assertEqual(len(seen_stdin), prev_calls)
+            self.assertEqual(self.api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
 
     def test_image_resize_and_wrap_markdown_html_roundtrip(self) -> None:
         aid = "a" * 64

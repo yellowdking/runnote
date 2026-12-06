@@ -830,8 +830,27 @@ class TestPortableVault(unittest.TestCase):
         self.assertNotIn(b_host, json.dumps(api4.get_config(), ensure_ascii=False))
         self.assertNotIn(b_host, json.dumps(api4.ocr_get_config(), ensure_ascii=False))
 
-        # Builtin mode routes ocr_recognize_data_url directly to sealed builtin endpoint
+        # Default builtin mode is disabled (默认不通，测试也不通) with zero network/auto-OCR activity
         tiny_b64 = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()
+        with (
+            mock.patch("runnote.ocr_client.ocr_ping") as m_dis_ping,
+            mock.patch("runnote.ocr_client.ocr_recognize_bytes") as m_dis_rec,
+        ):
+            self.assertEqual(api4.ocr_ping("", 0, "builtin"), {"ok": False, "error": "连接失败", "code": "OCR_DISABLED"})
+            self.assertEqual(api4.ocr_ping(), {"ok": False, "error": "连接失败", "code": "OCR_DISABLED"})
+            self.assertEqual(api4.ocr_recognize_data_url(tiny_b64, note_id, True), {"ok": False, "error": "连接失败", "code": "OCR_DISABLED"})
+            self.assertEqual(api4.ocr_enqueue_auto_index("a" * 64, note_id), {"ok": True, "queued": False})
+            m_dis_ping.assert_not_called()
+            m_dis_rec.assert_not_called()
+
+        # 7-tap passcode unlock switches to builtin_cn ("真·官方中继") and routes to sealed endpoint
+        cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
+        self.assertEqual(api4.ocr_use_cn_relay("wrong"), {"ok": False, "error": "口令错误"})
+        unlocked_cn = api4.ocr_use_cn_relay(cn_code)
+        self.assertTrue(unlocked_cn["ok"])
+        self.assertEqual(unlocked_cn["mode"], "builtin_cn")
+        self.assertEqual(unlocked_cn["statusText"], "真·官方中继")
+
         with mock.patch(
             "runnote.ocr_client.ocr_recognize_bytes",
             return_value={"ok": True, "text": "官方默认识图成功", "elapsedMs": 60},
@@ -842,12 +861,12 @@ class TestPortableVault(unittest.TestCase):
             self.assertEqual(m_rec.call_args.kwargs["host"], b_host)
             self.assertEqual(m_rec.call_args.kwargs["port"], b_port)
 
-        # Deterministic api.ocr_ping(mode="builtin") unsealing + error redaction
+        # Deterministic api.ocr_ping(mode="builtin_cn") unsealing + error redaction
         with mock.patch(
             "runnote.ocr_client.ocr_ping",
             return_value={"ok": True, "latencyMs": 55, "statusText": "已连通 55ms"},
         ) as m_bping:
-            ok_ping = api4.ocr_ping("", 0, "builtin")
+            ok_ping = api4.ocr_ping("", 0, "builtin_cn")
             self.assertTrue(ok_ping.get("ok"))
             self.assertEqual(ok_ping["statusText"], "已连通 55ms")
             m_bping.assert_called_once_with(b_host, b_port)
@@ -857,7 +876,7 @@ class TestPortableVault(unittest.TestCase):
             "runnote.ocr_client.ocr_ping",
             return_value={"ok": False, "error": f"连接异常 http://{b_host}:{b_port}/v1/models", "code": "CONNECTION_ERROR"},
         ):
-            err_ping = api4.ocr_ping("", 0, "builtin")
+            err_ping = api4.ocr_ping("", 0, "builtin_cn")
             self.assertFalse(err_ping["ok"])
             self.assertNotIn(b_host, json.dumps(err_ping, ensure_ascii=False))
 
@@ -939,8 +958,8 @@ class TestPortableVault(unittest.TestCase):
         from runnote.vault_codec import html_to_markdown, markdown_to_html
         from scripts.build_portable import read_app_version
 
-        self.assertEqual(runnote.__version__, "3.4.2")
-        self.assertEqual(read_app_version(), "3.4.2")
+        self.assertEqual(runnote.__version__, "3.4.3")
+        self.assertEqual(read_app_version(), "3.4.3")
 
         # 1. Canonical GFM pipe table <-> HTML round-trip
         canonical_md = "| Col1 | Col2 |\n| --- | --- |\n| Val1 | Val2 |"

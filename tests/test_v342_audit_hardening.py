@@ -459,6 +459,14 @@ class V342AuditHardeningTests(unittest.TestCase):
             eng._sessions.clear()
 
             cfg_dir = eng._ensure_hydrated()
+            eng._write_sync_meta(cfg_dir, {"relayMode": "builtin", "deviceLabel": "旧名"})
+            with mock.patch.object(eng, "_init_with_relay_uri") as m_no_init:
+                lbl_res = eng.set_device_label("默认态主机名", broadcast=False)
+                self.assertTrue(lbl_res["ok"])
+                self.assertEqual(lbl_res["relayMode"], "builtin")
+                self.assertEqual(lbl_res["deviceLabel"], "默认态主机名")
+                m_no_init.assert_not_called()
+
             eng._write_sync_meta(cfg_dir, {"relayMode": "builtin_cn", "deviceLabel": "旧名"})
             with mock.patch.object(eng, "_init_with_relay_uri", return_value={"ok": True, "relayMode": "builtin_cn"}) as m_init:
                 eng.set_device_label("新主机名", broadcast=False)
