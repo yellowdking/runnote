@@ -8,7 +8,8 @@ import threading
 from typing import Any
 
 from ..vault_codec import SAFE_ID_RE, TAG_RE, VALID_NOTE_TYPES, WS_RE
-from .diag import diag_logger
+from .diag import _err, diag_logger
+from .note_lock_api import build_locked_note_payload
 
 TYPE_PREFIX_LABELS: dict[str, str] = {"text": "图文", "sketch": "涂鸦", "mindmap": "导图", "topology": "拓扑", "voice": "语音"}
 PRE_OR_CODE_HTML_RE = re.compile(r"<(?:pre|code)\b[^>]*>.*?</(?:pre|code)>", re.IGNORECASE | re.DOTALL)
@@ -205,10 +206,11 @@ class LinksApiMixin:
             self._vault._require_unlocked()
             cur_id = str(note_id or "").strip()
             cur_note = self._vault.get_note(cur_id)
+            cur_locked = self._vault.is_note_locked_effective(cur_id)
             cur_title = str(cur_note.get("title") or "").strip()
             active_notes, by_id, by_title_lc = self._load_active_notes_lookup()
-            cur_content = cur_note.get("content") if isinstance(cur_note.get("content"), dict) else {}
-            cur_nodes_map = extract_diagram_nodes_map(cur_note)
+            cur_content = {} if cur_locked else (cur_note.get("content") if isinstance(cur_note.get("content"), dict) else {})
+            cur_nodes_map = {} if cur_locked else extract_diagram_nodes_map(cur_note)
 
             hydrated_node_links: dict[str, list[dict[str, str]]] = {}
             for m_nid, m_items in normalize_node_links(cur_content.get("nodeLinks")).items():
@@ -227,15 +229,16 @@ class LinksApiMixin:
                     seen_out.add(target["id"])
                     outgoing.append({"noteId": target["id"], "title": str(target.get("title") or "未命名笔记"), "type": str(target.get("type") or "text"), "kind": kind, "viaNodeId": via_nid, "viaNodeLabel": via_lbl})
 
-            for wref in extract_note_wikilinks(cur_note):
-                _push_out(_resolve_target_note(wref["noteId"], wref["noteTitle"], by_id, by_title_lc), "wikilink")
-            for emb in cur_content.get("embeds") or []:
-                if isinstance(emb, dict):
-                    _push_out(by_id.get(str(emb.get("sourceNoteId") or "").strip()), "embed")
-            for m_nid, m_items in hydrated_node_links.items():
-                v_lbl = "" if m_nid == "_note" else (cur_nodes_map.get(m_nid) or m_nid)
-                for entry in m_items:
-                    _push_out(by_id.get(entry["noteId"]), "node_mount", via_nid=m_nid, via_lbl=v_lbl)
+            if not cur_locked:
+                for wref in extract_note_wikilinks(cur_note):
+                    _push_out(_resolve_target_note(wref["noteId"], wref["noteTitle"], by_id, by_title_lc), "wikilink")
+                for emb in cur_content.get("embeds") or []:
+                    if isinstance(emb, dict):
+                        _push_out(by_id.get(str(emb.get("sourceNoteId") or "").strip()), "embed")
+                for m_nid, m_items in hydrated_node_links.items():
+                    v_lbl = "" if m_nid == "_note" else (cur_nodes_map.get(m_nid) or m_nid)
+                    for entry in m_items:
+                        _push_out(by_id.get(entry["noteId"]), "node_mount", via_nid=m_nid, via_lbl=v_lbl)
 
             backlinks: list[dict[str, Any]] = []
             seen_back: set[tuple[str, str, str]] = set()
@@ -244,7 +247,9 @@ class LinksApiMixin:
                 sid = src_note["id"]
                 if sid != cur_id and (sid, kind, via_nid) not in seen_back:
                     seen_back.add((sid, kind, via_nid))
-                    backlinks.append({"sourceNoteId": sid, "sourceTitle": str(src_note.get("title") or "未命名笔记"), "sourceType": str(src_note.get("type") or "text"), "kind": kind, "contextSnippet": snippet, "viaNodeId": via_nid, "viaNodeLabel": via_lbl})
+                    lk = self._vault.is_note_locked_effective(sid)
+                    eff_snip = "已加锁" if lk else snippet
+                    backlinks.append({"sourceNoteId": sid, "sourceTitle": str(src_note.get("title") or "未命名笔记"), "sourceType": str(src_note.get("type") or "text"), "kind": kind, "contextSnippet": eff_snip, "snippet": eff_snip, "viaNodeId": "" if lk else via_nid, "viaNodeLabel": "" if lk else via_lbl})
 
             for other in active_notes:
                 if other["id"] == cur_id:
@@ -281,6 +286,8 @@ class LinksApiMixin:
             diag_id, clean_node_id = str(diagram_note_id or "").strip(), str(node_id or "").strip()
             if not diag_id or not clean_node_id:
                 raise ValueError("缺少节点标识")
+            if self._vault.is_note_locked_effective(diag_id):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
             diag_note = self._vault.get_note(diag_id)
             if diag_note.get("trashed"):
                 raise ValueError("无法修改回收站中的笔记")
@@ -323,6 +330,8 @@ class LinksApiMixin:
             diag_id, clean_node_id, tid = str(diagram_note_id or "").strip(), str(node_id or "").strip(), str(target_note_id or "").strip()
             if not diag_id or not clean_node_id or not tid:
                 raise ValueError("参数不完整")
+            if self._vault.is_note_locked_effective(diag_id):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
             diag_note = self._vault.get_note(diag_id)
             if diag_note.get("trashed"):
                 raise ValueError("无法修改回收站中的笔记")
@@ -360,11 +369,15 @@ class LinksApiMixin:
             if SAFE_ID_RE.match(cand_id) and self._vault.has_note(cand_id):
                 by_id_note = self._vault.get_note(cand_id)
                 if not by_id_note.get("trashed"):
+                    if self._vault.is_note_locked_effective(cand_id):
+                        return {"ok": True, "locked": True, "note": build_locked_note_payload(cand_id, self._vault.get_note_summary(cand_id)), "created": False}
                     return {"ok": True, "note": by_id_note, "created": False}
 
             want_lc = cand_title.casefold()
             for sm in self._vault.list_notes({"trashed": False}):
                 if str(sm.get("title") or "").strip().casefold() == want_lc:
+                    if self._vault.is_note_locked_effective(sm["id"]):
+                        return {"ok": True, "locked": True, "note": build_locked_note_payload(sm["id"], sm), "created": False}
                     return {"ok": True, "note": self._vault.get_note(sm["id"]), "created": False}
 
             if not create_if_missing:
@@ -401,6 +414,8 @@ class LinksApiMixin:
 
             for n in active_notes:
                 sid = n["id"]
+                if self._vault.is_note_locked_effective(sid):
+                    continue
                 content = n.get("content") if isinstance(n.get("content"), dict) else {}
                 for wref in extract_note_wikilinks(n):
                     target = _resolve_target_note(wref["noteId"], wref["noteTitle"], by_id, by_title_lc)
