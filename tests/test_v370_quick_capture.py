@@ -56,7 +56,7 @@ class _FakeEventHook:
         self.handlers.append(fn)
         return self
 
-    
+
 class _FakeEvents:
     def __init__(self) -> None:
         self.closing = _FakeEventHook()
