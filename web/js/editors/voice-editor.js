@@ -4,8 +4,23 @@
  */
 
 import api from '../bridge.js';
-import { formatCustomEndpointInput, openCnRelayPasscodePrompt, splitPastedHostPort } from '../ocr_settings.js';
+import { createSevenTapTracker, openCnRelayPasscodePrompt } from '../core/relay-card.js';
+import { formatCustomEndpointInput, splitPastedHostPort } from '../ocr_settings.js';
 import { copyToClipboard } from '../sync_modal.js';
+import {
+  computeSegmentOffsets,
+  createVoiceAnnotation,
+  formatMmSs,
+  renderAnnotationFormHtml,
+  renderAnnotationListHtml,
+  renderTimelineMarkerDotsHtml,
+  renderTranscriptSegmentsHtml,
+  resolveGlobalSeekTarget,
+  sortVoiceAnnotations,
+  updateVoiceAnnotationText,
+} from './voice/markers.js';
+
+export { formatMmSs };
 
 let lastImeEndTs = 0;
 if (typeof window !== 'undefined') {
@@ -44,17 +59,6 @@ function escapeHtml(s = '') {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-export function formatMmSs(ms = 0) {
-  const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
-  const hrs = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (hrs > 0) {
-    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function normalizeVoiceConfig(raw = {}) {
@@ -117,8 +121,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
   let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
-  let voiceTapCount = 0;
-  let voiceLastTapAt = 0;
+  const voiceTapTracker = createSevenTapTracker(null, 2500);
 
   const syncDraft = () => {
     const hEl = $('set-voice-host');
@@ -214,13 +217,9 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     $('btn-set-voice-copy-cmd')?.addEventListener('click', () => copyToClipboard(VOICE_DEPLOY_CMD, '已复制命令'));
 
     $('btn-set-voice-builtin')?.addEventListener('click', async () => {
-      const now = Date.now();
-      voiceTapCount = now - voiceLastTapAt <= 2500 ? voiceTapCount + 1 : 1;
-      voiceLastTapAt = now;
       choice = 'builtin';
 
-      if (voiceTapCount >= 7) {
-        voiceTapCount = 0;
+      if (voiceTapTracker.tap()) {
         if (savedCfg.mode === 'builtin_cn') {
           const res = await api.voice_save_config(hostCleanDraft, Number(portDraft) || 18630, 'builtin');
           if (!res?.ok) return notify(res?.error || '切换失败', 'error');
@@ -258,7 +257,7 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     });
 
     $('btn-set-voice-custom')?.addEventListener('click', () => {
-      voiceTapCount = 0;
+      voiceTapTracker.reset();
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -627,15 +626,7 @@ export function mountVoiceClipController({
     return base + Math.max(0, curSeg);
   };
 
-  const segOffsets = () => {
-    const offs = [];
-    let acc = 0;
-    for (const s of state.segments) {
-      offs.push(acc);
-      acc += Math.max(0, Number(s?.durationMs || 0));
-    }
-    return offs;
-  };
+  const segOffsets = () => computeSegmentOffsets(state.segments);
 
   async function ensureSegUrl(seg) {
     if (!seg?.assetId) return '';
@@ -647,18 +638,12 @@ export function mountVoiceClipController({
 
   async function playFromGlobalMs(targetMs) {
     if (!state.segments.length) return;
-    const clamped = Math.max(0, Math.min(state.durationMs || 0, targetMs));
-    const offs = segOffsets();
-    let idx = 0;
-    for (let i = 0; i < state.segments.length; i++) {
-      const dur = Math.max(0, Number(state.segments[i]?.durationMs || 0));
-      if (clamped < offs[i] + dur || i === state.segments.length - 1) {
-        idx = i;
-        break;
-      }
-    }
+    const { clampedMs: clamped, segIndex: idx, localSec } = resolveGlobalSeekTarget(
+      state.segments,
+      state.durationMs || 0,
+      targetMs
+    );
     curSegIdx = idx;
-    const localSec = Math.max(0, (clamped - offs[idx]) / 1000);
     const url = await ensureSegUrl(state.segments[idx]);
     if (!url || destroyed) return;
     if (pendingSeekFn) {
@@ -1049,17 +1034,8 @@ export function mountVoiceClipController({
   function render() {
     if (destroyed) return;
     const hasAudio = state.segments.length > 0;
-    const sortedAnns = [...state.annotations].sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0));
-
-    const dotsHtml =
-      state.durationMs > 0
-        ? sortedAnns
-            .map((a) => {
-              const pct = Math.max(0, Math.min(100, ((a.timestampMs || 0) / state.durationMs) * 100));
-              return `<span class="voice-ann-dot" style="left:${pct.toFixed(2)}%;" data-v-seek="${a.timestampMs || 0}" title="${escapeHtml(formatMmSs(a.timestampMs))} ${escapeHtml(a.text)}"></span>`;
-            })
-            .join('')
-        : '';
+    const sortedAnns = sortVoiceAnnotations(state.annotations);
+    const dotsHtml = renderTimelineMarkerDotsHtml(sortedAnns, state.durationMs, escapeHtml);
 
     const recControlsHtml = readOnly
       ? ''
@@ -1113,47 +1089,8 @@ export function mountVoiceClipController({
       `
       : '';
 
-    const annFormHtml =
-      addingAnn && !readOnly
-        ? `
-          <div class="voice-ann-form">
-            <span class="voice-ts-pill">${formatMmSs(pendingAnnTsMs)}</span>
-            <input type="text" class="run-input" style="height:30px;font-size:12.5px;flex:1;" data-v-ann-input placeholder="输入批注内容，回车保存" autocomplete="off" />
-            <button type="button" class="btn btn-primary btn-sm" data-v-act="save-ann">保存</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-v-act="cancel-ann">取消</button>
-          </div>
-        `
-        : '';
-
-    const annListHtml = sortedAnns.length
-      ? `<div class="voice-ann-list">
-          ${sortedAnns
-            .map((a) =>
-              a.id === editingAnnId && !readOnly
-                ? `
-                  <div class="voice-ann-item">
-                    <span class="voice-ts-pill">${formatMmSs(a.timestampMs)}</span>
-                    <input type="text" class="run-input" style="height:28px;font-size:12.5px;flex:1;" data-v-edit-ann-input value="${escapeHtml(a.text)}" placeholder="修改批注" aria-label="修改批注" autocomplete="off" />
-                    <button type="button" class="btn btn-primary btn-sm" data-v-act="save-edit-ann">保存</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-v-act="cancel-edit-ann">取消</button>
-                  </div>
-                `
-                : `
-                  <div class="voice-ann-item">
-                    <button type="button" class="voice-ts-pill" data-v-seek="${a.timestampMs || 0}">${formatMmSs(a.timestampMs)}</button>
-                    <span class="voice-ann-text">${escapeHtml(a.text)}</span>
-                    ${
-                      readOnly
-                        ? ''
-                        : `<button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-edit-ann="${escapeHtml(a.id)}" title="修改批注">✎</button>
-                           <button type="button" class="icon-btn" style="width:22px;height:22px;" data-v-del-ann="${escapeHtml(a.id)}" title="删除">×</button>`
-                    }
-                  </div>
-                `
-            )
-            .join('')}
-        </div>`
-      : '';
+    const annFormHtml = addingAnn && !readOnly ? renderAnnotationFormHtml(pendingAnnTsMs) : '';
+    const annListHtml = renderAnnotationListHtml(sortedAnns, editingAnnId, readOnly, escapeHtml);
 
     const transcriptHtml =
       state.transcript || state.transcriptSegments.length || !compact
@@ -1174,22 +1111,7 @@ export function mountVoiceClipController({
                 }
               </div>
             </div>
-            ${
-              state.transcriptSegments.length
-                ? `<div class="voice-seg-list">
-                    ${state.transcriptSegments
-                      .map(
-                        (s) => `
-                          <div class="voice-seg-row">
-                            <button type="button" class="voice-ts-pill" data-v-seek="${s.startMs || 0}">${formatMmSs(s.startMs)}</button>
-                            <span>${escapeHtml(s.text)}</span>
-                          </div>
-                        `
-                      )
-                      .join('')}
-                  </div>`
-                : ''
-            }
+            ${renderTranscriptSegmentsHtml(state.transcriptSegments, escapeHtml)}
             ${
               !compact || state.transcript
                 ? `<textarea class="voice-textarea" data-v-transcript ${readOnly ? 'readonly' : ''} placeholder="点击「转文字」识别普通话语音，也可直接编辑…">${escapeHtml(state.transcript)}</textarea>`
@@ -1321,32 +1243,23 @@ export function mountVoiceClipController({
   }
 
   function savePendingAnnotation(rawText) {
-    const clean = String(rawText || '').trim();
-    if (!clean) {
+    const created = createVoiceAnnotation(pendingAnnTsMs, rawText);
+    if (!created) {
       addingAnn = false;
       render();
       return;
     }
-    state.annotations.push({
-      id: 'ann-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      timestampMs: pendingAnnTsMs,
-      text: clean,
-      createdAt: new Date().toISOString(),
-    });
-    state.annotations.sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0));
+    state.annotations.push(created);
+    state.annotations = sortVoiceAnnotations(state.annotations);
     addingAnn = false;
     emit();
     render();
   }
 
   function saveEditedAnnotation(rawText) {
-    const clean = String(rawText || '').trim();
-    const target = state.annotations.find((a) => a.id === editingAnnId);
+    const updated = updateVoiceAnnotationText(state.annotations, editingAnnId, rawText);
     editingAnnId = '';
-    if (target && clean) {
-      target.text = clean;
-      emit();
-    }
+    if (updated) emit();
     render();
   }
 
