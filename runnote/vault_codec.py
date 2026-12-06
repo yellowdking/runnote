@@ -31,6 +31,7 @@ from .crypto import (
     encrypt_json,
     replace_with_win_retry,
 )
+from .domains.note_lock_api import normalize_note_lock
 from .domains.registry import note_type_registry
 from .sync_room_bridge import sanitize_text_note_embeds_and_body
 from .templates import DEFAULT_NOTEBOOKS
@@ -182,18 +183,19 @@ def canonical_json_str(obj: Any) -> str:
 
 def compute_note_content_hash(note: dict[str, Any]) -> str:
     """Compute canonical NFC SHA-256 content hash for causal 3-way sync & history deduplication."""
-    raw = canonical_json_str(
-        {
-            "type": str(note.get("type") or "text"),
-            "title": (note.get("title") or "").strip(),
-            "tags": sorted(
-                unicodedata.normalize("NFC", str(t).strip())
-                for t in (note.get("tags") or [])
-                if str(t).strip()
-            ),
-            "content": note.get("content"),
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": str(note.get("type") or "text"),
+        "title": (note.get("title") or "").strip(),
+        "tags": sorted(
+            unicodedata.normalize("NFC", str(t).strip())
+            for t in (note.get("tags") or [])
+            if str(t).strip()
+        ),
+        "content": note.get("content"),
+    }
+    if (norm_lock := normalize_note_lock(note.get("noteLock"))) is not None:
+        payload["noteLock"] = norm_lock
+    raw = canonical_json_str(payload)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -816,6 +818,9 @@ def make_index_entry(
     is_trashed = bool(note.get("trashed", False))
     trashed_at = str(note.get("trashedAt") or "").strip() or None if is_trashed else None
     content = note.get("content") if isinstance(note.get("content"), dict) else {}
+    norm_lock = normalize_note_lock(note.get("noteLock"))
+    note_locked = norm_lock is not None
+    note_bio = bool(norm_lock.get("biometricAllowed", False)) if norm_lock is not None else False
     return {
         "id": note["id"],
         "type": note.get("type", "text"),
@@ -833,7 +838,9 @@ def make_index_entry(
         "syncBadge": badge,
         "syncedPeers": peers_list,
         "autoPush": auto_push,
-        "excerpt": excerpt,
+        "noteLocked": note_locked,
+        "noteLockBiometric": note_bio,
+        "excerpt": "已加锁" if note_locked else excerpt,
         "searchText": search_text,
         "bodyText": extract_note_pure_body_text(note),
         "voiceText": extract_note_voice_text(note),
@@ -845,6 +852,7 @@ def make_index_entry(
 
 def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
     is_trashed = bool(entry.get("trashed", False))
+    note_locked = bool(entry.get("noteLocked", False))
     out: dict[str, Any] = {
         "id": entry["id"],
         "type": entry["type"],
@@ -861,7 +869,9 @@ def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
         "syncBadge": str(entry.get("syncBadge") or "none"),
         "syncedPeers": list(entry.get("syncedPeers") or []),
         "autoPush": bool(entry.get("autoPush", False)),
-        "excerpt": entry.get("excerpt", ""),
+        "noteLocked": note_locked,
+        "noteLockBiometric": bool(entry.get("noteLockBiometric", False)) if note_locked else False,
+        "excerpt": "已加锁" if note_locked else entry.get("excerpt", ""),
     }
     if is_trashed and entry.get("trashedAt"):
         out["trashedAt"] = str(entry["trashedAt"])
@@ -913,10 +923,11 @@ def rank_note_search_results(
     for entry in index_values:
         if entry.get("trashed"):
             continue
+        is_locked = bool(entry.get("noteLocked", False))
         title = str(entry.get("title", ""))
         tags = " ".join(entry.get("tags") or [])
-        body = str(entry.get("searchText", ""))
-        ocr = str(entry.get("ocrText", ""))
+        body = "" if is_locked else str(entry.get("searchText", ""))
+        ocr = "" if is_locked else str(entry.get("ocrText", ""))
         title_l = title.lower()
         tags_l = tags.lower()
         body_l = body.lower()
@@ -968,7 +979,7 @@ def rank_note_search_results(
                 snippet = f"{prefix}{body[start:end]}{suffix}"
 
         item = public_summary(entry)
-        item["snippet"] = snippet
+        item["snippet"] = "已加锁" if is_locked else snippet
         item["matchSource"] = match_source
         results.append((score, item))
 
@@ -1325,6 +1336,8 @@ def purge_expired_trash_in_vault(
             shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
             vault._last_snapshot_meta.pop(note_id, None)
             vault._index.pop(note_id, None)
+            if hasattr(vault, "_unlocked_note_ids"):
+                vault._unlocked_note_ids.discard(note_id)
             if hasattr(vault, "_fts"):
                 vault._fts.remove_note(note_id)
             purged += 1
@@ -1343,6 +1356,8 @@ def empty_all_trash_in_vault(vault: Any) -> int:
         shutil.rmtree(vault._note_history_dir(note_id), ignore_errors=True)
         vault._last_snapshot_meta.pop(note_id, None)
         vault._index.pop(note_id, None)
+        if hasattr(vault, "_unlocked_note_ids"):
+            vault._unlocked_note_ids.discard(note_id)
         if hasattr(vault, "_fts"):
             vault._fts.remove_note(note_id)
         removed += 1
@@ -1552,6 +1567,15 @@ def apply_incoming_sync_note_in_vault(
         merged_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
         merged_note["content"] = copy.deepcopy(inc.get("content"))
         merged_note["updatedAt"] = inc.get("updatedAt") or utc_now_iso()
+        inc_lock = normalize_note_lock(inc.get("noteLock"))
+        if inc_lock is not None:
+            if inc_lock != normalize_note_lock(local_note.get("noteLock")) and hasattr(vault, "_unlocked_note_ids"):
+                vault._unlocked_note_ids.discard(note_id)
+            merged_note["noteLock"] = inc_lock
+        else:
+            merged_note.pop("noteLock", None)
+            if hasattr(vault, "_unlocked_note_ids"):
+                vault._unlocked_note_ids.discard(note_id)
         if "trashed" in inc:
             merged_note["trashed"] = bool(inc["trashed"])
         if merged_note.get("trashed"):
@@ -1610,6 +1634,15 @@ def apply_incoming_sync_note_in_vault(
         main_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
         main_note["content"] = copy.deepcopy(inc.get("content"))
         main_note["updatedAt"] = inc_ts or utc_now_iso()
+        inc_lock = normalize_note_lock(inc.get("noteLock"))
+        if inc_lock is not None:
+            if inc_lock != normalize_note_lock(local_note.get("noteLock")) and hasattr(vault, "_unlocked_note_ids"):
+                vault._unlocked_note_ids.discard(note_id)
+            main_note["noteLock"] = inc_lock
+        else:
+            main_note.pop("noteLock", None)
+            if hasattr(vault, "_unlocked_note_ids"):
+                vault._unlocked_note_ids.discard(note_id)
         saved_hash = compute_note_content_hash(main_note)
         main_sync = copy.deepcopy(local_sync)
         main_sync["rev"] = max(local_sync["rev"], inc_rev) + 1
