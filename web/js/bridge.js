@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.8.0',
+        appVersion: '3.9.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -692,12 +692,94 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '3.8.0',
+        appVersion: '3.9.0',
         count: 0,
         entries: [],
       };
       return { ok: true, report, json: JSON.stringify(report, null, 2) };
     }
+    case 'list_global_todos': {
+      const [filterMode = 'all'] = args;
+      const items = [];
+      const today = new Date().toISOString().slice(0, 10);
+      for (const n of _fb.notes) {
+        if (n.trashed || n.type !== 'text') continue;
+        const md = String(n.content?.markdown || '');
+        const lines = md.split(/\r?\n/);
+        let idx = 0;
+        for (const ln of lines) {
+          const m = ln.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/);
+          if (!m) continue;
+          const checked = m[1].toLowerCase() === 'x';
+          const dm = m[2].match(/@(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)/);
+          const dueAt = dm ? dm[1] : '';
+          const text = m[2].replace(/@\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/, '').trim() || m[2];
+          const isToday = Boolean(dueAt && dueAt.startsWith(today));
+          const isOverdue = Boolean(!checked && dueAt && dueAt.slice(0, 10) < today);
+          items.push({
+            id: `${n.id}:${idx}`,
+            noteId: n.id,
+            noteTitle: n.title || '无标题笔记',
+            itemIndex: idx++,
+            text,
+            checked,
+            dueAt,
+            isOverdue,
+            isToday,
+            updatedAt: n.updatedAt || '',
+          });
+        }
+      }
+      const counts = {
+        pending: items.filter((x) => !x.checked).length,
+        today: items.filter((x) => !x.checked && x.isToday).length,
+        overdue: items.filter((x) => !x.checked && x.isOverdue).length,
+        completed: items.filter((x) => x.checked).length,
+      };
+      const filtered =
+        filterMode === 'pending'
+          ? items.filter((x) => !x.checked)
+          : filterMode === 'today'
+          ? items.filter((x) => !x.checked && x.isToday)
+          : filterMode === 'overdue'
+          ? items.filter((x) => !x.checked && x.isOverdue)
+          : filterMode === 'completed'
+          ? items.filter((x) => x.checked)
+          : items;
+      return { ok: true, items: filtered, counts };
+    }
+    case 'todo_quick_add': {
+      const [text = '', dueAt = '', noteId = ''] = args;
+      const clean = String(text || '').trim();
+      if (!clean) return { ok: false, error: '请输入待办内容' };
+      const line = dueAt ? `${clean} @${dueAt}` : clean;
+      let target = noteId ? _fb.notes.find((x) => x.id === noteId && !x.trashed) : _fb.notes.find((x) => !x.trashed && x.title === '待办清单');
+      if (!target) {
+        const cr = browserFallback('create_note', {
+          type: 'text',
+          title: '待办清单',
+          tags: ['待办'],
+          content: {
+            html: `<div class="text-todo-item" data-todo="1"${dueAt ? ` data-due="${dueAt}"` : ''}><input type="checkbox" class="text-todo-checkbox" /><span class="text-todo-text">${line}</span></div>`,
+            markdown: `- [ ] ${line}`,
+            embeds: [],
+          },
+        });
+        target = _fb.notes.find((x) => x.id === cr.note.id);
+      } else {
+        target.content = target.content || {};
+        target.content.markdown = `${target.content.markdown || ''}\n- [ ] ${line}`.trim();
+        target.content.html = `${target.content.html || ''}<div class="text-todo-item" data-todo="1"${dueAt ? ` data-due="${dueAt}"` : ''}><input type="checkbox" class="text-todo-checkbox" /><span class="text-todo-text">${line}</span></div>`;
+        target.updatedAt = _fbNow();
+      }
+      const listed = browserFallback('list_global_todos', 'all');
+      return { ok: true, noteId: target.id, noteTitle: target.title, counts: listed.counts };
+    }
+    case 'todo_toggle_item':
+    case 'todo_set_due':
+      return { ok: true, counts: browserFallback('list_global_todos', 'all').counts };
+    case 'todo_poll_due_alerts':
+      return { ok: true, alerts: [] };
     case 'office_import_attachment': {
       const [src = '', fileName = '文档.pdf'] = args;
       if (!src) return { ok: false, cancelled: true, error: '已取消' };
@@ -923,6 +1005,18 @@ export const api = {
   exportNotePdf: (noteId, renderedPngDataUrl = '') =>
     callPy('export_note_pdf', noteId, renderedPngDataUrl),
   insert_video_as_gif: (gifDataUrl, noteId = null) => callPy('insert_video_as_gif', gifDataUrl, noteId),
+
+  /* ---------- v3.9 全局待办看板、日历与本地提醒 ---------- */
+  list_global_todos: (filterMode = 'all') => callPy('list_global_todos', filterMode),
+  listGlobalTodos: (filterMode = 'all') => callPy('list_global_todos', filterMode),
+  todo_toggle_item: (noteId, itemIndex, checked) => callPy('todo_toggle_item', noteId, itemIndex, checked),
+  todoToggleItem: (noteId, itemIndex, checked) => callPy('todo_toggle_item', noteId, itemIndex, checked),
+  todo_set_due: (noteId, itemIndex, dueAt = '') => callPy('todo_set_due', noteId, itemIndex, dueAt),
+  todoSetDue: (noteId, itemIndex, dueAt = '') => callPy('todo_set_due', noteId, itemIndex, dueAt),
+  todo_quick_add: (text, dueAt = '', noteId = '') => callPy('todo_quick_add', text, dueAt, noteId),
+  todoQuickAdd: (text, dueAt = '', noteId = '') => callPy('todo_quick_add', text, dueAt, noteId),
+  todo_poll_due_alerts: () => callPy('todo_poll_due_alerts'),
+  todoPollDueAlerts: () => callPy('todo_poll_due_alerts'),
 };
 
 export function exportDiagnostics() {
