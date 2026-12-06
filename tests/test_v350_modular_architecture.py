@@ -234,7 +234,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
             )
             self.assertEqual(txt_sum["excerpt"], "[公式 · 1]")
             f_hits = self.vm.search_notes("EULER_LAGRANGE_TOKEN")
-            self.assertEqual(f_hits), 1 if False else self.assertEqual(len(f_hits), 1)
+            self.assertEqual(len(f_hits), 1)
             self.assertEqual(f_hits[0]["id"], txt_note["id"])
             self.assertIn(custom_aid, collect_note_asset_ids(txt_note))
         finally:
