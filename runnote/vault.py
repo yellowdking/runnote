@@ -26,6 +26,7 @@ from .crypto import (
     decrypt_envelope, decrypt_json, derive_kek, derive_kek_from_params, encrypt_envelope,
     encrypt_json, generate_dek, generate_salt, unwrap_dek, wrap_dek, zero_bytearray,
 )
+from .domains.fts_search import DOC_TEXT_CACHE_FILENAME, FtsSearchIndex
 from .domains.registry import note_type_registry
 from .templates import DEFAULT_NOTEBOOKS, default_content_for_type, get_seed_templates, get_template_by_id
 from .vault_codec import (
@@ -84,6 +85,7 @@ class VaultManager:
         self.config_path = self.data_dir / "config.enc"
         self.index_path = self.data_dir / "index.enc"
         self.sync_state_path = self.data_dir / "sync_state.enc"
+        self.doc_text_cache_path = self.data_dir / DOC_TEXT_CACHE_FILENAME
         self._tighten_posix_perms()
 
         self._kdf_params = dict(kdf_params or DEFAULT_KDF_PARAMS)
@@ -93,6 +95,7 @@ class VaultManager:
         self._manifest: dict[str, Any] | None = None
         self._config: dict[str, Any] = default_config()
         self._index: dict[str, dict[str, Any]] = {}
+        self._fts = FtsSearchIndex()
         self._last_snapshot_meta: dict[str, tuple[float, str]] = {}
         self._last_trash_purge_mono: float = 0.0
 
@@ -303,6 +306,7 @@ class VaultManager:
             zero_bytearray(kek_buf)
         self._config = default_config()
         self._index = {}
+        self._fts.clear()
         self._last_snapshot_meta = {}
 
         first_note_id = None
@@ -419,6 +423,9 @@ class VaultManager:
         elif self._ensure_index_sort_orders():
             self._persist_index()
         self.purge_expired_trash(30)
+        self._fts.clear()
+        self._fts.load_doc_cache(self.data_dir, dek)
+        self._fts.rebuild(self, self._index)
 
         return {
             "status": self.status(),
@@ -459,6 +466,7 @@ class VaultManager:
         zero_bytearray(self._dek)
         self._dek = None
         self._index = {}
+        self._fts.clear()
         self._config = default_config()
         self._last_snapshot_meta = {}
         self._last_trash_purge_mono = 0.0
@@ -470,6 +478,7 @@ class VaultManager:
         zero_bytearray(self._dek)
         self._dek = None
         self._index = {}
+        self._fts.clear()
         self._config = default_config()
         self._manifest = None
         self._last_snapshot_meta = {}
@@ -516,6 +525,15 @@ class VaultManager:
                         if '"localKey"' in bak.read_text(encoding="utf-8", errors="ignore"):
                             bak.unlink(missing_ok=True)
                     except OSError:
+                        pass
+                import zipfile as _zf
+
+                for rnbak in self.backups_dir.glob("*.rnbak"):
+                    try:
+                        with _zf.ZipFile(rnbak, "r") as zf:
+                            if "vault.json" in zf.namelist() and b'"localKey"' in zf.read("vault.json"):
+                                rnbak.unlink(missing_ok=True)
+                    except Exception:
                         pass
             new_salt = generate_salt(16)
             new_kdf = {**self._kdf_params, "salt": b64e(new_salt)}
@@ -801,27 +819,6 @@ class VaultManager:
         note["syncMeta"] = _normalize_sync_meta(note.get("syncMeta"), note)
         return note
 
-    def _extract_unindexed_pdf_doc_text(self, note: dict[str, Any]) -> str:
-        if str(note.get("type") or "") != "text" or not isinstance(note.get("content"), dict):
-            return ""
-        chunks: list[str] = []
-        for d in note["content"].get("docAttachments") or []:
-            if not isinstance(d, dict) or d.get("previewText"):
-                continue
-            is_pdf = str(d.get("docKind") or d.get("kind") or "").lower() == "pdf" or str(d.get("fileName") or "").lower().endswith(".pdf")
-            aid = str(d.get("assetId") or "").strip().lower()
-            if is_pdf and len(aid) == 64:
-                try:
-                    from .office_codec import extract_pdf_metadata_and_text
-
-                    raw, _ = self.get_asset_bytes(aid)
-                    txt = str(extract_pdf_metadata_and_text(raw).get("previewText") or "").strip()
-                    if txt:
-                        chunks.append(txt)
-                except Exception:
-                    continue
-        return "\n".join(chunks)[:3500]
-
     def _create_note_internal(self, payload: dict[str, Any], *, persist_index: bool = True) -> dict[str, Any]:
         dek = self._require_unlocked()
         ntype = payload.get("type", "text")
@@ -863,10 +860,9 @@ class VaultManager:
 
         blob = encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id)
         atomic_write_bytes(self._note_path(note_id), blob)
-        extra_pdf_txt = self._extract_unindexed_pdf_doc_text(note)
         base_ocr = str(payload.get("ocrText") or "")
-        combined_ocr = f"{base_ocr}\n{extra_pdf_txt}".strip() if extra_pdf_txt else base_ocr
-        self._index[note_id] = make_index_entry(note, prev_ocr_text=combined_ocr)
+        self._index[note_id] = make_index_entry(note, prev_ocr_text=base_ocr)
+        self._fts.upsert_note(self._index[note_id], note=note, vault=self, persist_cache=persist_index)
         if persist_index:
             self._persist_index()
         return note
@@ -1167,11 +1163,7 @@ class VaultManager:
                 note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else None,
                 clean_note,
             )
-        extra_pdf_txt = self._extract_unindexed_pdf_doc_text(clean_note)
-        raw_ocr = str(prev_sync.get("ocrText") or prev_ocr)
-        if extra_pdf_txt and extra_pdf_txt not in raw_ocr:
-            raw_ocr = f"{raw_ocr}\n{extra_pdf_txt}".strip()
-        eff_ocr = raw_ocr[:4000]
+        eff_ocr = str(prev_sync.get("ocrText") or prev_ocr)[:4000]
         prev_sync["ocrText"] = eff_ocr
         new_hash = compute_note_content_hash(clean_note)
         if existing_disk is not None and new_hash != prev_sync["contentHash"]:
@@ -1184,6 +1176,7 @@ class VaultManager:
         blob = encrypt_json(clean_note, dek, kind=KIND_NOTE, file_id=note_id)
         atomic_write_bytes(note_path, blob)
         self._index[note_id] = make_index_entry(clean_note, prev_ocr_text=eff_ocr)
+        self._fts.upsert_note(self._index[note_id], note=clean_note, vault=self)
         self._persist_index()
 
         if not skip_auto_history and not clean_note["trashed"]:
@@ -1199,6 +1192,31 @@ class VaultManager:
     # ---- Causal Sync Helpers ----
 
     @_synchronized
+    def get_peer_synced_asset_ids(self, note_id: str, peer_id: str) -> set[str]:
+        self._require_unlocked()
+        pid = str(peer_id or "").strip().lower()
+        if not pid or not note_id or not self._note_path(note_id).is_file():
+            return set()
+        note = self.get_note(note_id)
+        peers = (note.get("syncMeta") or {}).get("peers") or {}
+        out: set[str] = set()
+        for k, pinfo in peers.items():
+            if str(k).strip().lower() == pid and isinstance(pinfo, dict):
+                for raw_a in pinfo.get("syncedAssetIds") or []:
+                    sa = str(raw_a).strip().lower()
+                    if re.match(r"^[a-f0-9]{64}$", sa):
+                        out.add(sa)
+        return out
+
+    @_synchronized
+    def has_asset(self, asset_id: str) -> bool:
+        self._require_unlocked()
+        aid = str(asset_id or "").strip().lower()
+        if not re.match(r"^[a-f0-9]{64}$", aid):
+            return False
+        return (self.assets_dir / f"{aid}.rna").is_file()
+
+    @_synchronized
     def record_note_synced(
         self,
         note_id: str,
@@ -1211,6 +1229,7 @@ class VaultManager:
         synced_rev: int | None = None,
         local_device_id: str = "",
         auto_push: bool | None = None,
+        synced_asset_ids: list[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         dek = self._require_unlocked()
         note = self.get_note(note_id)
@@ -1225,6 +1244,13 @@ class VaultManager:
 
         prev_peer = sync_meta["peers"].get(peer_id) or {}
         eff_peer_hash = (peer_last_hash or "").strip() or str(prev_peer.get("peerLastHash") or "") or cur_hash
+        merged_aids = list(
+            dict.fromkeys(
+                str(a).strip().lower()
+                for a in [*(prev_peer.get("syncedAssetIds") or []), *(synced_asset_ids or [])]
+                if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
+            )
+        )[-500:]
         sync_meta["peers"][peer_id] = {
             "label": (peer_label or prev_peer.get("label") or "已配对设备").strip(),
             "platform": (peer_platform or prev_peer.get("platform") or "").strip(),
@@ -1233,11 +1259,13 @@ class VaultManager:
             "peerLastHash": eff_peer_hash,
             "lastSyncedAt": utc_now_iso(),
             "autoPush": bool(prev_peer.get("autoPush", False)) if auto_push is None else bool(auto_push),
+            "syncedAssetIds": merged_aids,
         }
         note["syncMeta"] = sync_meta
         atomic_write_bytes(self._note_path(note_id), encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id))
         prev_ocr = str((self._index.get(note_id) or {}).get("ocrText", ""))
         self._index[note_id] = make_index_entry(note, prev_ocr_text=prev_ocr)
+        self._fts.upsert_note(self._index[note_id], note=note, vault=self)
         self._persist_index()
         return public_summary(self._index[note_id])
 
@@ -1253,6 +1281,7 @@ class VaultManager:
         atomic_write_bytes(self._note_path(note_id), encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id))
         prev_ocr = str((self._index.get(note_id) or {}).get("ocrText", ""))
         self._index[note_id] = make_index_entry(note, prev_ocr_text=prev_ocr)
+        self._fts.upsert_note(self._index[note_id], note=note, vault=self)
         self._persist_index()
         return {"autoPush": flag, "summary": public_summary(self._index[note_id])}
 
@@ -1330,6 +1359,7 @@ class VaultManager:
         updated = merged != entry.get("ocrText", "")
         if updated:
             entry["ocrText"] = merged
+            self._fts.upsert_note(entry, vault=self)
             self._persist_index()
         return {
             "updated": updated,
@@ -1356,6 +1386,7 @@ class VaultManager:
                 shutil.rmtree(hdir, ignore_errors=True)
             self._last_snapshot_meta.pop(note_id, None)
             self._index.pop(note_id, None)
+            self._fts.remove_note(note_id)
             self._persist_index()
             self.prune_orphan_assets(min_age_sec=300.0)
         else:
@@ -1405,7 +1436,7 @@ class VaultManager:
     @_synchronized
     def clear_peer_autopush(self, peer_id: str) -> int:
         dek = self._require_unlocked()
-        n = mutate_peer_meta_in_vault(self, dek, peer_id, clear_autopush=True)
+        n = mutate_peer_meta_in_vault(self, dek, peer_id, clear_autopush=True, clear_synced_assets=True)
         if n > 0:
             self._persist_index()
         return n
@@ -1429,9 +1460,9 @@ class VaultManager:
         )
 
     @_synchronized
-    def search_notes(self, query: str) -> list[dict[str, Any]]:
+    def search_notes(self, query: str = "", scope: str = "all") -> list[dict[str, Any]]:
         self._require_unlocked()
-        return rank_note_search_results(self._index.values(), self._sorted_active_entries(), query)
+        return self._fts.search(query, scope=scope, sorted_active=self._sorted_active_entries())
 
     def _sorted_active_entries(self) -> list[dict[str, Any]]:
         active = [e for e in self._index.values() if not e.get("trashed")]
@@ -1562,7 +1593,7 @@ class VaultManager:
                         shutil.rmtree(item, ignore_errors=True)
                     elif item.is_file():
                         item.unlink()
-        for p in (self.config_path, self.index_path, self.manifest_path, self.sync_state_path):
+        for p in (self.config_path, self.index_path, self.manifest_path, self.sync_state_path, self.doc_text_cache_path):
             if p.is_file():
                 p.unlink()
 
