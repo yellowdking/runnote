@@ -355,6 +355,8 @@ class TodoApiMixin:
                 return []
             all_items: list[dict[str, Any]] = []
             for sm in self._vault.list_notes({"trashed": False}):
+                if self._vault.is_note_locked_effective(sm["id"]):
+                    continue
                 if sm.get("type") not in ("sketch", "mindmap", "topology", "voice"):
                     try:
                         all_items.extend(extract_note_todos(self._vault.get_note(sm["id"]), now=ref_now))
@@ -376,6 +378,8 @@ class TodoApiMixin:
 
         return self._safe_call(_run)
 
+    todo_list_all = list_global_todos
+
     def _save_todo_mutation(self, note: dict[str, Any], idx: int) -> dict[str, Any]:
         updated_at, summary = self._vault.save_note(note)
         self._schedule_autopush_if_needed(summary["id"], summary)
@@ -384,23 +388,21 @@ class TodoApiMixin:
 
     def todo_toggle_item(self, note_id: str, item_index: int, checked: bool) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
+            if self._vault.is_note_locked_effective(str(note_id or "")): return _err("请先解锁该笔记", code="NOTE_LOCKED")
             note = self._vault.get_note(str(note_id or ""))
-            if note.get("trashed"):
-                raise ValueError("无法修改回收站中的待办")
+            if note.get("trashed"): raise ValueError("无法修改回收站中的待办")
             mutate_note_todo_content(note, int(item_index), checked=bool(checked))
             diag_logger.record("NOTE", "TODO-TOGGLE", "todo_toggle_item", ok=True, detail=f"checked={bool(checked)}")
             return self._save_todo_mutation(note, int(item_index))
-
         return self._safe_call(_run)
 
     def todo_set_due(self, note_id: str, item_index: int, due_at: str = "") -> dict[str, Any]:
         def _run() -> dict[str, Any]:
+            if self._vault.is_note_locked_effective(str(note_id or "")): return _err("请先解锁该笔记", code="NOTE_LOCKED")
             norm_due, note = normalize_due_at(due_at, strict=True), self._vault.get_note(str(note_id or ""))
-            if note.get("trashed"):
-                raise ValueError("无法修改回收站中的待办")
+            if note.get("trashed"): raise ValueError("无法修改回收站中的待办")
             mutate_note_todo_content(note, int(item_index), due_at=norm_due)
             return self._save_todo_mutation(note, int(item_index))
-
         return self._safe_call(_run)
 
     def todo_quick_add(self, text: str, due_at: str = "", note_id: str = "") -> dict[str, Any]:
@@ -414,12 +416,13 @@ class TodoApiMixin:
             target_id = str(note_id or "").strip()
             target_note: dict[str, Any] | None = None
             if target_id:
+                if self._vault.is_note_locked_effective(target_id): return _err("请先解锁该笔记", code="NOTE_LOCKED")
                 target_note = self._vault.get_note(target_id)
                 if target_note.get("trashed") or target_note.get("type") != "text":
                     raise ValueError("目标笔记不可用")
             else:
                 for sm in self._vault.list_notes({"trashed": False, "type": "text"}):
-                    if (sm.get("title") or "").strip() == DEFAULT_TODO_NOTE_TITLE:
+                    if (sm.get("title") or "").strip() == DEFAULT_TODO_NOTE_TITLE and not self._vault.is_note_locked_effective(sm["id"]):
                         target_note = self._vault.get_note(sm["id"])
                         break
             due_attr = f' data-due="{html_lib.escape(norm_due, quote=True)}"' if norm_due else ""
