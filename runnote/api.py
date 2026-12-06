@@ -8,16 +8,18 @@ import html as html_lib
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from .crypto import VaultAuthError, VaultCorruptionError, atomic_write_bytes
-from .mac_window import apply_macos_window_theme
+from .mac_window import apply_macos_window_theme, call_on_main_thread, clamp_macos_window_size
 from .ocr_client import MAX_OCR_UPLOAD_BYTES
 from .pdf_tools import NormalizedRect, PdfSessionManager
 from .templates import get_template_list
@@ -42,6 +44,10 @@ SYNC_STATE_MAP = {
 }
 
 AUTOPUSH_DEBOUNCE_SEC = 6.0
+
+SAFE_EXTERNAL_DOC_EXTS: frozenset[str] = frozenset({
+    ".docx", ".doc", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".pdf", ".txt", ".md", ".rtf",
+})
 
 
 def _err(message: str, code: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -104,6 +110,7 @@ class RunNoteApi:
         self._auto_ocr_worker: threading.Thread | None = None
         self._window_size_restored: bool = False
         self._pdf_sessions = PdfSessionManager()
+        self._staged_doc_dirs: set[Path] = set()
 
     def attach_window(self, window: Any) -> None:
         self._window = window
@@ -197,34 +204,65 @@ class RunNoteApi:
             finally:
                 self._auto_ocr_queue.task_done()
 
+    def _cleanup_staged_doc_dirs(self) -> None:
+        with self._lock:
+            dirs = list(self._staged_doc_dirs)
+            self._staged_doc_dirs.clear()
+        zero_buf = b"\x00" * 65536
+        for d in dirs:
+            with contextlib.suppress(OSError):
+                if d.is_dir():
+                    for root_s, _sub, files in os.walk(d, topdown=False):
+                        rp = Path(root_s)
+                        for fn in files:
+                            fp = rp / fn
+                            with contextlib.suppress(OSError):
+                                if fp.is_file() and not fp.is_symlink():
+                                    sz = min(fp.stat().st_size, 64 * 1024 * 1024)
+                                    if sz > 0:
+                                        with open(fp, "r+b") as f:
+                                            rem = sz
+                                            while rem > 0:
+                                                step = min(len(zero_buf), rem)
+                                                f.write(zero_buf[:step])
+                                                rem -= step
+                                            f.flush()
+                                fp.unlink(missing_ok=True)
+            shutil.rmtree(d, ignore_errors=True)
+
     def shutdown(self) -> None:
         self._cancel_all_autopush_timers()
         self._clear_auto_ocr_queue(stop_worker=True)
         self._pdf_sessions.close_all()
+        self._cleanup_staged_doc_dirs()
         if self._sync_engine is not None:
             try:
                 self._sync_engine.close()
             except Exception:
                 pass
 
+    @staticmethod
+    def _map_exception(exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, VaultAuthError):
+            return _err(str(exc), code="WRONG_PASSWORD")
+        if isinstance(exc, VaultLockedError):
+            return _err(str(exc), code="VAULT_LOCKED")
+        if isinstance(exc, PermissionError):
+            return _err(str(exc), code="NO_PASSWORD_SET")
+        if isinstance(exc, VaultCorruptionError):
+            return _err(str(exc), code="CORRUPT_DATA")
+        if isinstance(exc, FileNotFoundError):
+            return _err(str(exc), code="NOT_FOUND")
+        if isinstance(exc, ValueError):
+            return _err(str(exc), code="INVALID_ARGUMENT")
+        return _err(f"操作失败：{exc}", code="INTERNAL_ERROR")
+
     def _safe_call(self, fn):
         try:
             with self._lock:
                 return fn()
-        except VaultAuthError as exc:
-            return _err(str(exc), code="WRONG_PASSWORD")
-        except VaultLockedError as exc:
-            return _err(str(exc), code="VAULT_LOCKED")
-        except PermissionError as exc:
-            return _err(str(exc), code="NO_PASSWORD_SET")
-        except VaultCorruptionError as exc:
-            return _err(str(exc), code="CORRUPT_DATA")
-        except FileNotFoundError as exc:
-            return _err(str(exc), code="NOT_FOUND")
-        except ValueError as exc:
-            return _err(str(exc), code="INVALID_ARGUMENT")
         except Exception as exc:
-            return _err(f"操作失败：{exc}", code="INTERNAL_ERROR")
+            return self._map_exception(exc)
 
     def _apply_tray_from_config(self, cfg: dict[str, Any]) -> None:
         if self._on_tray_settings and isinstance(cfg, dict):
@@ -276,8 +314,13 @@ class RunNoteApi:
         try:
             sw = int(cfg.get("windowWidth") or 1280)
             sh = int(cfg.get("windowHeight") or 820)
-            if 960 <= sw <= 2560 and 640 <= sh <= 1600 and (sw != 1280 or sh != 820):
-                win.resize(sw, sh)
+            if 960 <= sw <= 2560 and 640 <= sh <= 1600:
+                cw, ch = clamp_macos_window_size(sw, sh)
+                if cw != 1280 or ch != 820:
+                    if sys.platform == "darwin":
+                        call_on_main_thread(lambda: win.resize(cw, ch))
+                    else:
+                        win.resize(cw, ch)
         except Exception:
             pass
 
@@ -307,6 +350,7 @@ class RunNoteApi:
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()
+            self._cleanup_staged_doc_dirs()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
@@ -408,11 +452,6 @@ class RunNoteApi:
         def _run():
             self._cancel_autopush_timer(note_id)
             self._vault.delete_note(note_id, permanent=bool(permanent))
-            if permanent:
-                try:
-                    self._vault.prune_orphan_assets()
-                except Exception:
-                    pass
             return {"ok": True}
 
         return self._safe_call(_run)
@@ -473,9 +512,10 @@ class RunNoteApi:
     def ocr_save_config(
         self,
         host: str = "",
-        port: int | str = DEFAULT_OCR_PORT,
+        port: int | str = 0,
         auto_index: bool = True,
         mode: str = "",
+        scheme: str = "",
     ) -> dict[str, Any]:
         def _run():
             from . import ocr_client
@@ -485,66 +525,86 @@ class RunNoteApi:
                 "ok": True,
                 **self._vault.save_ocr_config(
                     host=host or "",
-                    port=port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT,
+                    port=port if port not in (None, "", 0, "0") else None,
                     auto_index=bool(auto_index),
                     mode=mode or "",
+                    scheme=scheme or "",
                 ),
             }
 
         return self._safe_call(_run)
 
-    def _resolve_ocr_target(self, host: str = "", port: int | str = 0, mode: str = "") -> tuple[str, int, str]:
+    @staticmethod
+    def _format_ocr_host_arg(target_host: str, eff_scheme: str) -> str:
+        if eff_scheme == "https" and target_host and not target_host.startswith(("http://", "https://")):
+            fmt_h = f"[{target_host}]" if (":" in target_host and not target_host.startswith("[")) else target_host
+            return f"https://{fmt_h}"
+        return target_host
+
+    def _resolve_ocr_target(
+        self,
+        host: str = "",
+        port: int | str = 0,
+        mode: str = "",
+        scheme: str = "",
+    ) -> tuple[str, int, str, str]:
         with self._lock:
             saved = (
                 self._vault.get_ocr_public_config()
                 if self._vault.is_unlocked
-                else {"mode": "builtin", "host": "", "port": DEFAULT_OCR_PORT}
+                else {"mode": "builtin", "scheme": "http", "host": "", "port": DEFAULT_OCR_PORT}
             )
         req_mode = str(mode or "").strip().lower()
+        req_scheme = str(scheme or "").strip().lower()
         raw_host = str(host or "").strip()
         raw_port = port if port not in (None, "", 0, "0") else None
+        saved_scheme = "https" if str(saved.get("scheme") or "").strip().lower() == "https" else "http"
 
         if req_mode == "builtin":
             from .ocr_client import _unseal_builtin_ocr_endpoint
 
             b_host, b_port = _unseal_builtin_ocr_endpoint()
-            return b_host, b_port, "builtin"
+            return b_host, b_port, "builtin", "http"
 
-        from .vault import normalize_ocr_host_port
+        from .vault_codec import normalize_ocr_endpoint
 
         if req_mode == "custom":
             cand_host = raw_host or str(saved.get("host") or "").strip()
-            if not cand_host:
-                return "", int(raw_port if raw_port is not None else saved["port"]), "custom"
-            clean_host, clean_port = normalize_ocr_host_port(
-                cand_host, raw_port if raw_port is not None else saved["port"]
+            def_sch = req_scheme if req_scheme in ("http", "https") else (
+                saved_scheme if (not raw_host or raw_host == saved.get("host")) else "http"
             )
-            return str(clean_host), int(clean_port), "custom"
+            if not cand_host:
+                return "", int(raw_port if raw_port is not None else saved["port"]), "custom", def_sch
+            eff_port_in = raw_port if raw_port is not None else (None if "://" in cand_host else saved["port"])
+            clean_host, clean_port, clean_sch = normalize_ocr_endpoint(cand_host, eff_port_in, def_sch)
+            return str(clean_host), int(clean_port), "custom", clean_sch
 
         if raw_host:
-            clean_host, clean_port = normalize_ocr_host_port(
-                raw_host, raw_port if raw_port is not None else saved["port"]
+            def_sch = req_scheme if req_scheme in ("http", "https") else (
+                saved_scheme if raw_host == saved.get("host") else "http"
             )
-            return str(clean_host), int(clean_port), "custom"
+            eff_port_in = raw_port if raw_port is not None else (None if "://" in raw_host else saved["port"])
+            clean_host, clean_port, clean_sch = normalize_ocr_endpoint(raw_host, eff_port_in, def_sch)
+            return str(clean_host), int(clean_port), "custom", clean_sch
 
         saved_mode = str(saved.get("mode") or "builtin")
         if saved_mode == "builtin":
             from .ocr_client import _unseal_builtin_ocr_endpoint
 
             b_host, b_port = _unseal_builtin_ocr_endpoint()
-            return b_host, b_port, "builtin"
+            return b_host, b_port, "builtin", "http"
 
         saved_host = str(saved.get("host") or "").strip()
+        def_sch = req_scheme if req_scheme in ("http", "https") else saved_scheme
         if not saved_host:
-            return "", int(raw_port if raw_port is not None else saved["port"]), "custom"
-        clean_host, clean_port = normalize_ocr_host_port(
-            saved_host, raw_port if raw_port is not None else saved["port"]
-        )
-        return str(clean_host), int(clean_port), "custom"
+            return "", int(raw_port if raw_port is not None else saved["port"]), "custom", def_sch
+        eff_port_in = raw_port if raw_port is not None else saved["port"]
+        clean_host, clean_port, clean_sch = normalize_ocr_endpoint(saved_host, eff_port_in, def_sch)
+        return str(clean_host), int(clean_port), "custom", clean_sch
 
-    def ocr_ping(self, host: str = "", port: int | str = 0, mode: str = "") -> dict[str, Any]:
+    def ocr_ping(self, host: str = "", port: int | str = 0, mode: str = "", scheme: str = "") -> dict[str, Any]:
         try:
-            target_host, target_port, _ = self._resolve_ocr_target(host, port, mode)
+            target_host, target_port, _, eff_scheme = self._resolve_ocr_target(host, port, mode, scheme)
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
@@ -552,11 +612,11 @@ class RunNoteApi:
         if not target_host:
             return _err("请输入服务地址", code="OCR_NOT_CONFIGURED")
 
-        # Network I/O strictly outside self._lock
         try:
             from . import ocr_client
 
-            res = ocr_client.ocr_ping(target_host, target_port)
+            host_arg = self._format_ocr_host_arg(target_host, eff_scheme)
+            res = ocr_client.ocr_ping(host_arg, target_port)
             if isinstance(res, dict):
                 if "error" in res:
                     res = {**res, "error": ocr_client.redact_builtin_ocr(str(res["error"]))}
@@ -582,7 +642,7 @@ class RunNoteApi:
             return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
 
         try:
-            target_host, target_port, _ = self._resolve_ocr_target()
+            target_host, target_port, _, eff_scheme = self._resolve_ocr_target()
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
@@ -594,7 +654,6 @@ class RunNoteApi:
         if clean_fmt not in ("text", "markdown", "json"):
             clean_fmt = "text"
 
-        # Network I/O strictly outside self._lock
         try:
             from . import ocr_client
 
@@ -606,7 +665,7 @@ class RunNoteApi:
             res = ocr_client.ocr_recognize_bytes(
                 raw_bytes,
                 mime=mime,
-                host=target_host,
+                host=self._format_ocr_host_arg(target_host, eff_scheme),
                 port=target_port,
                 fmt=eff_fmt,
             )
@@ -737,7 +796,7 @@ class RunNoteApi:
             return {
                 "ok": True,
                 "kind": "image",
-                "fileName": p.name,
+                "fileName": unicodedata.normalize("NFC", p.name),
                 "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
             }
         try:
@@ -780,7 +839,7 @@ class RunNoteApi:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
         try:
-            target_host, target_port, _ = self._resolve_ocr_target()
+            target_host, target_port, _, eff_scheme = self._resolve_ocr_target()
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
@@ -798,7 +857,7 @@ class RunNoteApi:
         try:
             res = self._pdf_sessions.recognize_zones(
                 session_id,
-                host=target_host,
+                host=self._format_ocr_host_arg(target_host, eff_scheme),
                 port=target_port,
                 z_main=z_main,
                 z_header=z_header,
@@ -1092,9 +1151,13 @@ class RunNoteApi:
         )
         if not res:
             return None
-        if isinstance(res, (list, tuple)):
-            return str(res[0]) if res else None
-        return str(res)
+        chosen = str(res[0]) if isinstance(res, (list, tuple)) else str(res)
+        if not chosen:
+            return None
+        expected_ext = Path(default_name or "").suffix
+        if expected_ext and not Path(chosen).suffix:
+            chosen += expected_ext
+        return chosen
 
     def _pick_open_path(self, file_types: tuple[str, ...]) -> str | None:
         if self._window is None:
@@ -1102,10 +1165,11 @@ class RunNoteApi:
         import webview
 
         dialog_type = getattr(webview.FileDialog, "OPEN", getattr(webview, "OPEN_DIALOG", 10))
+        eff_types = () if (sys.platform == "darwin" and file_types == ("所有文件 (*.*)",)) else file_types
         res = self._window.create_file_dialog(
             dialog_type,
             allow_multiple=False,
-            file_types=file_types,
+            file_types=eff_types,
         )
         if not res:
             return None
@@ -1184,11 +1248,11 @@ class RunNoteApi:
             return _err("已取消恢复", code="CANCELLED", cancelled=True)
 
         def _run():
-            # Validate & restore first; only tear down sync/timers once restore succeeds
             res = self._vault.restore_backup(chosen)
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()
+            self._cleanup_staged_doc_dirs()
             if self._sync_engine is not None:
                 try:
                     self._sync_engine.lock()
@@ -1237,41 +1301,85 @@ class RunNoteApi:
 
     # ---- Voice ASR & Multilingual Translation (`voice-hub`, lock-free network I/O) ----
 
-    def _resolve_voice_target(self, host_override: str = "", port_override: int | str = 0, mode_override: str = "") -> tuple[str, int, str]:
+    def _resolve_voice_target(
+        self,
+        host_override: str = "",
+        port_override: int | str = 0,
+        mode_override: str = "",
+        scheme_override: str = "",
+    ) -> tuple[str, int, str]:
         from .voice_client import DEFAULT_VOICE_PORT, _unseal_builtin_voice_endpoint, parse_voice_endpoint
 
         eff_mode = (mode_override or "").strip().lower()
-        if not eff_mode:
+        req_scheme = (scheme_override or "").strip().lower()
+        raw_port = port_override if port_override not in (None, "", 0, "0") else None
+        saved_scheme = "http"
+        saved_host = ""
+        saved_port: int | None = None
+        if not eff_mode or not str(host_override or "").strip():
             with self._lock:
-                if not self._vault.is_unlocked:
+                if self._vault.is_unlocked:
+                    vcfg = self._vault.get_voice_public_config()
+                    saved_scheme = "https" if str(vcfg.get("scheme") or "").strip().lower() == "https" else "http"
+                    saved_host = str(vcfg.get("host") or "").strip()
+                    saved_port = int(vcfg.get("port") or DEFAULT_VOICE_PORT)
+                    if not eff_mode:
+                        eff_mode = str(vcfg.get("mode") or "builtin")
+                elif not eff_mode:
                     raise VaultLockedError("请先解锁")
-                vcfg = self._vault.get_voice_public_config()
-            eff_mode = str(vcfg.get("mode") or "builtin")
-            host_val = str(host_override or vcfg.get("host") or "").strip()
-            port_val = port_override or vcfg.get("port") or DEFAULT_VOICE_PORT
-        else:
-            host_val = str(host_override or "").strip()
-            port_val = port_override or DEFAULT_VOICE_PORT
+
+        host_val = str(host_override or "").strip() or (saved_host if eff_mode == "custom" else "")
 
         if eff_mode == "builtin":
             b_host, b_port = _unseal_builtin_voice_endpoint()
             return b_host, b_port, "builtin"
         if not host_val:
-            return "", int(port_val or DEFAULT_VOICE_PORT), "custom"
-        ep = parse_voice_endpoint(host_val, port_val)
+            return "", int(raw_port if raw_port is not None else (saved_port or DEFAULT_VOICE_PORT)), "custom"
+        def_sch = req_scheme if req_scheme in ("http", "https") else (
+            saved_scheme if (not host_override or host_val == saved_host) else "http"
+        )
+        ep_in = host_val
+        if "://" not in ep_in and def_sch == "https":
+            fmt_h = f"[{ep_in}]" if (":" in ep_in and not ep_in.startswith("[")) else ep_in
+            ep_in = f"https://{fmt_h}"
+        eff_port_in = raw_port if raw_port is not None else (None if "://" in str(host_override or "") else saved_port)
+        ep = parse_voice_endpoint(ep_in, eff_port_in)
+        if ep.scheme == "https":
+            fmt_h = f"[{ep.host}]" if (":" in ep.host and not ep.host.startswith("[")) else ep.host
+            return f"https://{fmt_h}", ep.port, "custom"
         return ep.host, ep.port, "custom"
 
     def voice_get_config(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.get_voice_public_config()})
 
-    def voice_save_config(self, host: str = "", port: int | str = 18630, mode: str = "") -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, **self._vault.save_voice_config(host=host, port=port, mode=mode)})
+    def voice_save_config(
+        self,
+        host: str = "",
+        port: int | str = 0,
+        mode: str = "",
+        scheme: str = "",
+    ) -> dict[str, Any]:
+        def _run():
+            from .voice_client import clear_voice_session_cache
 
-    def voice_ping(self, host: str = "", port: int | str = 0, mode: str = "") -> dict[str, Any]:
+            clear_voice_session_cache()
+            return {
+                "ok": True,
+                **self._vault.save_voice_config(
+                    host=host,
+                    port=port if port not in (None, "", 0, "0") else None,
+                    mode=mode,
+                    scheme=scheme,
+                ),
+            }
+
+        return self._safe_call(_run)
+
+    def voice_ping(self, host: str = "", port: int | str = 0, mode: str = "", scheme: str = "") -> dict[str, Any]:
         from .voice_client import voice_ping as _vping
 
         try:
-            t_host, t_port, t_mode = self._resolve_voice_target(host, port, mode)
+            t_host, t_port, t_mode = self._resolve_voice_target(host, port, mode, scheme)
         except VaultLockedError:
             return _err("请先解锁", code="VAULT_LOCKED")
         except ValueError as exc:
@@ -1355,28 +1463,34 @@ class RunNoteApi:
     def office_pick_file(self) -> dict[str, Any]:
         from .office_codec import MAX_OFFICE_RAW_BYTES, classify_doc_kind, normalize_doc_mime_and_ext
 
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+
         chosen = self._pick_open_path(
             (
-                "文档表格演示 (*.docx;*.xlsx;*.pptx;*.pdf;*.csv;*.tsv;*.txt;*.md;*.doc;*.xls;*.ppt)",
+                "文档表格演示 (*.docx;*.xlsx;*.pptx;*.pdf;*.csv;*.tsv;*.txt;*.md;*.rtf;*.doc;*.xls;*.ppt)",
                 "所有文件 (*.*)",
             )
         )
         if not chosen:
             return _err("已取消", code="CANCELLED", cancelled=True)
 
-        def _run():
+        try:
             fpath = Path(chosen)
             if not fpath.is_file():
                 raise FileNotFoundError("找不到所选文件")
+            if fpath.stat().st_size > MAX_OFFICE_RAW_BYTES:
+                raise ValueError("文档体积超出上限")
             raw = fpath.read_bytes()
             if not raw:
                 raise ValueError("所选文件为空")
             if len(raw) > MAX_OFFICE_RAW_BYTES:
                 raise ValueError("文档体积超出上限")
-            fname = fpath.name
+            fname = unicodedata.normalize("NFC", fpath.name)
             norm_mime, _ = normalize_doc_mime_and_ext(fname, "")
-            b64 = base64.b64encode(raw).decode("ascii")
-            aid, saved_mime = self._vault.save_asset(f"data:{norm_mime};base64,{b64}", mime=norm_mime)
+            with self._lock:
+                aid, saved_mime = self._vault.save_asset_bytes(raw, mime=norm_mime)
             return {
                 "ok": True,
                 "assetId": aid,
@@ -1385,16 +1499,18 @@ class RunNoteApi:
                 "docKind": classify_doc_kind(fname, saved_mime),
                 "sizeBytes": len(raw),
             }
-
-        return self._safe_call(_run)
+        except Exception as exc:
+            return self._map_exception(exc)
 
     def office_create_blank(self, kind: str = "doc") -> dict[str, Any]:
         from .office_codec import create_blank_office_bytes
 
-        def _run():
+        try:
+            with self._lock:
+                self._vault._require_unlocked()
             raw, fname, mime, doc_kind = create_blank_office_bytes(kind)
-            b64 = base64.b64encode(raw).decode("ascii")
-            aid, saved_mime = self._vault.save_asset(f"data:{mime};base64,{b64}", mime=mime)
+            with self._lock:
+                aid, saved_mime = self._vault.save_asset_bytes(raw, mime=mime)
             return {
                 "ok": True,
                 "assetId": aid,
@@ -1403,30 +1519,34 @@ class RunNoteApi:
                 "docKind": doc_kind,
                 "sizeBytes": len(raw),
             }
-
-        return self._safe_call(_run)
+        except Exception as exc:
+            return self._map_exception(exc)
 
     def office_parse_asset(self, asset_id: str, file_name: str = "", mime: str = "") -> dict[str, Any]:
         from .office_codec import parse_office_bytes
 
-        def _run():
-            raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
+        try:
+            with self._lock:
+                raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
             eff_mime = mime or stored_mime
             parsed = parse_office_bytes(raw, file_name=file_name, mime=eff_mime)
             if parsed.get("docKind") == "pdf":
                 sess = self._pdf_sessions.open_bytes(raw, file_name=file_name or "文档.pdf")
                 parsed["pdfSession"] = sess
             return {"ok": True, **parsed}
-
-        return self._safe_call(_run)
+        except Exception as exc:
+            return self._map_exception(exc)
 
     def office_save_edited(self, payload: dict[str, Any], file_name: str = "", mime: str = "") -> dict[str, Any]:
         from .office_codec import build_office_bytes, classify_doc_kind
 
-        def _run():
-            raw, out_mime, out_name = build_office_bytes(payload or {}, file_name=file_name, mime=mime)
-            b64 = base64.b64encode(raw).decode("ascii")
-            aid, saved_mime = self._vault.save_asset(f"data:{out_mime};base64,{b64}", mime=out_mime)
+        try:
+            with self._lock:
+                self._vault._require_unlocked()
+            norm_fname = unicodedata.normalize("NFC", file_name or "")
+            raw, out_mime, out_name = build_office_bytes(payload or {}, file_name=norm_fname, mime=mime)
+            with self._lock:
+                aid, saved_mime = self._vault.save_asset_bytes(raw, mime=out_mime)
             return {
                 "ok": True,
                 "assetId": aid,
@@ -1435,8 +1555,8 @@ class RunNoteApi:
                 "docKind": classify_doc_kind(out_name, saved_mime),
                 "sizeBytes": len(raw),
             }
-
-        return self._safe_call(_run)
+        except Exception as exc:
+            return self._map_exception(exc)
 
     def office_export_asset(self, asset_id: str, file_name: str = "") -> dict[str, Any]:
         from .office_codec import normalize_doc_mime_and_ext
@@ -1450,12 +1570,19 @@ class RunNoteApi:
                 return _err(str(exc) or "读取文档失败", code="ASSET_ERROR")
 
         _, ext = normalize_doc_mime_and_ext(file_name, stored_mime)
-        safe_name = os.path.basename((file_name or "").strip()) or f"文档{ext}"
-        chosen = self._pick_save_path(safe_name, ("所有文件 (*.*)",))
+        clean_in = unicodedata.normalize("NFC", os.path.basename((file_name or "").strip()))
+        safe_name = clean_in or f"文档{ext}"
+        if ext and not Path(safe_name).suffix:
+            safe_name += ext
+        ftypes = (f"文档 (*{Path(safe_name).suffix.lower()})", "所有文件 (*.*)") if Path(safe_name).suffix else ("所有文件 (*.*)",)
+        chosen = self._pick_save_path(safe_name, ftypes)
         if not chosen:
             return _err("已取消", code="CANCELLED", cancelled=True)
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
         try:
-            Path(chosen).write_bytes(raw)
+            atomic_write_bytes(Path(chosen), raw)
             return {"ok": True, "path": chosen}
         except OSError as exc:
             return _err(str(exc) or "导出失败", code="IO_ERROR")
@@ -1463,16 +1590,29 @@ class RunNoteApi:
     def office_open_external(self, asset_id: str, file_name: str = "") -> dict[str, Any]:
         from .office_codec import normalize_doc_mime_and_ext
 
-        def _run():
-            raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
+        try:
+            with self._lock:
+                raw, stored_mime = self._vault.get_asset_bytes(str(asset_id or "").strip().lower())
             _, ext = normalize_doc_mime_and_ext(file_name, stored_mime)
-            raw_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", os.path.basename((file_name or "").strip())) or f"文档{ext}"
-            if not Path(raw_base).suffix and ext:
-                raw_base += ext
-            tmp_dir = Path(tempfile.gettempdir()) / "runnote_doc_open"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            out_path = tmp_dir / f"{str(asset_id)[:8]}_{raw_base}"
-            out_path.write_bytes(raw)
+            clean_in = unicodedata.normalize("NFC", os.path.basename((file_name or "").strip()))
+            raw_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clean_in).rstrip(". ")
+            safe_name = raw_base or f"文档{ext}"
+            if not Path(safe_name).suffix and ext:
+                safe_name += ext
+            if Path(safe_name).suffix.lower() not in SAFE_EXTERNAL_DOC_EXTS:
+                raise ValueError("不支持外部打开该格式")
+
+            stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_doc_{os.getpid()}_"))
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    os.chmod(stage_dir, 0o700)
+            with self._lock:
+                if not self._vault.is_unlocked:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    raise VaultLockedError("尚未解锁")
+                self._staged_doc_dirs.add(stage_dir)
+            out_path = stage_dir / safe_name
+            atomic_write_bytes(out_path, raw, mode=0o600)
             if sys.platform == "win32":
                 os.startfile(str(out_path))
             elif sys.platform == "darwin":
@@ -1480,5 +1620,5 @@ class RunNoteApi:
             else:
                 subprocess.Popen(["xdg-open", str(out_path)])
             return {"ok": True, "path": str(out_path)}
-
-        return self._safe_call(_run)
+        except Exception as exc:
+            return self._map_exception(exc)

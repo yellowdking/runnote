@@ -219,7 +219,13 @@ class VoiceClient:
         api_key: str = "",
         client_name: str = _CLIENT_ID,
     ) -> None:
-        ep = parse_voice_endpoint(f"{scheme}://{host}" if "://" not in host and host else host, port)
+        raw_h = (host or "").strip()
+        if "://" in raw_h or not raw_h:
+            ep = parse_voice_endpoint(raw_h, port)
+        else:
+            fmt_h = f"[{raw_h}]" if (":" in raw_h and not raw_h.startswith("[")) else raw_h
+            clean_sch = "https" if str(scheme or "").strip().lower() == "https" else "http"
+            ep = parse_voice_endpoint(f"{clean_sch}://{fmt_h}", port)
         self.host = ep.host
         self.port = ep.port
         self.scheme = ep.scheme
@@ -247,7 +253,7 @@ class VoiceClient:
         timeout: float = 30.0,
     ) -> tuple[int, dict[str, str], bytes]:
         conn_cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(self.host, self.port, timeout=timeout)
+        conn = conn_cls(self.host.strip("[]"), self.port, timeout=timeout)
         try:
             req_headers = {"User-Agent": "RunNote/3.2", **(headers or {})}
             conn.request(method.upper(), path, body=body, headers=req_headers)
@@ -392,7 +398,7 @@ def _get_cached_client(host: str, port: int, scheme: str = "http") -> VoiceClien
         return c
 
 
-def _resolve_target(host: str = "", port: int | str = 0, mode: str = "") -> ParsedVoiceEndpoint:
+def _resolve_target(host: str = "", port: int | str = 0, mode: str = "", scheme: str = "") -> ParsedVoiceEndpoint:
     eff_mode = (mode or "").strip().lower()
     if eff_mode == "builtin" or (not eff_mode and not str(host or "").strip()):
         b_host, b_port = _unseal_builtin_voice_endpoint()
@@ -402,12 +408,22 @@ def _resolve_target(host: str = "", port: int | str = 0, mode: str = "") -> Pars
     clean_host = str(host or "").strip()
     if not clean_host:
         raise VoiceClientError("未配置服务地址", code="NOT_CONFIGURED")
-    return parse_voice_endpoint(clean_host, port or DEFAULT_VOICE_PORT)
+    if "://" not in clean_host and str(scheme or "").strip().lower() == "https":
+        fmt_h = f"[{clean_host}]" if (":" in clean_host and not clean_host.startswith("[")) else clean_host
+        clean_host = f"https://{fmt_h}"
+    return parse_voice_endpoint(clean_host, port)
 
 
-def voice_ping(host: str = "", port: int | str = 0, *, mode: str = "", timeout: float = 8.0) -> dict[str, Any]:
+def voice_ping(
+    host: str = "",
+    port: int | str = 0,
+    *,
+    mode: str = "",
+    scheme: str = "",
+    timeout: float = 8.0,
+) -> dict[str, Any]:
     try:
-        ep = _resolve_target(host, port, mode)
+        ep = _resolve_target(host, port, mode, scheme)
         client = _get_cached_client(ep.host, ep.port, ep.scheme)
         t0 = time.perf_counter()
         caps = client.request_json("GET", "/v1/capabilities", b"", content_type="application/json", timeout=timeout)
@@ -427,6 +443,7 @@ def voice_transcribe_bytes(
     host: str = "",
     port: int | str = 0,
     mode: str = "",
+    scheme: str = "",
     lang: str = "zh",
     timeout: float = 180.0,
 ) -> dict[str, Any]:
@@ -435,7 +452,7 @@ def voice_transcribe_bytes(
     if len(audio_bytes) > MAX_VOICE_SEGMENT_BYTES:
         return {"ok": False, "code": "PAYLOAD_TOO_LARGE", "error": "音频单段体积过大"}
     try:
-        ep = _resolve_target(host, port, mode)
+        ep = _resolve_target(host, port, mode, scheme)
         client = _get_cached_client(ep.host, ep.port, ep.scheme)
         q = urllib.parse.urlencode({"lang": (lang or "zh").strip() or "zh"})
         res = client.request_json(
@@ -479,6 +496,7 @@ def voice_translate_text(
     host: str = "",
     port: int | str = 0,
     mode: str = "",
+    scheme: str = "",
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     clean_text = (text or "").strip()
@@ -490,7 +508,7 @@ def voice_translate_text(
     if len(clean_text) > 24000:
         clean_text = clean_text[:24000]
     try:
-        ep = _resolve_target(host, port, mode)
+        ep = _resolve_target(host, port, mode, scheme)
         client = _get_cached_client(ep.host, ep.port, ep.scheme)
         payload = json.dumps(
             {"text": clean_text, "target_lang": tgt, "source_lang": (source_lang or "auto").strip().lower()},
@@ -582,7 +600,7 @@ def extract_text_voice_clips_search(content: dict[str, Any]) -> tuple[list[str],
         if not isinstance(clip, dict):
             continue
         valid_count += 1
-        for k in ("title", "transcript"):
+        for k in ("title", "transcript", "summaryNote"):
             val = str(clip.get(k) or "").strip()
             if val:
                 parts.append(val)
@@ -601,6 +619,8 @@ def get_voice_public_config(raw_voice: dict[str, Any] | None) -> dict[str, Any]:
     if host and is_builtin_voice_host(host):
         host = ""
     port = int(vcfg.get("port") or DEFAULT_VOICE_PORT)
+    raw_scheme = str(vcfg.get("scheme") or "http").strip().lower()
+    scheme = "https" if raw_scheme == "https" else "http"
     raw_mode = str(vcfg.get("mode") or "").strip().lower()
     mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
     has_builtin = has_builtin_voice()
@@ -612,6 +632,7 @@ def get_voice_public_config(raw_voice: dict[str, Any] | None) -> dict[str, Any]:
         status_text = "自定义中继" if host else "未配置自定义中继"
     return {
         "mode": mode,
+        "scheme": scheme,
         "hasBuiltinVoice": has_builtin,
         "host": host,
         "port": port,
@@ -623,17 +644,20 @@ def get_voice_public_config(raw_voice: dict[str, Any] | None) -> dict[str, Any]:
 def normalize_voice_config_for_save(
     cur_voice: dict[str, Any] | None,
     host: str = "",
-    port: int | str | None = DEFAULT_VOICE_PORT,
+    port: int | str | None = None,
     mode: str = "",
+    scheme: str = "",
 ) -> dict[str, Any]:
     cur = cur_voice if isinstance(cur_voice, dict) else {}
     cur_host = str(cur.get("host") or "").strip()
     if cur_host and is_builtin_voice_host(cur_host):
         cur_host = ""
     cur_port = int(cur.get("port") or DEFAULT_VOICE_PORT)
+    cur_scheme = "https" if str(cur.get("scheme") or "").strip().lower() == "https" else "http"
 
     raw_host = str(host or "").strip()
     raw_mode = str(mode or "").strip().lower()
+    req_scheme = str(scheme or "").strip().lower()
     if raw_mode == "":
         eff_mode = "custom" if raw_host else "builtin"
     elif raw_mode in ("builtin", "custom"):
@@ -644,30 +668,48 @@ def normalize_voice_config_for_save(
     if eff_mode == "builtin":
         if raw_host:
             try:
-                ep = parse_voice_endpoint(raw_host, port)
-                saved_host = "" if is_builtin_voice_host(ep.host) else ep.host
-                saved_port = ep.port
+                ep_in = raw_host
+                if "://" not in ep_in and req_scheme == "https":
+                    fmt_h = f"[{ep_in}]" if (":" in ep_in and not ep_in.startswith("[")) else ep_in
+                    ep_in = f"https://{fmt_h}"
+                ep = parse_voice_endpoint(ep_in, port)
+                if is_builtin_voice_host(ep.host):
+                    saved_host, saved_port, saved_scheme = "", ep.port, "http"
+                else:
+                    saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
             except ValueError:
-                saved_host, saved_port = cur_host, cur_port
+                saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
         else:
             saved_host = cur_host if raw_mode == "builtin" else ""
-            try:
-                saved_port = parse_voice_endpoint("", port).port
-            except ValueError:
+            saved_scheme = cur_scheme if raw_mode == "builtin" else "http"
+            if port in (None, "", 0, "0") and raw_mode == "builtin":
                 saved_port = cur_port
+            else:
+                try:
+                    saved_port = parse_voice_endpoint("", port).port
+                except ValueError:
+                    saved_port = cur_port
     else:
         if not raw_host:
             raise ValueError("请输入服务地址")
-        ep = parse_voice_endpoint(raw_host, port)
+        ep_in = raw_host
+        if "://" not in ep_in:
+            inferred_sch = req_scheme if req_scheme in ("http", "https") else (cur_scheme if raw_host == cur_host else "http")
+            if inferred_sch == "https":
+                fmt_h = f"[{ep_in}]" if (":" in ep_in and not ep_in.startswith("[")) else ep_in
+                ep_in = f"https://{fmt_h}"
+        ep = parse_voice_endpoint(ep_in, port)
         if is_builtin_voice_host(ep.host):
             saved_host = ""
             saved_port = ep.port
+            saved_scheme = "http"
             eff_mode = "builtin"
         else:
             saved_host = ep.host
             saved_port = ep.port
+            saved_scheme = ep.scheme
 
-    return {"mode": eff_mode, "host": saved_host, "port": int(saved_port)}
+    return {"mode": eff_mode, "scheme": saved_scheme, "host": saved_host, "port": int(saved_port)}
 
 
 def enable_windows_webview2_microphone(window: Any) -> None:
