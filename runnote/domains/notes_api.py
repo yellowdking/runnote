@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
+import re
 import sys
 import threading
 from pathlib import Path
@@ -13,8 +14,10 @@ from ..crypto import atomic_write_bytes
 from ..mac_window import apply_macos_window_theme, call_on_main_thread, clamp_macos_window_size
 from ..templates import get_template_list
 from ..vault import VaultLockedError
+from ..vault_codec import extract_search_and_excerpt, html_to_markdown
 from ..win_dwm import apply_window_theme, get_webview_hwnd
 from .diag import _err, diag_logger
+from .note_lock_api import build_locked_note_payload
 
 
 class NotesApiMixin:
@@ -163,7 +166,14 @@ class NotesApiMixin:
         return self._safe_call(lambda: {"ok": True, "notes": self._vault.list_notes(filters)})
 
     def get_note(self, note_id: str) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "note": self._vault.get_note(note_id)})
+        def _run() -> dict[str, Any]:
+            nid = str(note_id or "").strip()
+            if self._vault.is_note_locked_effective(nid):
+                summary = self._vault.get_note_summary(nid)
+                return {"ok": True, "locked": True, "note": build_locked_note_payload(nid, summary), "summary": summary}
+            return {"ok": True, "locked": False, "note": self._vault.get_note(nid)}
+
+        return self._safe_call(_run)
 
     def create_note(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         def _run():
@@ -207,7 +217,23 @@ class NotesApiMixin:
 
     def save_note(self, note: dict[str, Any]) -> dict[str, Any]:
         def _run():
+            nid = str((note or {}).get("id") or "").strip() if isinstance(note, dict) else ""
+            if nid and self._vault.is_note_locked_effective(nid):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
             updated_at, summary, sync_meta = self._vault.save_note_full(note)
+            self._schedule_autopush_if_needed(summary["id"], summary)
+            return {"ok": True, "updatedAt": updated_at, "summary": summary, "syncMeta": sync_meta}
+
+        return self._safe_call(_run)
+
+    def set_note_flags(self, note_id: str, pinned: bool | None = None, favorite: bool | None = None) -> dict[str, Any]:
+        def _run():
+            note = self._vault.get_note(str(note_id or "").strip())
+            if pinned is not None:
+                note["pinned"] = bool(pinned)
+            if favorite is not None:
+                note["favorite"] = bool(favorite)
+            updated_at, summary, sync_meta = self._vault.save_note_full(note, skip_auto_history=True)
             self._schedule_autopush_if_needed(summary["id"], summary)
             return {"ok": True, "updatedAt": updated_at, "summary": summary, "syncMeta": sync_meta}
 
@@ -241,10 +267,35 @@ class NotesApiMixin:
 
     def duplicate_note(self, note_id: str) -> dict[str, Any]:
         def _run():
+            if self._vault.is_note_locked_effective(str(note_id or "").strip()):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
             note, summary = self._vault.duplicate_note(note_id)
             return {"ok": True, "note": note, "summary": summary}
 
         return self._safe_call(_run)
+
+    def export_note_markdown(self, note_id: str) -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            nid = str(note_id or "").strip()
+            if self._vault.is_note_locked_effective(nid):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
+            try:
+                note = self._vault.get_note(nid)
+            except Exception as exc:
+                return self._map_exception(exc)
+        content = note.get("content") if isinstance(note.get("content"), dict) else {}
+        title = str(note.get("title") or "未命名笔记").strip() or "未命名笔记"
+        if note.get("type") == "text":
+            body_md = str(content.get("markdown") or "").strip() or html_to_markdown(str(content.get("html") or ""))
+        else:
+            body_md, _ = extract_search_and_excerpt(note)
+        md_text = f"# {title}\n\n{body_md}".strip() + "\n"
+        if self._window is None:
+            return {"ok": True, "markdown": md_text, "title": title}
+        safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title) or "润记导出"
+        return self.export_file(f"{safe_title}.md", md_text, False)
 
     def search_notes(self, query: str = "", scope: str = "all") -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, "results": self._vault.search_notes(query or "", scope=scope or "all")})
@@ -252,18 +303,30 @@ class NotesApiMixin:
     # ---- Version History ----
 
     def list_note_history(self, note_id: str) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "versions": self._vault.list_note_history(note_id)})
+        return self._safe_call(
+            lambda: _err("请先解锁该笔记", code="NOTE_LOCKED")
+            if self._vault.is_note_locked_effective(str(note_id or "").strip())
+            else {"ok": True, "versions": self._vault.list_note_history(note_id)}
+        )
 
     def get_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "version": self._vault.get_note_version(note_id, version_id)})
+        return self._safe_call(
+            lambda: _err("请先解锁该笔记", code="NOTE_LOCKED")
+            if self._vault.is_note_locked_effective(str(note_id or "").strip())
+            else {"ok": True, "version": self._vault.get_note_version(note_id, version_id)}
+        )
 
     def create_note_snapshot(self, note_id: str, label: str = "") -> dict[str, Any]:
         return self._safe_call(
-            lambda: {"ok": True, "version": self._vault.create_note_snapshot(note_id, label=label or "")}
+            lambda: _err("请先解锁该笔记", code="NOTE_LOCKED")
+            if self._vault.is_note_locked_effective(str(note_id or "").strip())
+            else {"ok": True, "version": self._vault.create_note_snapshot(note_id, label=label or "")}
         )
 
     def restore_note_version(self, note_id: str, version_id: str) -> dict[str, Any]:
         def _run():
+            if self._vault.is_note_locked_effective(str(note_id or "").strip()):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
             note, summary = self._vault.restore_note_version(note_id, version_id)
             self._schedule_autopush_if_needed(note_id, summary)
             return {"ok": True, "note": note, "summary": summary}
