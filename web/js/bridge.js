@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.4.4',
+        appVersion: '3.5.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -607,6 +607,15 @@ function browserFallback(method, ...args) {
       return { ok: true, autoPush: Boolean(args[1]) };
     case 'sync_check_inbox':
       return { ok: true, count: 0, items: [] };
+    case 'export_diagnostics': {
+      const report = {
+        schema: 'runnote.diag.v1',
+        appVersion: '3.5.0',
+        count: 0,
+        entries: [],
+      };
+      return { ok: true, report, json: JSON.stringify(report, null, 2) };
+    }
     default:
       return { ok: false, error: `预览模式暂不支持 ${method}` };
   }
@@ -681,6 +690,8 @@ export const api = {
   export_backup: () => callPy('export_backup'),
   restore_backup: () => callPy('restore_backup'),
   open_data_dir: () => callPy('open_data_dir'),
+  export_diagnostics: () => callPy('export_diagnostics'),
+  exportDiagnostics: () => callPy('export_diagnostics'),
   set_window_theme: (theme) => callPy('set_window_theme', theme),
 
   /* ---------- v2 历史版本 ---------- */
@@ -772,6 +783,11 @@ export const api = {
     callPy('office_save_edited', payload, fileName, mime),
   office_export_asset: (assetId, fileName = '') => callPy('office_export_asset', assetId, fileName),
   office_open_external: (assetId, fileName = '') => callPy('office_open_external', assetId, fileName),
+  insert_video_as_gif: (gifDataUrl, noteId = null) => callPy('insert_video_as_gif', gifDataUrl, noteId),
 };
+
+export function exportDiagnostics() {
+  return api.export_diagnostics();
+}
 
 export default api;

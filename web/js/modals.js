@@ -48,6 +48,7 @@ let updateInboxBadge = () => {};
 let refreshPairedDevicesCache = async () => {};
 let renderRelayDeployGuideHtml = () => '';
 let copyToClipboard = async () => false;
+let exportDiagnosticsReport = async () => {};
 let relayDeployCmd = '';
 
 export function bindModalsContext(ctx) {
@@ -79,6 +80,7 @@ export function bindModalsContext(ctx) {
   refreshPairedDevicesCache = ctx.refreshPairedDevicesCache;
   renderRelayDeployGuideHtml = ctx.renderRelayDeployGuideHtml;
   copyToClipboard = ctx.copyToClipboard;
+  if (ctx.exportDiagnosticsReport) exportDiagnosticsReport = ctx.exportDiagnosticsReport;
   relayDeployCmd = ctx.relayDeployCmd || '';
 }
 
@@ -410,8 +412,8 @@ export async function openEmbedPickerModal(onPick) {
         ${
           candidates.length
             ? candidates
-                .map(
-                  (c) => `
+              .map(
+                (c) => `
               <button class="search-result-item" data-pick="${escapeHtml(c.id)}">
                 <span class="note-type-dot type-${escapeHtml(c.type)}">${icons.modeIcon(c.type, 14)}</span>
                 <div style="flex:1;min-width:0;">
@@ -420,8 +422,8 @@ export async function openEmbedPickerModal(onPick) {
                 </div>
               </button>
             `
-                )
-                .join('')
+              )
+              .join('')
             : `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">暂无可插入的图示</div>`
         }
       </div>
@@ -524,6 +526,7 @@ export function openSettingsModal(focusPassword = false) {
             <button id="btn-export-bak" class="btn btn-soft btn-sm" type="button">导出备份</button>
             <button id="btn-restore-bak" class="btn btn-soft btn-sm" type="button">恢复备份</button>
             <button id="btn-open-datadir" class="btn btn-soft btn-sm" type="button">打开数据目录</button>
+            <button id="btn-export-diag" class="btn btn-soft btn-sm" type="button">导出诊断</button>
           </div>
         </div>
       </div>
@@ -703,6 +706,10 @@ export function openSettingsModal(focusPassword = false) {
   $('btn-open-datadir').addEventListener('click', async () => {
     const res = await api.open_data_dir();
     if (!res.ok) notify(res.error || '无法打开目录', 'error');
+  });
+
+  $('btn-export-diag')?.addEventListener('click', () => {
+    exportDiagnosticsReport();
   });
 
   $('set-close').addEventListener('click', closeModals);
