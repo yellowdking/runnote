@@ -23,6 +23,13 @@ body {
   transition: background var(--dur-mid) var(--ease-run), color var(--dur-mid) var(--ease-run);
 }
 
+html[data-platform="macos"],
+html[data-platform="macos"] body {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-sans);
+}
+
 .hidden {
   display: none !important;
 }
@@ -215,7 +222,7 @@ body {
 .auth-screen {
   position: fixed;
   inset: 0;
-  z-index: 200;
+  z-index: 5000;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1428,7 +1435,7 @@ body {
   top: 56px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 260;
+  z-index: 6000;
   display: flex;
   flex-direction: column;
   align-items: center;
