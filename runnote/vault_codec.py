@@ -606,6 +606,27 @@ def html_to_markdown(html_text: str) -> str:
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
+    def _todo_div_to_md(m: re.Match) -> str:
+        open_tag, inner = m.group(1), m.group(2)
+        chk = bool(
+            re.search(r'<input\b[^>]*\bchecked\b', inner, re.IGNORECASE)
+            or re.search(r'\bdata-checked=["\']true["\']', open_tag, re.IGNORECASE)
+        )
+        sp_m = re.search(r'<span\b[^>]*\btext-todo-text\b[^>]*>(.*?)</span>', inner, re.IGNORECASE | re.DOTALL)
+        txt = _inline_html_to_md(sp_m.group(1) if sp_m else inner)
+        due_m = re.search(r'\bdata-due=["\']([^"\']+)["\']', open_tag, re.IGNORECASE)
+        if due_m and not re.search(r"@\d{4}-\d{2}-\d{2}", txt):
+            due_v = html.unescape(due_m.group(1)).strip()
+            if due_v:
+                txt = f"{txt} @{due_v}".strip()
+        return f"\n- [{'x' if chk else ' '}] {txt}\n"
+
+    s = re.sub(
+        r'(<div\b[^>]*(?:\bclass=["\'][^"\']*\b(?:text-todo-item|todo-line)\b[^"\']*["\']|\bdata-todo=["\'][^"\']+["\'])[^>]*>)(.*?)</div>',
+        _todo_div_to_md,
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     s = re.sub(
         r'<li[^>]*data-checked=["\']true["\'][^>]*>(.*?)</li>',
         lambda m: f"\n- [x] {_inline_html_to_md(m.group(1))}",

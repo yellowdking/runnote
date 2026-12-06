@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -44,6 +45,8 @@ NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+NIIF_INFO = 0x00000001
 
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x00000010
@@ -596,6 +599,7 @@ class RunNoteTray:
         auto_start: bool = True,
         *,
         on_session_lock: Callable[[], None] | None = None,
+        _notify_override: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._icon_path = Path(icon_path) if icon_path else None
         self._on_show = on_show
@@ -603,6 +607,7 @@ class RunNoteTray:
         self._on_lock = on_lock
         self._on_quit = on_quit
         self._on_session_lock = on_session_lock
+        self._notify_override = _notify_override
         self._hotkey = hotkey or "Ctrl+Alt+N"
 
         self._lock = threading.RLock()
@@ -1258,6 +1263,46 @@ class RunNoteTray:
                 return {"ok": False, "hotkey": self._hotkey, "error": "托盘未响应"}
             ev.wait(timeout=2.0)
             return dict(self._pending_hotkey_result)
+
+    def show_notification(self, title: str, message: str = "") -> bool:
+        """Display a native local tray / notification center banner without cloud push."""
+        clean_title = str(title or "润记").replace("\r", " ").replace("\n", " ").strip()[:63] or "润记"
+        clean_body = str(message or "").replace("\r", " ").replace("\n", " ").strip()[:255]
+        if self._notify_override is not None:
+            self._notify_override(clean_title, clean_body)
+            return True
+
+        if sys.platform == "win32":
+            hwnd = self._hwnd
+            if not hwnd or not self._tray_added:
+                return False
+            try:
+                nid = NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+                nid.hWnd = hwnd
+                nid.uID = 1
+                nid.uFlags = NIF_INFO
+                nid.szInfoTitle = clean_title
+                nid.szInfo = clean_body
+                nid.dwInfoFlags = NIIF_INFO
+                return bool(_shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+            except Exception:
+                return False
+
+        if sys.platform == "darwin":
+            esc_title = clean_title.replace("\\", "\\\\").replace('"', '\\"')
+            esc_body = clean_body.replace("\\", "\\\\").replace('"', '\\"')
+            try:
+                subprocess.Popen(
+                    ["osascript", "-e", f'display notification "{esc_body}" with title "{esc_title}"'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            except Exception:
+                return False
+
+        return False
 
     def stop(self) -> None:
         """Unregister hotkey, remove tray/menu bar item cleanly, and stop loop."""
