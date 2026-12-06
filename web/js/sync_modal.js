@@ -1,7 +1,7 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import { openQuickCaptureModal, openRelayInlineModal } from './modals.js';
-import { openCnRelayPasscodePrompt } from './ocr_settings.js';
+import { createSevenTapTracker, openCnRelayPasscodePrompt } from './core/relay-card.js';
 import {
   bindHistoryContext,
   openNewNotebookModal,
@@ -156,8 +156,7 @@ async function openSyncModal(initialTab = '') {
   };
   let pingText = '';
   let pingOk = null;
-  let builtinTapCount = 0;
-  let builtinLastTapAt = 0;
+  const builtinTapTracker = createSevenTapTracker(null, 2500);
   let devices = [];
   let inboxItems = [];
   let lastReceivedItems = [];
@@ -469,13 +468,9 @@ async function openSyncModal(initialTab = '') {
     });
 
     $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
-      const now = Date.now();
-      builtinTapCount = now - builtinLastTapAt <= 2500 ? builtinTapCount + 1 : 1;
-      builtinLastTapAt = now;
       relayChoice = 'builtin';
 
-      if (builtinTapCount >= 7) {
-        builtinTapCount = 0;
+      if (builtinTapTracker.tap()) {
         const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
         if (syncStatus.relayMode === 'builtin_cn') {
           const res = await api.sync_use_default_relay(label);
@@ -512,7 +507,7 @@ async function openSyncModal(initialTab = '') {
     });
 
     $('btn-relay-mode-custom')?.addEventListener('click', () => {
-      builtinTapCount = 0;
+      builtinTapTracker.reset();
       relayChoice = 'custom';
       renderSyncBody();
     });
