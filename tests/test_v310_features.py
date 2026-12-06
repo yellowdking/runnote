@@ -64,7 +64,7 @@ class TestV310Features(unittest.TestCase):
         # Ensure zero plaintext IP or passcode in Python, JS, & test source
         old_sync_host = ".".join(("43", "155", "231", "14"))
         for src_path in [
-            *(ROOT / "runnote").glob("*.py"),
+            *(ROOT / "runnote").rglob("*.py"),
             *(ROOT / "web").rglob("*.js"),
             *(ROOT / "tests").glob("*.py"),
         ]:
