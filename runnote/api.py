@@ -13,6 +13,7 @@ from .domains.ai_services_api import AiServicesApiMixin
 from .domains.diag import _decode_data_url, _err, diag_logger
 from .domains.links_api import LinksApiMixin
 from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixin
+from .domains.note_lock_api import NoteLockApiMixin
 from .domains.notes_api import NotesApiMixin
 from .domains.pdf_export_api import PdfExportApiMixin
 from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
@@ -32,6 +33,7 @@ __all__ = [
     "AUTOPUSH_DEBOUNCE_SEC",
     "DEFAULT_SYNC_LABEL",
     "LinksApiMixin",
+    "NoteLockApiMixin",
     "PdfExportApiMixin",
     "QuickCaptureApiMixin",
     "QuickCaptureWindowController",
@@ -49,6 +51,7 @@ __all__ = [
 
 class RunNoteApi(
     NotesApiMixin,
+    NoteLockApiMixin,
     LinksApiMixin,
     TodoApiMixin,
     QuickCaptureApiMixin,
@@ -66,6 +69,8 @@ class RunNoteApi(
         *,
         on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
         clipboard_provider_override: Callable[[], dict[str, Any]] | None = None,
+        biometric_verifier_override: Callable[..., bool] | None = None,
+        biometric_available_override: Callable[[], bool] | None = None,
     ):
         self._vault = vault
         self._lock = threading.RLock()
@@ -74,6 +79,10 @@ class RunNoteApi(
         self._on_tray_settings = on_tray_settings
         self._qc_controller: QuickCaptureWindowController | None = None
         self._clipboard_provider_override = clipboard_provider_override
+        self._biometric_verifier_override = biometric_verifier_override
+        self._biometric_available_override = biometric_available_override
+        self.biometric_verifier_override = biometric_verifier_override
+        self.biometric_available_override = biometric_available_override
         self._sync_engine: Any = None
         self._autopush_timers: dict[str, threading.Timer] = {}
         self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
