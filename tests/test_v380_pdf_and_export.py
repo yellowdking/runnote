@@ -314,8 +314,8 @@ class V380PdfAndExportTests(unittest.TestCase):
             self.assertTrue(self.api.export_note_pdf(n_other["id"])["ok"])
 
     def test_04_line_counts_pure_lf_and_minimalist_frontend_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "3.8.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "3.8.0")
+        self.assertEqual(runnote.__version__, "3.9.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "3.9.0")
         self.assertTrue(issubclass(RunNoteApi, PdfExportApiMixin))
 
         pdf_domain = REPO_ROOT / "runnote" / "domains" / "pdf_export_api.py"
