@@ -31,6 +31,7 @@ from .crypto import (
     encrypt_json,
     replace_with_win_retry,
 )
+from .domains.registry import note_type_registry
 from .sync_room_bridge import sanitize_text_note_embeds_and_body
 from .templates import DEFAULT_NOTEBOOKS
 
@@ -42,6 +43,7 @@ SORT_STEP = 1000.0
 SORT_REBALANCE_EPS = 1e-4
 
 VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology", "voice"}
+note_type_registry.bind_valid_types_set(VALID_NOTE_TYPES)
 TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
@@ -700,90 +702,7 @@ def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> Non
 
 
 def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
-    ntype = note.get("type", "text")
-    content = note.get("content") or {}
-    parts: list[str] = []
-    excerpt = ""
-
-    if ntype == "text":
-        sanitized = sanitize_text_note_embeds_and_body(content if isinstance(content, dict) else {}, markdown_to_html)
-        raw_plain = _strip_html(sanitized.get("html", "")) or str(sanitized.get("markdown") or "").strip()
-        plain = WS_RE.sub(" ", _MD_INLINE_ASSET_RE.sub(" ", raw_plain)).strip()
-        meta_parts: list[str] = []
-        diagrams = sanitized.get("embeds") or []
-        for emb in diagrams:
-            if isinstance(emb, dict) and emb.get("title"):
-                meta_parts.append(str(emb["title"]))
-        from .voice_client import extract_text_voice_clips_search
-
-        v_parts, v_cnt = extract_text_voice_clips_search(sanitized)
-        meta_parts.extend(v_parts)
-        doc_atts = [d for d in (sanitized.get("docAttachments") or []) if isinstance(d, dict)]
-        for d in doc_atts:
-            if d.get("fileName"):
-                meta_parts.append(str(d["fileName"]))
-        if plain:
-            parts.append(plain[:3000] if meta_parts else plain)
-        parts.extend(meta_parts)
-        combined_refs = f"{sanitized.get('html', '')}\n{sanitized.get('markdown', '')}"
-        img_assets = set(ASSET_HEX_RE.findall(combined_refs.lower()))
-        if plain:
-            excerpt = plain[:96]
-        elif doc_atts:
-            excerpt = f"[文档 · {len(doc_atts)}]"
-        elif v_cnt > 0:
-            excerpt = f"[语音 · {v_cnt}段]"
-        elif img_assets:
-            excerpt = f"[图片 · {len(img_assets)}张]"
-        elif diagrams:
-            excerpt = f"[关联图示 · {len(diagrams)}]"
-    elif ntype == "voice":
-        from .voice_client import extract_voice_search_and_excerpt
-
-        v_parts, excerpt = extract_voice_search_and_excerpt(content if isinstance(content, dict) else {})
-        parts.extend(v_parts)
-    elif ntype == "mindmap":
-        nodes = content.get("nodes") or {}
-        labels = [str(n.get("text", "")).strip() for n in nodes.values() if n.get("text")]
-        parts.extend(labels)
-        excerpt = " · ".join(labels[:5])[:96]
-    elif ntype == "topology":
-        groups = content.get("groups") or []
-        nodes = content.get("nodes") or []
-        links = content.get("links") or []
-        for g in groups:
-            for k in ("title", "subnet"):
-                if g.get(k):
-                    parts.append(str(g[k]))
-        device_names: list[str] = []
-        for n in nodes:
-            name = str(n.get("name", "")).strip()
-            if name:
-                device_names.append(name)
-            for k in ("name", "ip", "mac", "role", "notes", "deviceType"):
-                if n.get(k):
-                    parts.append(str(n[k]))
-        for lnk in links:
-            for k in ("label", "vlan", "bandwidth"):
-                if lnk.get(k):
-                    parts.append(str(lnk[k]))
-        excerpt = (
-            f"{len(nodes)} 台设备 · " + " / ".join(device_names[:4])
-            if nodes
-            else "空白网络拓扑"
-        )[:96]
-    elif ntype == "sketch":
-        shapes = content.get("shapes") or []
-        strokes = content.get("strokes") or []
-        texts = [str(s.get("text", "")).strip() for s in shapes if s.get("kind") == "text" and s.get("text")]
-        parts.extend(texts)
-        if texts:
-            excerpt = " · ".join(texts[:4])[:96]
-        else:
-            excerpt = f"{len(strokes)} 笔手绘 · {len(shapes)} 个图形" if (strokes or shapes) else "空白涂鸦画板"
-
-    search_text = WS_RE.sub(" ", " ".join(p for p in parts if p)).strip()[:4000]
-    return search_text, excerpt
+    return note_type_registry.extract_search_and_excerpt(note)
 
 
 def make_index_entry(
