@@ -412,8 +412,8 @@ export async function openEmbedPickerModal(onPick) {
         ${
           candidates.length
             ? candidates
-              .map(
-                (c) => `
+                .map(
+                  (c) => `
               <button class="search-result-item" data-pick="${escapeHtml(c.id)}">
                 <span class="note-type-dot type-${escapeHtml(c.type)}">${icons.modeIcon(c.type, 14)}</span>
                 <div style="flex:1;min-width:0;">
@@ -422,8 +422,8 @@ export async function openEmbedPickerModal(onPick) {
                 </div>
               </button>
             `
-              )
-              .join('')
+                )
+                .join('')
             : `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">暂无可插入的图示</div>`
         }
       </div>
