@@ -423,7 +423,12 @@ def voice_ping(
     scheme: str = "",
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode == "offline" and not str(host or "").strip():
+        from .domains.offline_ai import offline_voice_ping
+
+        return offline_voice_ping()
+    if clean_mode in ("", "builtin") and not str(host or "").strip():
         return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     try:
         ep = _resolve_target(host, port, mode, scheme)
@@ -450,7 +455,12 @@ def voice_transcribe_bytes(
     lang: str = "zh",
     timeout: float = 180.0,
 ) -> dict[str, Any]:
-    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode == "offline" and not str(host or "").strip():
+        from .domains.offline_ai import offline_transcribe_bytes
+
+        return offline_transcribe_bytes(audio_bytes, lang=lang)
+    if clean_mode in ("", "builtin") and not str(host or "").strip():
         return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     if not audio_bytes:
         return {"ok": False, "code": "BAD_REQUEST", "error": "音频内容为空"}
@@ -504,7 +514,12 @@ def voice_translate_text(
     scheme: str = "",
     timeout: float = 90.0,
 ) -> dict[str, Any]:
-    if (str(mode or "").strip().lower() in ("", "builtin")) and not str(host or "").strip():
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode == "offline" and not str(host or "").strip():
+        from .domains.offline_ai import offline_translate_text
+
+        return offline_translate_text(text, target_lang=target_lang, source_lang=source_lang)
+    if clean_mode in ("", "builtin") and not str(host or "").strip():
         return {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"}
     clean_text = (text or "").strip()
     if not clean_text:
@@ -629,9 +644,12 @@ def get_voice_public_config(raw_voice: dict[str, Any] | None) -> dict[str, Any]:
     raw_scheme = str(vcfg.get("scheme") or "http").strip().lower()
     scheme = "https" if raw_scheme == "https" else "http"
     raw_mode = str(vcfg.get("mode") or "").strip().lower()
-    mode = raw_mode if raw_mode in ("builtin", "builtin_cn", "custom") else ("custom" if host else "builtin")
+    mode = raw_mode if raw_mode in ("offline", "builtin", "builtin_cn", "custom") else ("custom" if host else "builtin")
     has_builtin = has_builtin_voice()
-    if mode == "builtin_cn":
+    if mode == "offline":
+        configured = True
+        status_text = "本地离线"
+    elif mode == "builtin_cn":
         configured = bool(has_builtin)
         status_text = "真·官方中继"
     elif mode == "builtin":
@@ -670,12 +688,12 @@ def normalize_voice_config_for_save(
     req_scheme = str(scheme or "").strip().lower()
     if raw_mode == "":
         eff_mode = "custom" if raw_host else "builtin"
-    elif raw_mode in ("builtin", "builtin_cn", "custom"):
+    elif raw_mode in ("offline", "builtin", "builtin_cn", "custom"):
         eff_mode = raw_mode
     else:
         raise ValueError("无效的中继模式")
 
-    if eff_mode in ("builtin", "builtin_cn"):
+    if eff_mode in ("offline", "builtin", "builtin_cn"):
         if raw_host:
             try:
                 ep_in = raw_host
@@ -690,7 +708,7 @@ def normalize_voice_config_for_save(
             except ValueError:
                 saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
         else:
-            keep_cur = raw_mode in ("builtin", "builtin_cn")
+            keep_cur = raw_mode in ("offline", "builtin", "builtin_cn")
             saved_host = cur_host if keep_cur else ""
             saved_scheme = cur_scheme if keep_cur else "http"
             if port in (None, "", 0, "0") and keep_cur:

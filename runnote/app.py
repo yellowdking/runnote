@@ -45,6 +45,7 @@ STALE_TEMP_PREFIXES: tuple[str, ...] = (
     "RunNote_burn_",
     "RunNote_pdf_",
     "RunNote_doc_",
+    "RunNote_ocr_",
 )
 WEBVIEW_LOCALIZATION: dict[str, str] = {
     "global.quitConfirmation": "确定要退出润记吗？",

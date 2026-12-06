@@ -75,6 +75,9 @@ class RunNoteApi(
         self._clear_auto_ocr_queue(stop_worker=True)
         self._pdf_sessions.close_all()
         self._cleanup_staged_doc_dirs()
+        from .domains.offline_ai import unload_offline_models
+
+        unload_offline_models()
         if self._sync_engine is not None:
             try:
                 self._sync_engine.close()
