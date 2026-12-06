@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .ai_services_api import AiServicesApiMixin
 from .diag import DiagLogger, VALID_DIAG_DOMAINS, diag_logger, sanitize_diag_text
+from .fts_search import FtsSearchIndex, VALID_SEARCH_SCOPES, tokenize_for_fts
 from .links_api import (
     LinksApiMixin,
     extract_diagram_nodes_map,
@@ -51,6 +52,7 @@ from .registry import (
     note_type_registry,
 )
 from .relay_gate import RELAY_MODES, RELAY_SERVICES, RelayGate
+from .snapshots_api import AUTO_SNAPSHOT_INTERVAL_SEC, MAX_LOCAL_SNAPSHOTS, SnapshotsApiMixin
 from .sync_lan_api import AUTOPUSH_DEBOUNCE_SEC, DEFAULT_SYNC_LABEL, SYNC_STATE_MAP, SyncLanApiMixin
 from .todo_api import (
     DEFAULT_TODO_NOTE_TITLE,
@@ -67,6 +69,7 @@ __all__ = [
     "A4_DPI",
     "A4_HEIGHT_PX",
     "A4_WIDTH_PX",
+    "AUTO_SNAPSHOT_INTERVAL_SEC",
     "AUTOPUSH_DEBOUNCE_SEC",
     "AiServicesApiMixin",
     "AttachmentBlockRegistry",
@@ -74,7 +77,9 @@ __all__ = [
     "DEFAULT_SYNC_LABEL",
     "DEFAULT_TODO_NOTE_TITLE",
     "DiagLogger",
+    "FtsSearchIndex",
     "LinksApiMixin",
+    "MAX_LOCAL_SNAPSHOTS",
     "MediaOfficeApiMixin",
     "NoteTypeDescriptor",
     "NoteTypeRegistry",
@@ -89,10 +94,12 @@ __all__ = [
     "RelayGate",
     "SAFE_EXTERNAL_DOC_EXTS",
     "SYNC_STATE_MAP",
+    "SnapshotsApiMixin",
     "SyncLanApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
     "VALID_DIAG_DOMAINS",
+    "VALID_SEARCH_SCOPES",
     "attachment_block_registry",
     "composite_strokes_on_image",
     "detect_script_lang",
@@ -118,5 +125,6 @@ __all__ = [
     "resolve_offline_models_dir",
     "sanitize_diag_text",
     "slice_long_image_to_a4_pages",
+    "tokenize_for_fts",
     "unload_offline_models",
 ]
