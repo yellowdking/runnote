@@ -1201,6 +1201,16 @@ class SyncEngine:
         with self._lock:
             return any(s.finished_at == 0.0 and s.state not in terminal for s in self._sessions.values())
 
+    def _get_peer_known_assets(self, dev_id: str) -> set[str]:
+        from .domains.incremental_sync import get_peer_known_assets_on_engine
+
+        return get_peer_known_assets_on_engine(self, dev_id)
+
+    def _record_peer_known_assets(self, dev_id: str, asset_ids: list[str] | set[str]) -> None:
+        from .domains.incremental_sync import record_peer_known_assets_on_engine
+
+        record_peer_known_assets_on_engine(self, dev_id, asset_ids)
+
     def _record_peer_activity(
         self,
         dev_id: str,
@@ -1362,9 +1372,19 @@ class SyncEngine:
                 meta = self._read_sync_meta(cfg_dir)
                 tx_map = dict(meta.get("deviceLastTransferAt") or {})
                 lbl_map = dict(meta.get("deviceLabelUpdatedAt") or {})
+                known_map = dict(meta.get("peerKnownAssets") or {})
                 tx_map.pop(dev_id, None)
                 lbl_map.pop(dev_id, None)
-                self._write_sync_meta(cfg_dir, {"deviceLastTransferAt": tx_map, "deviceLabelUpdatedAt": lbl_map})
+                known_map.pop(dev_id, None)
+                known_map.pop(dev_id.lower(), None)
+                self._write_sync_meta(
+                    cfg_dir,
+                    {
+                        "deviceLastTransferAt": tx_map,
+                        "deviceLabelUpdatedAt": lbl_map,
+                        "peerKnownAssets": known_map,
+                    },
+                )
             if hasattr(self._vault, "clear_peer_autopush"):
                 with contextlib.suppress(Exception):
                     self._vault.clear_peer_autopush(dev_id)
@@ -1380,7 +1400,13 @@ class SyncEngine:
     def _collect_note_asset_ids(self, note: dict[str, Any]) -> list[str]:
         return collect_note_asset_ids(note)
 
-    def _stage_note_for_send(self, note_id: str) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
+    def _stage_note_for_send(
+        self,
+        note_id: str,
+        peer_device_id: str = "",
+        *,
+        force_full: bool = False,
+    ) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
         """Decrypt note + referenced assets into a private temp dir for `synctool send` (runnote.note.v2)."""
         from .vault_codec import stage_parcel_files_for_send
 
@@ -1390,6 +1416,15 @@ class SyncEngine:
             ks = self._read_keystore_dict(self._ephemeral_dir)
             meta = self._read_sync_meta(self._ephemeral_dir)
             origin_device_id = str(meta.get("deviceId") or ks.get("device_id") or "")
+        known_ids: set[str] | None = None
+        clean_peer = (peer_device_id or "").strip()
+        if clean_peer and not force_full:
+            vault_known = (
+                self._vault.get_peer_synced_asset_ids(note_id, clean_peer)
+                if hasattr(self._vault, "get_peer_synced_asset_ids")
+                else set()
+            )
+            known_ids = set(vault_known) | self._get_peer_known_assets(clean_peer)
         return stage_parcel_files_for_send(
             self._vault,
             note_id,
@@ -1397,17 +1432,29 @@ class SyncEngine:
             mime_to_ext=_MIME_TO_EXT,
             origin_device_id=origin_device_id,
             origin_platform="macos" if sys.platform == "darwin" else "windows",
+            known_asset_ids=known_ids,
         )
 
     def _import_pulled_parcel(self, manifest: Any, files: list[str]) -> list[dict[str, Any]]:
         from .vault_codec import import_pulled_parcel_into_vault
 
-        return import_pulled_parcel_into_vault(
+        items = import_pulled_parcel_into_vault(
             self._vault,
             manifest,
             files,
             ext_to_mime=_EXT_TO_MIME,
         )
+        if items and isinstance(manifest, dict):
+            sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
+            inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
+            sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
+            if sender_id and not sender_id.startswith("peer:"):
+                present: list[str] = []
+                for it in items:
+                    present.extend(it.get("presentAssetIds") or [])
+                if present:
+                    self._record_peer_known_assets(sender_id, present)
+        return items
 
     # ---- Send, Share & Receive ----
 
@@ -1428,79 +1475,19 @@ class SyncEngine:
         *,
         peer_label: str = "",
         peer_platform: str = "",
+        force_full: bool = False,
     ) -> dict[str, Any]:
-        dev_id = (device_id or "").strip()
-        if not dev_id:
-            return {"ok": False, "error": "请选择目标设备"}
-        if not note_id:
-            return {"ok": False, "error": "请选择要发送的笔记"}
-        if self.bin_path is None:
-            return {"ok": False, "error": "未检测到同步组件"}
+        from .domains.incremental_sync import send_note_on_engine
 
-        stage_dir: Path | None = None
-        try:
-            init_res = self._ensure_relay_initialized()
-            if not init_res.get("ok"):
-                return init_res
-            stage_dir, meta_file, file_specs, inline_meta = self._stage_note_for_send(note_id)
-            args = [
-                "send",
-                "--to",
-                dev_id,
-                "--schema",
-                SYNCTOOL_SCHEMA,
-                "--inline-json",
-                str(meta_file),
-            ]
-            for fpath, role in file_specs:
-                args.extend(["--file", f"{fpath}:{role}"])
-
-            rc, _, data, err_obj = self._run_cli(args, timeout=120.0)
-            if rc != 0 or err_obj is not None or not isinstance(data, dict):
-                return {"ok": False, "error": _map_sync_error(err_obj, "发送笔记失败")}
-            self._record_peer_activity(dev_id, transfer_ts=int(time.time()))
-            self._persist_state()
-
-            ks_label, ks_platform = self._lookup_device_meta(dev_id)
-            eff_label = peer_label or ks_label or "已配对设备"
-            eff_platform = peer_platform or ks_platform
-            summary = None
-            if hasattr(self._vault, "record_note_synced"):
-                try:
-                    summary = self._vault.record_note_synced(
-                        note_id,
-                        dev_id,
-                        eff_label,
-                        eff_platform,
-                        synced_hash=inline_meta.get("localContentHash") or inline_meta.get("contentHash"),
-                        peer_last_hash=inline_meta.get("contentHash"),
-                        synced_rev=inline_meta.get("rev"),
-                        local_device_id=inline_meta.get("originDeviceId") or "",
-                    )
-                except Exception:
-                    summary = None
-
-            out: dict[str, Any] = {
-                "ok": True,
-                "msgId": str(data.get("msg_id") or ""),
-                "itemId": str(data.get("item_id") or ""),
-                "mode": str(data.get("mode") or ""),
-                "totalBytes": int(data.get("total_bytes") or 0),
-                "peerLabel": eff_label,
-            }
-            if summary is not None:
-                out["summary"] = summary
-            return out
-        except FileNotFoundError:
-            return {"ok": False, "error": "找不到该笔记"}
-        except PermissionError as exc:
-            return {"ok": False, "error": str(exc)}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "发送超时，请重试"}
-        except Exception:
-            return {"ok": False, "error": "发送笔记失败"}
-        finally:
-            _secure_delete_dir(stage_dir)
+        return send_note_on_engine(
+            self,
+            device_id,
+            note_id,
+            peer_label=peer_label,
+            peer_platform=peer_platform,
+            force_full=force_full,
+            schema=SYNCTOOL_SCHEMA,
+        )
 
     def share_note(self, note_id: str, device_id: str = "", mode: str = "qr") -> dict[str, Any]:
         return share_note_on_engine(self, note_id, device_id=device_id, mode=mode)
