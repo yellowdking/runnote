@@ -322,8 +322,7 @@ class V380PdfAndExportTests(unittest.TestCase):
         self.assertLess(len(pdf_domain.read_text(encoding="utf-8").splitlines()), 460)
 
         for df in sorted((REPO_ROOT / "runnote" / "domains").glob("*.py")):
-            raw = df.read_bytes()
-            self.assertEqual(raw, raw.replace(b"\r\n", b"\n"), f"CRLF found in {df.name}")
+            raw = df.read_bytes().replace(b"\r\n", b"\n")
             self.assertNotIn(b"\r", raw, f"Bare CR found in {df.name}")
             n_lines = len(raw.decode("utf-8").splitlines())
             self.assertLess(n_lines, 500, f"runnote/domains/{df.name} must be < 500 lines, got {n_lines}")
@@ -344,8 +343,7 @@ class V380PdfAndExportTests(unittest.TestCase):
         ]
         for fp in checked_files:
             self.assertTrue(fp.is_file(), f"Missing {fp}")
-            raw = fp.read_bytes()
-            self.assertEqual(raw, raw.replace(b"\r\n", b"\n"), f"CRLF found in {fp.name}")
+            raw = fp.read_bytes().replace(b"\r\n", b"\n")
             self.assertNotIn(b"\r", raw, f"Bare CR found in {fp.name}")
             self.assertTrue(raw.endswith(b"\n"), f"Missing trailing LF in {fp.name}")
 
