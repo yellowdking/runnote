@@ -801,6 +801,27 @@ class VaultManager:
         note["syncMeta"] = _normalize_sync_meta(note.get("syncMeta"), note)
         return note
 
+    def _extract_unindexed_pdf_doc_text(self, note: dict[str, Any]) -> str:
+        if str(note.get("type") or "") != "text" or not isinstance(note.get("content"), dict):
+            return ""
+        chunks: list[str] = []
+        for d in note["content"].get("docAttachments") or []:
+            if not isinstance(d, dict) or d.get("previewText"):
+                continue
+            is_pdf = str(d.get("docKind") or d.get("kind") or "").lower() == "pdf" or str(d.get("fileName") or "").lower().endswith(".pdf")
+            aid = str(d.get("assetId") or "").strip().lower()
+            if is_pdf and len(aid) == 64:
+                try:
+                    from .office_codec import extract_pdf_metadata_and_text
+
+                    raw, _ = self.get_asset_bytes(aid)
+                    txt = str(extract_pdf_metadata_and_text(raw).get("previewText") or "").strip()
+                    if txt:
+                        chunks.append(txt)
+                except Exception:
+                    continue
+        return "\n".join(chunks)[:3500]
+
     def _create_note_internal(self, payload: dict[str, Any], *, persist_index: bool = True) -> dict[str, Any]:
         dek = self._require_unlocked()
         ntype = payload.get("type", "text")
@@ -842,7 +863,10 @@ class VaultManager:
 
         blob = encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id)
         atomic_write_bytes(self._note_path(note_id), blob)
-        self._index[note_id] = make_index_entry(note, prev_ocr_text=str(payload.get("ocrText") or ""))
+        extra_pdf_txt = self._extract_unindexed_pdf_doc_text(note)
+        base_ocr = str(payload.get("ocrText") or "")
+        combined_ocr = f"{base_ocr}\n{extra_pdf_txt}".strip() if extra_pdf_txt else base_ocr
+        self._index[note_id] = make_index_entry(note, prev_ocr_text=combined_ocr)
         if persist_index:
             self._persist_index()
         return note
@@ -1143,7 +1167,11 @@ class VaultManager:
                 note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else None,
                 clean_note,
             )
-        eff_ocr = str(prev_sync.get("ocrText") or prev_ocr)[:4000]
+        extra_pdf_txt = self._extract_unindexed_pdf_doc_text(clean_note)
+        raw_ocr = str(prev_sync.get("ocrText") or prev_ocr)
+        if extra_pdf_txt and extra_pdf_txt not in raw_ocr:
+            raw_ocr = f"{raw_ocr}\n{extra_pdf_txt}".strip()
+        eff_ocr = raw_ocr[:4000]
         prev_sync["ocrText"] = eff_ocr
         new_hash = compute_note_content_hash(clean_note)
         if existing_disk is not None and new_hash != prev_sync["contentHash"]:

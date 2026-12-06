@@ -198,11 +198,14 @@ note_type_registry = NoteTypeRegistry()
 
 def _register_builtin_blocks() -> None:
     def _doc_search(content: dict[str, Any], _h: str, _m: str) -> list[str]:
-        return [
-            str(d["fileName"])
-            for d in (content.get("docAttachments") or [])
-            if isinstance(d, dict) and d.get("fileName")
-        ]
+        parts: list[str] = []
+        for d in content.get("docAttachments") or []:
+            if isinstance(d, dict):
+                if d.get("fileName"):
+                    parts.append(str(d["fileName"]))
+                if d.get("previewText"):
+                    parts.append(str(d["previewText"]))
+        return parts
 
     def _doc_assets(content: dict[str, Any], _h: str, _m: str) -> list[str]:
         return [

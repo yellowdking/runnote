@@ -13,6 +13,7 @@ from .domains.ai_services_api import AiServicesApiMixin
 from .domains.diag import _decode_data_url, _err, diag_logger
 from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixin
 from .domains.notes_api import NotesApiMixin
+from .domains.pdf_export_api import PdfExportApiMixin
 from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
 from .domains.sync_lan_api import (
     AUTOPUSH_DEBOUNCE_SEC,
@@ -27,6 +28,7 @@ from .vault import VaultLockedError, VaultManager
 __all__ = [
     "AUTOPUSH_DEBOUNCE_SEC",
     "DEFAULT_SYNC_LABEL",
+    "PdfExportApiMixin",
     "QuickCaptureApiMixin",
     "QuickCaptureWindowController",
     "RunNoteApi",
@@ -42,6 +44,7 @@ class RunNoteApi(
     NotesApiMixin,
     QuickCaptureApiMixin,
     MediaOfficeApiMixin,
+    PdfExportApiMixin,
     AiServicesApiMixin,
     SyncLanApiMixin,
 ):

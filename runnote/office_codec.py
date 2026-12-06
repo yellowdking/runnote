@@ -956,6 +956,46 @@ def build_pptx_bytes(slides: list[dict[str, Any]]) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# PDF Metadata & Embedded Text Extractor
+# ---------------------------------------------------------------------------
+
+def extract_pdf_metadata_and_text(raw_bytes: bytes, max_chars: int = 12000) -> dict[str, Any]:
+    if not raw_bytes or not bytes(raw_bytes[:5]).startswith(b"%PDF-"):
+        raise ValueError("无效的 PDF 文件")
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(raw_bytes)
+    try:
+        page_count = len(doc)
+        if page_count <= 0:
+            raise ValueError("PDF 无有效页面")
+        chunks: list[str] = []
+        used = 0
+        for idx in range(page_count):
+            if used >= max_chars:
+                break
+            page = doc[idx]
+            try:
+                tp = page.get_textpage()
+                try:
+                    txt = (tp.get_text_bounded() or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+                finally:
+                    tp.close()
+            finally:
+                page.close()
+            if txt:
+                part = txt[: max_chars - used]
+                chunks.append(part)
+                used += len(part)
+        return {
+            "pageCount": page_count,
+            "previewText": "\n\n".join(chunks).strip(),
+        }
+    finally:
+        doc.close()
+
+
+# ---------------------------------------------------------------------------
 # Unified Dispatchers
 # ---------------------------------------------------------------------------
 
@@ -991,10 +1031,14 @@ def parse_office_bytes(raw_bytes: bytes, file_name: str = "", mime: str = "") ->
             "editableText": txt,
         }
     elif kind == "pdf":
+        pdf_meta = extract_pdf_metadata_and_text(raw_bytes)
         res = {
             "docKind": "pdf",
+            "kind": "pdf",
             "format": "pdf",
             "editable": False,
+            "pageCount": pdf_meta["pageCount"],
+            "previewText": pdf_meta["previewText"],
         }
     else:
         res = {
@@ -1007,6 +1051,7 @@ def parse_office_bytes(raw_bytes: bytes, file_name: str = "", mime: str = "") ->
     res["fileName"] = os.path.basename(file_name or f"文档{ext}")
     res["mime"] = norm_mime
     res["sizeBytes"] = len(raw_bytes)
+    res["fileSize"] = len(raw_bytes)
     return res
 
 
