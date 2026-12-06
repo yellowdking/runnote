@@ -27,6 +27,11 @@ import {
   serializeTableToMarkdown,
   tryParseGfmTableAt,
 } from './text/table-tools.js';
+import {
+  bindWikiLinksController,
+  buildWikiLinkAnchorHtml,
+  parseWikiLinkInner,
+} from './text/wikilinks.js';
 
 export { lockPreviewStageReadOnly, mountPreviewInkController };
 import {
@@ -95,16 +100,22 @@ function markdownToHtml(md = '') {
   };
 
   const inlineFormat = (text) => {
-    const codes = [];
-    let s = escapeHtml(text).replace(/`([^`]+)`/g, (_, c) => {
-      const tok = `\x00RNCODE_${codes.length}\x00`;
-      codes.push(`<code>${c}</code>`);
+    const stashed = [];
+    const stash = (frag) => {
+      const tok = `\x00RNINL_${stashed.length}\x00`;
+      stashed.push(frag);
       return tok;
+    };
+    let work = String(text || '').replace(/`([^`]+)`/g, (_, c) => stash(`<code>${escapeHtml(c)}</code>`));
+    work = work.replace(/\[\[([^\[\]\r\n]+?)\]\]/g, (full, inner) => {
+      const { noteId, noteTitle } = parseWikiLinkInner(inner);
+      return noteTitle ? stash(buildWikiLinkAnchorHtml(noteId, noteTitle)) : escapeHtml(full);
     });
+    let s = escapeHtml(work);
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
     s = s.replace(/==([^=]+)==/g, '<mark>$1</mark>');
-    return s.replace(/\x00RNCODE_(\d+)\x00/g, (_, i) => codes[Number(i)] || '');
+    return s.replace(/\x00RNINL_(\d+)\x00/g, (_, i) => stashed[Number(i)] || '');
   };
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -227,7 +238,7 @@ function markdownToHtml(md = '') {
 }
 
 const SANITIZE_ALLOWED_TAGS = new Set([
-  'p', 'br', 'h1', 'h2', 'h3', 'ul', 'ol', 'li',
+  'p', 'br', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'a',
   'blockquote', 'pre', 'code', 'strong', 'b', 'em', 'i', 'u', 's', 'mark', 'hr',
   'figure', 'figcaption', 'img', 'div', 'span', 'label', 'input',
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
@@ -315,6 +326,17 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('checked');
       } else if (tag === 'th' || tag === 'td') {
         allowedAttrs.add('align');
+      } else if (tag === 'a') {
+        if (!node.classList.contains('rn-wikilink') && !node.hasAttribute('data-note-title') && !node.hasAttribute('data-note-id')) {
+          walk(node);
+          const frag = document.createDocumentFragment();
+          while (node.firstChild) frag.appendChild(node.firstChild);
+          node.replaceWith(frag);
+          continue;
+        }
+        allowedAttrs.add('data-note-id');
+        allowedAttrs.add('data-note-title');
+        allowedAttrs.add('contenteditable');
       }
 
       for (const attr of [...node.attributes]) {
@@ -337,6 +359,15 @@ function sanitizeHtml(html = '') {
           if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
             node.removeAttribute(name);
           }
+        } else if (name === 'data-note-id') {
+          const cleanNid = val.trim();
+          if (cleanNid && !/^[A-Za-z0-9_-]{1,96}$/.test(cleanNid)) {
+            node.setAttribute('data-note-id', '');
+          } else {
+            node.setAttribute('data-note-id', cleanNid);
+          }
+        } else if (name === 'data-note-title') {
+          node.setAttribute('data-note-title', val.trim().slice(0, 120));
         } else if (name === 'data-due') {
           const cleanDue = val.trim().replace('T', ' ');
           if (/^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?$/.test(cleanDue)) {
@@ -391,6 +422,14 @@ function sanitizeHtml(html = '') {
         node.innerHTML = '';
         continue;
       }
+      if (tag === 'a') {
+        node.classList.add('rn-wikilink');
+        node.setAttribute('contenteditable', 'false');
+        const tVal = (node.getAttribute('data-note-title') || node.textContent.replace(/^\[\[|\]\]$/g, '') || '').trim();
+        node.setAttribute('data-note-title', tVal || '未命名笔记');
+        node.textContent = `[[${tVal || '未命名笔记'}]]`;
+        continue;
+      }
       if (tag === 'img' && !node.getAttribute('src') && !node.getAttribute('data-asset-id')) {
         node.remove();
         continue;
@@ -412,6 +451,12 @@ function domToMarkdown(rootEl, embeds = []) {
     if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const tag = node.tagName.toLowerCase();
+    if (tag === 'a' && node.classList.contains('rn-wikilink')) {
+      const nid = (node.dataset.noteId || '').trim();
+      const ntitle = (node.dataset.noteTitle || (node.textContent || '').replace(/^\[\[|\]\]$/g, '') || '').trim();
+      if (!ntitle) return '';
+      return nid ? `[[${nid}|${ntitle}]]` : `[[${ntitle}]]`;
+    }
     const inner = [...node.childNodes].map(serializeInline).join('');
     if (tag === 'strong' || tag === 'b') return `**${inner}**`;
     if (tag === 'em' || tag === 'i') return `*${inner}*`;
@@ -587,6 +632,7 @@ export function createEditor(container, note, ctx) {
         <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
         <button class="text-tool-btn" data-cmd="insert-doc" title="插入文档">${DOC_ICON_SVG}<span>文档</span></button>
         <button class="text-tool-btn" data-cmd="insert-voice" title="插入语音">${VOICE_ICON_SVG}<span>语音</span></button>
+        <button class="text-tool-btn" data-cmd="wikilink" title="关联笔记 ([[)">${icons.ui('link', 14)}<span>关联</span></button>
         <button class="text-tool-btn accent" data-cmd="embed" title="插入图示">${icons.ui('link', 14)}<span>插入图示</span></button>
         <button class="text-tool-btn" data-cmd="ocr-file" title="识图">${icons.ui('scan', 14)}<span>识图</span></button>
         <button class="text-tool-btn" data-cmd="translate" title="翻译">${TRANSLATE_ICON_SVG}<span>翻译</span></button>
@@ -1797,6 +1843,11 @@ export function createEditor(container, note, ctx) {
         ocrFileInput.click();
         return;
       }
+      case 'wikilink': {
+        const wBtn = toolbar.querySelector('[data-cmd="wikilink"]');
+        if (wBtn) wikiLinksCtrl.openFromToolbar(wBtn);
+        return;
+      }
       case 'embed':
         if (typeof ctx.onRequestInsertEmbed === 'function') {
           ctx.onRequestInsertEmbed(async (embedMeta) => {
@@ -2049,6 +2100,17 @@ export function createEditor(container, note, ctx) {
   const tableToolsCtrl = bindTableToolsController({
     wrap,
     editable,
+    emitChange,
+    restoreEditableRange,
+    captureEditableRange,
+  });
+
+  const wikiLinksCtrl = bindWikiLinksController({
+    editable,
+    scrollArea,
+    note,
+    ctx,
+    icons,
     emitChange,
     restoreEditableRange,
     captureEditableRange,
@@ -2489,6 +2551,7 @@ export function createEditor(container, note, ctx) {
         } catch {}
       }
       docBlockControllers.clear();
+      wikiLinksCtrl.destroy();
       tableToolsCtrl.destroy();
       imageLayoutCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
