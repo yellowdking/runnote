@@ -115,6 +115,9 @@ class NotesApiMixin:
     def lock_vault(self) -> dict[str, Any]:
         def _run():
             self.quick_capture_hide(reset=True)
+            sched = getattr(self, "_todo_scheduler", None)
+            if sched is not None:
+                sched.clear_alerts()
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()

@@ -664,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
                 hotkey=init_hk,
                 auto_start=True,
             )
+            api.attach_tray(tray_state["tray"])
         except Exception:
             tray_state["tray"] = None
 
@@ -716,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                 hotkey="Ctrl+Alt+N",
                 auto_start=True,
             )
+            api.attach_tray(tray_state["tray"])
         except Exception:
             tray_state["tray"] = None
 
