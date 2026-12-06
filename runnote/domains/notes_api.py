@@ -114,6 +114,7 @@ class NotesApiMixin:
 
     def lock_vault(self) -> dict[str, Any]:
         def _run():
+            self.quick_capture_hide(reset=True)
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()
@@ -365,6 +366,9 @@ class NotesApiMixin:
 
     def _apply_theme_internal(self, theme: str) -> None:
         self._current_theme = "dark" if theme == "dark" else "light"
+        qc_ctrl = getattr(self, "_qc_controller", None)
+        if qc_ctrl is not None:
+            qc_ctrl.sync_theme(self._current_theme)
         if sys.platform == "darwin":
             apply_macos_window_theme(self._window, self._current_theme)
             return

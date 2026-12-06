@@ -18,6 +18,14 @@ from .offline_ai import (
     resolve_offline_models_dir,
     unload_offline_models,
 )
+from .quick_capture import (
+    QC_WINDOW_HEIGHT,
+    QC_WINDOW_WIDTH,
+    QuickCaptureApiMixin,
+    QuickCaptureWindowController,
+    extract_inline_tags,
+    read_system_clipboard,
+)
 from .registry import (
     AttachmentBlockRegistry,
     BlockExtractorDescriptor,
@@ -40,6 +48,10 @@ __all__ = [
     "NoteTypeDescriptor",
     "NoteTypeRegistry",
     "NotesApiMixin",
+    "QC_WINDOW_HEIGHT",
+    "QC_WINDOW_WIDTH",
+    "QuickCaptureApiMixin",
+    "QuickCaptureWindowController",
     "RELAY_MODES",
     "RELAY_SERVICES",
     "RelayGate",
@@ -51,6 +63,7 @@ __all__ = [
     "detect_script_lang",
     "diag_logger",
     "ensure_offline_models",
+    "extract_inline_tags",
     "note_type_registry",
     "offline_models_ready",
     "offline_ocr_ping",
@@ -58,6 +71,7 @@ __all__ = [
     "offline_transcribe_bytes",
     "offline_translate_text",
     "offline_voice_ping",
+    "read_system_clipboard",
     "resolve_offline_models_dir",
     "sanitize_diag_text",
     "unload_offline_models",
