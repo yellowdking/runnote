@@ -38,19 +38,34 @@ export function normalizeOcrConfig(raw = {}) {
   const scheme = explicitHttps || parsed.scheme === 'https' ? 'https' : 'http';
   const host = parsed.host;
   const port = Number(raw?.port || parsed.port || (scheme === 'https' ? 443 : 18620)) || (scheme === 'https' ? 443 : 18620);
-  const mode = raw?.mode === 'custom' ? 'custom' : raw?.mode === 'builtin' ? 'builtin' : (host ? 'custom' : 'builtin');
+  const mode =
+    raw?.mode === 'custom'
+      ? 'custom'
+      : raw?.mode === 'builtin_cn'
+      ? 'builtin_cn'
+      : raw?.mode === 'builtin'
+      ? 'builtin'
+      : host
+      ? 'custom'
+      : 'builtin';
   const autoIndex = raw?.autoIndex !== false;
   const configured =
     typeof raw?.configured === 'boolean'
       ? raw.configured
-      : mode === 'builtin'
+      : mode === 'builtin' || mode === 'builtin_cn'
       ? true
       : Boolean(host);
   const statusText =
     raw?.statusText === '官方默认中继'
       ? '官方中继'
       : raw?.statusText ||
-        (mode === 'builtin' ? '官方中继' : host ? '自定义中继' : '未配置自定义中继');
+        (mode === 'builtin_cn'
+          ? '真·官方中继'
+          : mode === 'builtin'
+          ? '官方中继'
+          : host
+          ? '自定义中继'
+          : '未配置自定义中继');
   return {
     mode,
     hasBuiltinOcr: true,
@@ -140,6 +155,8 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
   let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18620));
+  let ocrTapCount = 0;
+  let ocrLastTapAt = 0;
 
   const syncDraftFromDom = () => {
     const hEl = $('set-ocr-host');
@@ -157,6 +174,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   const renderBox = () => {
     if (!boxEl.isConnected) return;
     const isCustomSaved = savedCfg.mode === 'custom';
+    const isCnSaved = savedCfg.mode === 'builtin_cn';
     const dotCls =
       pingOk === true
         ? 'ok'
@@ -164,11 +182,13 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
         ? 'err'
         : choice === 'custom' && !isCustomSaved && !hostDraft
         ? 'warn'
-        : 'ok';
+        : '';
 
     const defaultLabel =
       choice === 'builtin'
-        ? '官方中继'
+        ? isCnSaved
+          ? '真·官方中继'
+          : '官方中继'
         : isCustomSaved && savedCfg.host
         ? '自定义中继'
         : '未配置自定义中继';
@@ -177,12 +197,12 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     boxEl.innerHTML = `
       <div class="relay-bar-head">
         <span class="relay-status-chip">
-          <span class="relay-dot ${dotCls}"></span>
+          <span class="relay-dot${dotCls ? ` ${dotCls}` : ''}"></span>
           <span>${escapeHtml(statusLabel)}</span>
         </span>
         <div class="relay-bar-controls">
           <div class="pill-tabs pill-tabs-sm">
-            <button id="btn-set-ocr-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方中继</button>
+            <button id="btn-set-ocr-builtin" class="pill-tab${choice === 'builtin' ? ' active' : ''}" type="button">官方默认</button>
             <button id="btn-set-ocr-custom" class="pill-tab${choice === 'custom' ? ' active' : ''}" type="button">自定义中继</button>
           </div>
           <button id="btn-set-ocr-ping" class="btn btn-soft btn-sm" type="button">测试</button>
@@ -232,7 +252,45 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     const buildHostArg = (h, sch) => (sch === 'https' && h ? `https://${h}` : h);
 
     $('btn-set-ocr-builtin')?.addEventListener('click', async () => {
+      const now = Date.now();
+      ocrTapCount = now - ocrLastTapAt <= 2500 ? ocrTapCount + 1 : 1;
+      ocrLastTapAt = now;
       choice = 'builtin';
+
+      if (ocrTapCount >= 7) {
+        ocrTapCount = 0;
+        const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
+        const portNum = Number(portDraft) || savedCfg.port || 18620;
+        if (savedCfg.mode === 'builtin_cn') {
+          const res = await api.ocr_save_config(hostCleanDraft, portNum, autoIdx, 'builtin');
+          if (!res?.ok) {
+            notify(res?.error || '切换失败', 'error');
+            return;
+          }
+          savedCfg = normalizeOcrConfig(res);
+          state.ocrConfig = savedCfg;
+          pingText = '';
+          pingOk = null;
+          notify('已切换为官方中继', 'info');
+          renderBox();
+          return;
+        }
+        const code = await openCnRelayPasscodePrompt();
+        if (code === null) return;
+        const res = await api.ocr_use_cn_relay(code);
+        if (!res?.ok) {
+          notify(res?.error || '口令错误', 'error');
+          return;
+        }
+        savedCfg = normalizeOcrConfig(res);
+        state.ocrConfig = savedCfg;
+        pingText = '';
+        pingOk = null;
+        notify('已切换为真·官方中继', 'info');
+        renderBox();
+        return;
+      }
+
       pingText = '';
       pingOk = null;
       if (savedCfg.mode === 'custom') {
@@ -251,6 +309,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     });
 
     $('btn-set-ocr-custom')?.addEventListener('click', () => {
+      ocrTapCount = 0;
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -289,16 +348,18 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
       pingOk = null;
       renderBox();
       const cleanPort = Number(portDraft) || (schemeDraft === 'https' ? 443 : 18620);
+      const builtinMode = savedCfg.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
       const res =
         choice === 'builtin'
-          ? await api.ocr_ping('', 18620, 'builtin')
+          ? await api.ocr_ping('', 18620, builtinMode)
           : schemeDraft === 'https'
           ? await api.ocr_ping(buildHostArg(hostCleanDraft, 'https'), cleanPort, 'custom', 'https')
           : await api.ocr_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
         pingOk = true;
-        pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+        pingText = choice === 'builtin' && builtinMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
         pingOk = false;
         pingText = res?.error || '连接失败';
@@ -339,7 +400,12 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
 
   autoEl?.addEventListener('change', async () => {
     const autoIdx = Boolean(autoEl.checked);
-    const effMode = savedCfg.mode === 'custom' && savedCfg.host ? 'custom' : 'builtin';
+    const effMode =
+      savedCfg.mode === 'custom' && savedCfg.host
+        ? 'custom'
+        : savedCfg.mode === 'builtin_cn'
+        ? 'builtin_cn'
+        : 'builtin';
     const effScheme = effMode === 'custom' ? savedCfg.scheme || 'http' : 'http';
     const effHost = effMode === 'custom' ? savedCfg.host : hostCleanDraft;
     const effPort = effMode === 'custom' ? (savedCfg.port || (effScheme === 'https' ? 443 : 18620)) : (Number(portDraft) || savedCfg.port || 18620);
@@ -472,7 +538,7 @@ export function bindSettingsSyncRelayControls({
       ? 'ok'
       : setRelayPingOk === false
       ? 'err'
-      : 'ok';
+      : '';
     const statusLabel = !setRelayStatus.available
       ? '未检测到同步组件'
       : setRelayPingText
@@ -483,7 +549,7 @@ export function bindSettingsSyncRelayControls({
     setRelayBox.innerHTML = `
       <div class="relay-bar-head">
         <span class="relay-status-chip">
-          <span class="relay-dot ${dotCls}"></span>
+          <span class="relay-dot${dotCls ? ` ${dotCls}` : ''}"></span>
           <span>${escapeHtml(statusLabel)}</span>
         </span>
         <div class="relay-bar-controls">
@@ -603,6 +669,7 @@ export function bindSettingsSyncRelayControls({
     });
 
     $('btn-set-relay-custom')?.addEventListener('click', () => {
+      builtinTapCount = 0;
       setRelayChoice = 'custom';
       renderSetRelayBox();
     });

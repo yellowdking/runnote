@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.4.0',
+        appVersion: '3.4.3',
         isPortable: true,
       };
     case 'init_vault': {
@@ -372,8 +372,9 @@ function browserFallback(method, ...args) {
       return {
         ok: true,
         relayMode: 'builtin',
-        latencyMs: 120,
-        statusText: '已连通 120ms',
+        hasBuiltinRelay: true,
+        deviceLabel: _fb.sync.deviceLabel,
+        statusText: '官方中继',
         status: browserFallback('sync_get_status'),
       };
     }
@@ -398,10 +399,13 @@ function browserFallback(method, ...args) {
       };
     }
     case 'sync_ping':
+      if ((_fb.sync.relayMode || 'builtin') === 'builtin') {
+        return { ok: false, code: 'RELAY_DISABLED', error: '连接失败' };
+      }
       return {
         ok: true,
-        latencyMs: 120,
-        statusText: '已连通 120ms',
+        latencyMs: 95,
+        statusText: '已连通 95ms',
       };
     case 'sync_list_devices':
       return { ok: true, devices: [] };
@@ -422,14 +426,17 @@ function browserFallback(method, ...args) {
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
     case 'ocr_get_config': {
-      const o = _fb.config.ocr || { mode: 'builtin', host: '', port: 18620, autoIndex: true };
-      const mode = o.mode === 'custom' ? 'custom' : 'builtin';
+      const o = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
+      const mode = o.mode === 'custom' ? 'custom' : o.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
+      const scheme = o.scheme === 'https' ? 'https' : 'http';
       const host = String(o.host || '').trim();
       const port = Number(o.port || 18620);
       const autoIndex = o.autoIndex !== false;
-      const configured = mode === 'builtin' ? true : Boolean(host);
+      const configured = mode === 'custom' ? Boolean(host) : true;
       const statusText =
-        mode === 'builtin'
+        mode === 'builtin_cn'
+          ? '真·官方中继'
+          : mode === 'builtin'
           ? '官方中继'
           : host
           ? '自定义中继'
@@ -437,6 +444,7 @@ function browserFallback(method, ...args) {
       return {
         ok: true,
         mode,
+        scheme,
         hasBuiltinOcr: true,
         host,
         port,
@@ -446,28 +454,44 @@ function browserFallback(method, ...args) {
       };
     }
     case 'ocr_save_config': {
-      const [host = '', port = 18620, autoIdx = true, rawMode = ''] = args;
-      const prev = _fb.config.ocr || { mode: 'builtin', host: '', port: 18620, autoIndex: true };
-      const cleanHost = String(host || '').trim();
+      const [host = '', port = 18620, autoIdx = true, rawMode = '', rawScheme = ''] = args;
+      const prev = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
+      const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '');
       const cleanPort = Number(port) || 18620;
       const effMode = rawMode
-        ? (rawMode === 'custom' ? 'custom' : 'builtin')
+        ? (rawMode === 'custom' ? 'custom' : rawMode === 'builtin_cn' ? 'builtin_cn' : 'builtin')
         : (cleanHost ? 'custom' : 'builtin');
       if (effMode === 'custom' && !cleanHost) {
         return { ok: false, error: '请输入服务地址' };
       }
       _fb.config.ocr = {
         mode: effMode,
-        host: effMode === 'builtin' ? (cleanHost || prev.host || '') : cleanHost,
+        scheme: rawScheme === 'https' ? 'https' : (effMode === 'custom' ? 'http' : (prev.scheme || 'http')),
+        host: effMode === 'custom' ? cleanHost : (cleanHost || prev.host || ''),
         port: cleanPort,
         autoIndex: Boolean(autoIdx),
       };
       return browserFallback('ocr_get_config');
     }
+    case 'ocr_use_cn_relay': {
+      const [passcode = ''] = args;
+      const expectedCode = [49, 48, 48, 49, 120, 120, 98, 111, 120]
+        .map((c) => String.fromCharCode(c))
+        .join('');
+      if (String(passcode || '').trim() !== expectedCode) {
+        return { ok: false, error: '口令错误' };
+      }
+      const prev = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
+      _fb.config.ocr = { ...prev, mode: 'builtin_cn' };
+      return browserFallback('ocr_get_config');
+    }
     case 'ocr_ping': {
       const [host = '', , rawMode = ''] = args;
       const curMode = rawMode || _fb.config.ocr?.mode || 'builtin';
-      if (curMode === 'builtin') {
+      if (curMode === 'builtin' && !String(host || '').trim()) {
+        return { ok: false, code: 'OCR_DISABLED', error: '连接失败' };
+      }
+      if (curMode === 'builtin_cn') {
         return { ok: true, latencyMs: 95, statusText: '已连通 95ms' };
       }
       const targetHost = String(host || _fb.config.ocr?.host || '').trim();
@@ -668,9 +692,11 @@ export const api = {
 
   /* ---------- 文字识别与 PDF 多选区工作台 ---------- */
   ocr_get_config: () => callPy('ocr_get_config'),
-  ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '') =>
-    callPy('ocr_save_config', host, port, autoIndex, mode),
-  ocr_ping: (host = '', port = 0, mode = '') => callPy('ocr_ping', host, port, mode),
+  ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '', scheme = '') =>
+    callPy('ocr_save_config', host, port, autoIndex, mode, scheme),
+  ocr_use_cn_relay: (passcode = '') => callPy('ocr_use_cn_relay', passcode),
+  ocr_ping: (host = '', port = 0, mode = '', scheme = '') =>
+    callPy('ocr_ping', host, port, mode, scheme),
   ocr_enqueue_auto_index: (assetId, noteId) => callPy('ocr_enqueue_auto_index', assetId, noteId),
   ocr_recognize_asset: (assetId, noteId = null, updateIndex = true, fmt = 'text') =>
     callPy('ocr_recognize_asset', assetId, noteId, updateIndex, fmt),
