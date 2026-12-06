@@ -19,6 +19,7 @@ import {
   mountVoiceClipController,
   openTranslateModal,
   openVoiceNotePickerModal,
+  probeAudioDurationMs,
 } from './voice-editor.js';
 import { convertVideoFileToGifDataUrl, isVideoFile } from './video-gif.js';
 import {
@@ -29,7 +30,15 @@ import {
   openInsertDocPopover,
 } from './doc-attachment.js';
 
-const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const IS_MAC =
+  /Mac|iPod|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ||
+  (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'macos');
+let lastImeEndTs = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
+  }, true);
+}
 const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
 const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI, sans-serif';
 
@@ -94,6 +103,8 @@ function markdownToHtml(md = '') {
   let inCode = false;
   let codeLines = [];
   let inUl = false;
+  let inOl = false;
+  let blankCount = 0;
 
   const flushUl = () => {
     if (inUl) {
@@ -101,20 +112,35 @@ function markdownToHtml(md = '') {
       inUl = false;
     }
   };
+  const flushOl = () => {
+    if (inOl) {
+      out.push('</ol>');
+      inOl = false;
+    }
+  };
+  const flushLists = () => {
+    flushUl();
+    flushOl();
+  };
 
   const inlineFormat = (text) => {
-    let s = escapeHtml(text);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    const codes = [];
+    let s = escapeHtml(text).replace(/`([^`]+)`/g, (_, c) => {
+      const tok = `\x00RNCODE_${codes.length}\x00`;
+      codes.push(`<code>${c}</code>`);
+      return tok;
+    });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
     s = s.replace(/==([^=]+)==/g, '<mark>$1</mark>');
-    return s;
+    return s.replace(/\x00RNCODE_(\d+)\x00/g, (_, i) => codes[Number(i)] || '');
   };
 
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx];
     if (raw.trim().startsWith('```')) {
-      flushUl();
+      flushLists();
+      blankCount = 0;
       if (!inCode) {
         inCode = true;
         codeLines = [];
@@ -131,11 +157,21 @@ function markdownToHtml(md = '') {
 
     const line = raw;
     const stripped = line.trim();
+    if (stripped === '') {
+      flushLists();
+      blankCount++;
+      if (blankCount >= 2) {
+        out.push('<p><br></p>');
+      }
+      continue;
+    }
+    blankCount = 0;
+
     if (stripped.includes('|') && idx + 1 < lines.length) {
       const aligns = parseGfmDelimiter(lines[idx + 1]);
       const hdrCells = aligns ? splitGfmRow(line) : null;
       if (aligns && hdrCells && hdrCells.length === aligns.length && hdrCells.length >= 1) {
-        flushUl();
+        flushLists();
         const colCount = hdrCells.length;
         idx += 2;
         const bodyRows = [];
@@ -177,7 +213,7 @@ function markdownToHtml(md = '') {
 
     const todoMatch = line.match(/^\s*-\s+\[([ xX])\]\s+(.*)$/);
     if (todoMatch) {
-      flushUl();
+      flushLists();
       const checked = todoMatch[1].toLowerCase() === 'x';
       out.push(
         `<div class="text-todo-item${checked ? ' done' : ''}" data-todo="1">` +
@@ -190,6 +226,7 @@ function markdownToHtml(md = '') {
 
     const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
     if (ulMatch) {
+      flushOl();
       if (!inUl) {
         out.push('<ul>');
         inUl = true;
@@ -197,7 +234,18 @@ function markdownToHtml(md = '') {
       out.push(`<li>${inlineFormat(ulMatch[1])}</li>`);
       continue;
     }
-    flushUl();
+
+    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+    if (olMatch) {
+      flushUl();
+      if (!inOl) {
+        out.push('<ol>');
+        inOl = true;
+      }
+      out.push(`<li>${inlineFormat(olMatch[1])}</li>`);
+      continue;
+    }
+    flushLists();
 
     if (/^###\s+/.test(line)) {
       out.push(`<h3>${inlineFormat(line.replace(/^###\s+/, ''))}</h3>`);
@@ -229,14 +277,12 @@ function markdownToHtml(md = '') {
             `<img data-asset-id="${assetId}" alt="${altText}" />` +
             `</figure>`
         );
-      } else if (stripped === '') {
-        out.push('<p><br></p>');
       } else {
         out.push(`<p>${inlineFormat(line)}</p>`);
       }
     }
   }
-  flushUl();
+  flushLists();
   if (inCode) {
     out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
   }
@@ -1142,10 +1188,18 @@ export function createEditor(container, note, ctx) {
 
   const wordCountEl = toolbar.querySelector('#te-wordcount');
 
+  function extractCleanPlainText(rootEl = editable) {
+    const clone = rootEl.cloneNode(true);
+    clone
+      .querySelectorAll(
+        '.rn-doc-block, .rn-voice-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge'
+      )
+      .forEach((el) => el.remove());
+    return clone.innerText || clone.textContent || '';
+  }
+
   function updateWordCount() {
-    const clone = editable.cloneNode(true);
-    clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
-    const text = (clone.innerText || '').replace(/\s+/g, '');
+    const text = extractCleanPlainText(editable).replace(/\s+/g, '');
     wordCountEl.textContent = `${text.length} 字`;
   }
 
@@ -1185,9 +1239,7 @@ export function createEditor(container, note, ctx) {
   function getContent() {
     const html = serializeCleanHtml();
     const markdown = domToMarkdown(editable, []);
-    const clone = editable.cloneNode(true);
-    clone.querySelectorAll('.rn-voice-block, .rn-doc-block').forEach((el) => el.remove());
-    const plainText = (clone.innerText || '').trim();
+    const plainText = extractCleanPlainText(editable).trim();
     return {
       html,
       body: plainText,
@@ -1284,7 +1336,7 @@ export function createEditor(container, note, ctx) {
           const idx = voiceClips.findIndex((c) => c && c.id === vid);
           if (idx >= 0) voiceClips[idx] = { ...voiceClips[idx], ...nextClip, id: vid };
           else voiceClips.push({ ...nextClip, id: vid });
-          ctx.onChange(getContent());
+          emitChange({ immediateHistory: false });
         },
         onDeleteClip() {
           try {
@@ -1394,7 +1446,7 @@ export function createEditor(container, note, ctx) {
     if (destroyed) return;
     const inferred = inferDocMeta(file.name, file.type);
     const assetRes = await ctx.onSaveAsset(dataUrl, inferred.mime);
-    if (destroyed || !assetRes?.assetId) {
+    if (destroyed || assetRes?.ok === false || !assetRes?.assetId) {
       ctx.onNotify?.(assetRes?.error || '保存文档失败', 'error');
       return;
     }
@@ -1431,10 +1483,21 @@ export function createEditor(container, note, ctx) {
     emitChange();
   }
 
+  let activeVoicePopClose = null;
+
+  function closeVoicePop() {
+    if (typeof activeVoicePopClose === 'function') {
+      const fn = activeVoicePopClose;
+      activeVoicePopClose = null;
+      fn();
+    } else {
+      document.getElementById('te-voice-pop')?.remove();
+    }
+  }
+
   function openInsertVoicePopover(anchorBtn) {
-    const existing = document.getElementById('te-voice-pop');
-    if (existing) {
-      existing.remove();
+    if (document.getElementById('te-voice-pop')) {
+      closeVoicePop();
       return;
     }
     const rect = anchorBtn.getBoundingClientRect();
@@ -1450,18 +1513,37 @@ export function createEditor(container, note, ctx) {
     document.body.appendChild(pop);
     pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 180, rect.left))}px`;
     pop.style.top = `${rect.bottom + 6}px`;
-    const closePop = (ev) => {
-      if (!ev || !pop.contains(ev.target)) {
-        pop.remove();
-        document.removeEventListener('mousedown', closePop, true);
+    let popClosed = false;
+    const cleanupPop = () => {
+      if (popClosed) return;
+      popClosed = true;
+      activeVoicePopClose = null;
+      document.removeEventListener('mousedown', onDocDown, true);
+      window.removeEventListener('keydown', onPopKey, true);
+      window.removeEventListener('runnote:close-modals', cleanupPop);
+      pop.remove();
+    };
+    activeVoicePopClose = cleanupPop;
+    const onDocDown = (ev) => {
+      if (!ev || !pop.contains(ev.target)) cleanupPop();
+    };
+    const onPopKey = (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        cleanupPop();
       }
     };
-    setTimeout(() => document.addEventListener('mousedown', closePop, true), 10);
+    window.addEventListener('runnote:close-modals', cleanupPop);
+    window.addEventListener('keydown', onPopKey, true);
+    setTimeout(() => {
+      if (!popClosed) document.addEventListener('mousedown', onDocDown, true);
+    }, 10);
     pop.addEventListener('click', (ev) => {
       const act = ev.target.closest('[data-vpop]')?.dataset.vpop;
       if (!act) return;
-      pop.remove();
-      document.removeEventListener('mousedown', closePop, true);
+      cleanupPop();
       if (act === 'record') {
         insertVoiceClipBlock({}, true);
       } else if (act === 'pick') {
@@ -1475,16 +1557,20 @@ export function createEditor(container, note, ctx) {
         inp.accept = 'audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac';
         inp.onchange = async () => {
           const f = inp.files?.[0];
-          if (!f) return;
+          if (!f || destroyed) return;
           const dataUrl = await readFileAsDataUrl(f);
+          if (destroyed) return;
+          const durMs = (await probeAudioDurationMs(dataUrl)) || 1000;
+          if (destroyed) return;
           const saved = await ctx.onSaveAsset(dataUrl, f.type || 'audio/mp4');
-          if (!saved?.ok || !saved.assetId) {
+          if (saved?.ok === false || !saved?.assetId) {
             ctx.onNotify?.(saved?.error || '音频导入失败', 'error');
             return;
           }
           insertVoiceClipBlock(
             {
-              segments: [{ assetId: saved.assetId, mime: saved.mime || f.type || 'audio/mp4', durationMs: 0 }],
+              durationMs: durMs,
+              segments: [{ assetId: saved.assetId, mime: saved.mime || f.type || 'audio/mp4', durationMs: durMs }],
             },
             false
           );
@@ -1495,30 +1581,28 @@ export function createEditor(container, note, ctx) {
     });
   }
 
+  let embedRenderSeq = 0;
+
   /** 渲染内嵌图示快照卡片区 */
   async function renderEmbeds() {
+    const seq = ++embedRenderSeq;
     if (!embeds.length) {
       embedsSection.classList.add('hidden');
       embedsSection.innerHTML = '';
       return;
     }
-    embedsSection.classList.remove('hidden');
-    embedsSection.innerHTML = `
-      <div class="text-embeds-title">
-        <span>关联图示 (${embeds.length})</span>
-      </div>
-      <div class="text-embeds-grid"></div>
-    `;
-    const grid = embedsSection.querySelector('.text-embeds-grid');
+    const snapEmbeds = [...embeds];
+    const frag = document.createDocumentFragment();
 
-    for (let i = 0; i < embeds.length; i++) {
-      const emb = embeds[i];
+    for (let i = 0; i < snapEmbeds.length; i++) {
+      const emb = snapEmbeds[i];
       const card = document.createElement('div');
       card.className = 'text-embed-card';
 
       const typeLabel =
         emb.type === 'topology' ? '网络拓扑' : emb.type === 'mindmap' ? '思维导图' : '涂鸦画板';
       const url = emb.assetId ? await ctx.getAssetUrl(emb.assetId) : '';
+      if (destroyed || seq !== embedRenderSeq) return;
 
       card.innerHTML = `
         <div class="text-embed-preview" title="点击打开原图示编辑">
@@ -1552,7 +1636,7 @@ export function createEditor(container, note, ctx) {
         e.stopPropagation();
         if (typeof ctx.onRefreshEmbed === 'function') {
           const updated = await ctx.onRefreshEmbed(emb);
-          if (updated) {
+          if (updated && !destroyed) {
             embeds[i] = { ...emb, ...updated };
             await renderEmbeds();
             emitChange();
@@ -1568,8 +1652,18 @@ export function createEditor(container, note, ctx) {
         emitChange();
       });
 
-      grid.appendChild(card);
+      frag.appendChild(card);
     }
+
+    if (destroyed || seq !== embedRenderSeq) return;
+    embedsSection.classList.remove('hidden');
+    embedsSection.innerHTML = `
+      <div class="text-embeds-title">
+        <span>关联图示 (${snapEmbeds.length})</span>
+      </div>
+      <div class="text-embeds-grid"></div>
+    `;
+    embedsSection.querySelector('.text-embeds-grid')?.appendChild(frag);
   }
 
   function insertTodoAtCursor(initialText = '') {
@@ -1691,9 +1785,7 @@ export function createEditor(container, note, ctx) {
         captureEditableRange();
         const curSel = window.getSelection();
         const selText = curSel && !curSel.isCollapsed && editable.contains(curSel.anchorNode) ? curSel.toString().trim() : '';
-        const clone = editable.cloneNode(true);
-        clone.querySelectorAll('.rn-voice-block').forEach((el) => el.remove());
-        const fullText = (clone.innerText || '').trim();
+        const fullText = extractCleanPlainText(editable).trim();
         hideSelectionPill();
         openTranslateModal({
           sourceText: selText || fullText,
@@ -1783,7 +1875,7 @@ export function createEditor(container, note, ctx) {
   /** Markdown 实时快捷转换 + 接管 Ctrl/⌘+Z / Y / B / I */
   function handleMarkdownShortcuts(e) {
     if (e.isComposing || e.keyCode === 229) return;
-    const mod = e.ctrlKey || e.metaKey;
+    const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
     if (mod && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === 'z') {
@@ -1803,6 +1895,7 @@ export function createEditor(container, note, ctx) {
         return;
       }
     }
+    if (e.key === 'Enter' && Date.now() - lastImeEndTs < 35) return;
     if (e.key !== ' ' && e.key !== 'Enter') return;
     const sel = window.getSelection();
     if (!sel || !sel.isCollapsed || !sel.anchorNode) return;
@@ -1843,6 +1936,19 @@ export function createEditor(container, note, ctx) {
         if (!rest) li.innerHTML = '<br>';
         ul.appendChild(li);
         block.replaceWith(ul);
+        placeCaretStart(li);
+        emitChange();
+        return;
+      }
+      if (/^\d+\.$/.test(textBefore)) {
+        e.preventDefault();
+        const rest = node.textContent.slice(sel.anchorOffset);
+        const ol = document.createElement('ol');
+        const li = document.createElement('li');
+        li.textContent = rest;
+        if (!rest) li.innerHTML = '<br>';
+        ol.appendChild(li);
+        block.replaceWith(ol);
         placeCaretStart(li);
         emitChange();
         return;
@@ -1919,6 +2025,38 @@ export function createEditor(container, note, ctx) {
     });
   }
 
+  function transcodeFileToPngDataUrl(file) {
+    return new Promise((resolve) => {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const w = img.naturalWidth || img.width;
+          const h = img.naturalHeight || img.height;
+          if (!w || !h) {
+            URL.revokeObjectURL(objUrl);
+            resolve('');
+            return;
+          }
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          c.getContext('2d').drawImage(img, 0, 0);
+          URL.revokeObjectURL(objUrl);
+          resolve(c.toDataURL('image/png'));
+        } catch {
+          URL.revokeObjectURL(objUrl);
+          resolve('');
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve('');
+      };
+      img.src = objUrl;
+    });
+  }
+
   async function insertImageFile(file) {
     if (!file || destroyed) return;
     if (isVideoFile(file)) {
@@ -1933,7 +2071,7 @@ export function createEditor(container, note, ctx) {
       if (!gifDataUrl || destroyed) return;
       const assetRes = await ctx.onSaveAsset(gifDataUrl, 'image/gif');
       if (destroyed) return;
-      if (!assetRes?.assetId) {
+      if (assetRes?.ok === false || !assetRes?.assetId) {
         ctx.onNotify?.(assetRes?.error || '动图保存失败', 'error');
         return;
       }
@@ -1946,12 +2084,30 @@ export function createEditor(container, note, ctx) {
       ctx.onNotify?.('已插入动图', 'info');
       return;
     }
-    if (!file.type?.startsWith('image/')) return;
-    const dataUrl = await readFileAsDataUrl(file);
+    const rawMime = String(file.type || '').toLowerCase();
+    const isTiffOrHeic =
+      /^image\/(tiff?|heic|heif)$/i.test(rawMime) || /\.(tiff?|heic|heif)$/i.test(file.name || '');
+    if (!rawMime.startsWith('image/') && !isTiffOrHeic) return;
+    let dataUrl = '';
+    let saveMime = file.type || 'image/png';
+    if (isTiffOrHeic) {
+      dataUrl = await transcodeFileToPngDataUrl(file);
+      if (!dataUrl) {
+        ctx.onNotify?.('不支持该图片格式', 'error');
+        return;
+      }
+      saveMime = 'image/png';
+    } else {
+      dataUrl = await readFileAsDataUrl(file);
+    }
+    if (!dataUrl || destroyed) return;
+    const assetRes = await ctx.onSaveAsset(dataUrl, saveMime);
     if (destroyed) return;
-    const assetRes = await ctx.onSaveAsset(dataUrl, file.type || 'image/png');
-    if (destroyed) return;
-    const assetId = assetRes?.assetId || '';
+    if (assetRes?.ok === false || !assetRes?.assetId) {
+      ctx.onNotify?.(assetRes?.error || '图片保存失败', 'error');
+      return;
+    }
+    const assetId = assetRes.assetId;
     const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="100"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
     editable.focus();
     document.execCommand('insertHTML', false, html);
@@ -2068,29 +2224,46 @@ export function createEditor(container, note, ctx) {
 
   /** 粘贴图片保存至本地资源；粘贴 PDF 直接识别；粘贴外部网页文本自动去杂乱样式 */
   async function handlePaste(e) {
+    const pastedFiles = [];
     const items = e.clipboardData?.items;
     if (items) {
       for (const item of items) {
-        if (item.type && item.type.startsWith('image/')) {
-          e.preventDefault();
-          const file = item.getAsFile();
-          if (file) await insertImageFile(file);
-          return;
-        }
         if (item.kind === 'file') {
           const f = item.getAsFile();
-          if (isVideoFile(f)) {
-            e.preventDefault();
-            await insertImageFile(f);
-            return;
-          }
-          if (isPdfFile(f)) {
-            e.preventDefault();
-            const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
-            await runOcrOnFile(f, btnRect);
-            return;
-          }
+          if (f) pastedFiles.push(f);
         }
+      }
+    }
+    if (!pastedFiles.length && e.clipboardData?.files?.length) {
+      pastedFiles.push(...e.clipboardData.files);
+    }
+    if (pastedFiles.length) {
+      const officeFile = pastedFiles.find((f) => isOfficeAttachmentFile(f));
+      if (officeFile) {
+        e.preventDefault();
+        await insertDocFromBrowserFile(officeFile);
+        return;
+      }
+      const pdfFile = pastedFiles.find((f) => isPdfFile(f));
+      if (pdfFile) {
+        e.preventDefault();
+        const btnRect = toolbar.querySelector('[data-cmd="ocr-file"]')?.getBoundingClientRect();
+        await runOcrOnFile(pdfFile, btnRect);
+        return;
+      }
+      const videoFile = pastedFiles.find((f) => isVideoFile(f));
+      if (videoFile) {
+        e.preventDefault();
+        await insertImageFile(videoFile);
+        return;
+      }
+      const imgFile = pastedFiles.find(
+        (f) => f.type?.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|avif|tiff?|heic|heif)$/i.test(f.name || '')
+      );
+      if (imgFile) {
+        e.preventDefault();
+        await insertImageFile(imgFile);
+        return;
       }
     }
     const plain = e.clipboardData?.getData('text/plain');
@@ -2192,9 +2365,21 @@ export function createEditor(container, note, ctx) {
   };
   const onDocKeyDown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') {
-      closeLightbox();
-      closeOcrCard();
+    if (e.key === 'Escape' && (activeOcrCard || activeLightbox)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (activeLightbox) closeLightbox();
+      else closeOcrCard();
+    }
+  };
+
+  const onBeforeInput = (e) => {
+    if (e.inputType === 'historyUndo') {
+      e.preventDefault();
+      undo();
+    } else if (e.inputType === 'historyRedo') {
+      e.preventDefault();
+      redo();
     }
   };
 
@@ -2205,10 +2390,12 @@ export function createEditor(container, note, ctx) {
     mediaTableCtrl.updateTableBar();
   };
   const onForceCloseOverlays = () => {
+    closeVoicePop();
     closeOcrCard();
     closeLightbox();
   };
 
+  editable.addEventListener('beforeinput', onBeforeInput);
   editable.addEventListener('keydown', handleMarkdownShortcuts);
   editable.addEventListener('paste', handlePaste);
   editable.addEventListener('click', onEditableClick);
@@ -2220,7 +2407,7 @@ export function createEditor(container, note, ctx) {
   wrap.addEventListener('dragleave', onDragLeave);
   wrap.addEventListener('drop', onDrop);
   document.addEventListener('selectionchange', onSelectionChange);
-  document.addEventListener('keydown', onDocKeyDown);
+  window.addEventListener('keydown', onDocKeyDown, true);
   window.addEventListener('runnote:close-modals', onForceCloseOverlays);
   scrollArea.addEventListener('scroll', () => {
     hideSelectionPill();
@@ -2275,7 +2462,7 @@ export function createEditor(container, note, ctx) {
 
   async function renderNoteCardCanvas() {
     const w = 900;
-    const lines = (editable.innerText || '（空白图文笔记）').split('\n').slice(0, 26);
+    const lines = (extractCleanPlainText(editable).trim() || '（空白图文笔记）').split('\n').slice(0, 26);
     const h = Math.max(460, 140 + lines.length * 28);
     const canvas = document.createElement('canvas');
     canvas.width = w * 2;
@@ -2290,7 +2477,17 @@ export function createEditor(container, note, ctx) {
     // 圆角羊脂/墨玉纸面
     g.fillStyle = isDark ? '#212A26' : '#FCFBF8';
     g.beginPath();
-    g.roundRect(28, 28, w - 56, h - 56, 22);
+    if (typeof g.roundRect === 'function') {
+      g.roundRect(28, 28, w - 56, h - 56, 22);
+    } else {
+      const rx = 28, ry = 28, rw = w - 56, rh = h - 56, r = 22;
+      g.moveTo(rx + r, ry);
+      g.arcTo(rx + rw, ry, rx + rw, ry + rh, r);
+      g.arcTo(rx + rw, ry + rh, rx, ry + rh, r);
+      g.arcTo(rx, ry + rh, rx, ry, r);
+      g.arcTo(rx, ry, rx + rw, ry, r);
+      g.closePath();
+    }
     g.fill();
     g.strokeStyle = isDark ? 'rgba(220,236,228,0.12)' : 'rgba(45,58,52,0.1)';
     g.lineWidth = 1;
@@ -2316,7 +2513,7 @@ export function createEditor(container, note, ctx) {
     const card = isDark ? '#212A26' : '#FCFBF8';
     const fg = isDark ? '#E7EFEA' : '#232B27';
     const accent = isDark ? '#6BB39B' : '#4B8B78';
-    const lines = (editable.innerText || '（空白图文笔记）').split('\n').slice(0, 26);
+    const lines = (extractCleanPlainText(editable).trim() || '（空白图文笔记）').split('\n').slice(0, 26);
     const h = Math.max(460, 140 + lines.length * 28);
     const tspans = lines
       .map((l, idx) => `<text x="58" y="${122 + idx * 28}" fill="${fg}" font-size="15" font-family="${SVG_FONT_SANS}">${escapeHtml(l.slice(0, 58))}</text>`)
@@ -2332,6 +2529,11 @@ export function createEditor(container, note, ctx) {
 
   return {
     getContent,
+    async flushBeforeSave() {
+      for (const ctrl of voiceBlockControllers.values()) {
+        await ctrl.flushBeforeSave?.();
+      }
+    },
     setTheme(nextTheme) {
       theme = nextTheme;
     },
@@ -2351,6 +2553,7 @@ export function createEditor(container, note, ctx) {
         clearTimeout(historyDebounceTimer);
         historyDebounceTimer = null;
       }
+      closeVoicePop();
       closeOcrCard();
       closeLightbox();
       for (const ctrl of voiceBlockControllers.values()) {
@@ -2367,8 +2570,9 @@ export function createEditor(container, note, ctx) {
       docBlockControllers.clear();
       mediaTableCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
-      document.removeEventListener('keydown', onDocKeyDown);
+      window.removeEventListener('keydown', onDocKeyDown, true);
       window.removeEventListener('runnote:close-modals', onForceCloseOverlays);
+      editable.removeEventListener('beforeinput', onBeforeInput);
       editable.removeEventListener('keydown', handleMarkdownShortcuts);
       editable.removeEventListener('paste', handlePaste);
       editable.removeEventListener('click', onEditableClick);
