@@ -267,50 +267,8 @@ class MediaOfficeApiMixin:
 
     # ---- Inline Office / Document / Spreadsheet / Presentation Attachments ----
 
-    def office_pick_file(self) -> dict[str, Any]:
-        from ..office_codec import MAX_OFFICE_RAW_BYTES, classify_doc_kind, normalize_doc_mime_and_ext
-
-        with self._lock:
-            if not self._vault.is_unlocked:
-                return _err("请先解锁", code="VAULT_LOCKED")
-
-        chosen = self._pick_open_path(
-            (
-                "文档表格演示 (*.docx;*.xlsx;*.pptx;*.pdf;*.csv;*.tsv;*.txt;*.md;*.rtf;*.doc;*.xls;*.ppt)",
-                "所有文件 (*.*)",
-            )
-        )
-        if not chosen:
-            return _err("已取消", code="CANCELLED", cancelled=True)
-
-        try:
-            fpath = Path(chosen)
-            if not fpath.is_file():
-                raise FileNotFoundError("找不到所选文件")
-            if fpath.stat().st_size > MAX_OFFICE_RAW_BYTES:
-                raise ValueError("文档体积超出上限")
-            raw = fpath.read_bytes()
-            if not raw:
-                raise ValueError("所选文件为空")
-            if len(raw) > MAX_OFFICE_RAW_BYTES:
-                raise ValueError("文档体积超出上限")
-            fname = unicodedata.normalize("NFC", fpath.name)
-            norm_mime, _ = normalize_doc_mime_and_ext(fname, "")
-            with self._lock:
-                aid, saved_mime = self._vault.save_asset_bytes(raw, mime=norm_mime)
-            doc_kind = classify_doc_kind(fname, saved_mime)
-            diag_logger.record("DOC", "DOC-IMPORT", "office_pick_file", ok=True, detail=f"kind={doc_kind}")
-            return {
-                "ok": True,
-                "assetId": aid,
-                "fileName": fname,
-                "mime": saved_mime,
-                "docKind": doc_kind,
-                "sizeBytes": len(raw),
-            }
-        except Exception as exc:
-            diag_logger.record("DOC", "DOC-IMPORT_ERR", "office_pick_file", ok=False, detail=str(exc))
-            return self._map_exception(exc)
+    def office_pick_file(self, note_id: str | None = None) -> dict[str, Any]:
+        return self.office_import_attachment("", "", note_id=note_id)
 
     def office_create_blank(self, kind: str = "doc") -> dict[str, Any]:
         from ..office_codec import create_blank_office_bytes

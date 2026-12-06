@@ -6,6 +6,16 @@ from .ai_services_api import AiServicesApiMixin
 from .diag import DiagLogger, VALID_DIAG_DOMAINS, diag_logger, sanitize_diag_text
 from .media_office_api import MediaOfficeApiMixin, SAFE_EXTERNAL_DOC_EXTS
 from .notes_api import NotesApiMixin
+from .pdf_export_api import (
+    A4_DPI,
+    A4_HEIGHT_PX,
+    A4_WIDTH_PX,
+    PdfExportApiMixin,
+    composite_strokes_on_image,
+    normalize_pdf_page_annotations,
+    render_note_long_pil,
+    slice_long_image_to_a4_pages,
+)
 from .offline_ai import (
     detect_script_lang,
     ensure_offline_models,
@@ -37,7 +47,12 @@ from .registry import (
 from .relay_gate import RELAY_MODES, RELAY_SERVICES, RelayGate
 from .sync_lan_api import AUTOPUSH_DEBOUNCE_SEC, DEFAULT_SYNC_LABEL, SYNC_STATE_MAP, SyncLanApiMixin
 
+PDFExportApiMixin = PdfExportApiMixin
+
 __all__ = [
+    "A4_DPI",
+    "A4_HEIGHT_PX",
+    "A4_WIDTH_PX",
     "AUTOPUSH_DEBOUNCE_SEC",
     "AiServicesApiMixin",
     "AttachmentBlockRegistry",
@@ -47,7 +62,8 @@ __all__ = [
     "MediaOfficeApiMixin",
     "NoteTypeDescriptor",
     "NoteTypeRegistry",
-    "NotesApiMixin",
+    "PDFExportApiMixin",
+    "PdfExportApiMixin",
     "QC_WINDOW_HEIGHT",
     "QC_WINDOW_WIDTH",
     "QuickCaptureApiMixin",
@@ -60,10 +76,12 @@ __all__ = [
     "SyncLanApiMixin",
     "VALID_DIAG_DOMAINS",
     "attachment_block_registry",
+    "composite_strokes_on_image",
     "detect_script_lang",
     "diag_logger",
     "ensure_offline_models",
     "extract_inline_tags",
+    "normalize_pdf_page_annotations",
     "note_type_registry",
     "offline_models_ready",
     "offline_ocr_ping",
@@ -72,7 +90,9 @@ __all__ = [
     "offline_translate_text",
     "offline_voice_ping",
     "read_system_clipboard",
+    "render_note_long_pil",
     "resolve_offline_models_dir",
     "sanitize_diag_text",
+    "slice_long_image_to_a4_pages",
     "unload_offline_models",
 ]
