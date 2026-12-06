@@ -25,6 +25,13 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
+import {
+  applyLockedNoteChrome,
+  handleNoteLockButtonClick,
+  refreshBiometricStatus,
+  renderLockedNoteGate,
+  syncNoteLockButtonUI,
+} from './note_lock.js';
 import { mountGraphView } from './graph_view.js';
 import { mountTodoBoard } from './todo_board.js';
 import { mountNodeLinksCompanion } from './editors/node-links-companion.js';
@@ -79,6 +86,7 @@ const state = {
   notes: [],
   templates: [],
   activeNote: null,
+  activeNoteLocked: false,
   activeEditor: null,
   filterType: 'all',
   filterView: 'all', // 'all' | 'favorite' | 'trash' | 'notebook'
@@ -153,6 +161,7 @@ const els = {
   btnNotePushSync: $('btn-note-push-sync'),
   btnNoteAutoPush: $('btn-note-autopush'),
   btnNotePreview: $('btn-note-preview'),
+  btnNoteLock: $('btn-note-lock'),
   btnNotePin: $('btn-note-pin'),
   btnNoteFav: $('btn-note-fav'),
   btnNoteDup: $('btn-note-dup'),
@@ -300,6 +309,7 @@ async function enterWorkspace(bundle) {
   }
 
   await refreshNoteList();
+  refreshBiometricStatus(api);
   renderNavSection();
   refreshTodoPendingCount();
   startTodoReminderMonitor();
@@ -408,6 +418,7 @@ function renderNoteList() {
         .slice(0, 2)
         .map((t) => `<span class="mini-tag">#${escapeHtml(t)}</span>`)
         .join('');
+      const lockMark = n.noteLocked ? `<span class="note-lock-mini" title="已加锁">${icons.ui('lock', 11)}</span>` : '';
       const badges = `${n.pinned ? icons.ui('pin', 12) : ''}${n.favorite ? icons.ui('starFilled', 12) : ''}`;
       const syncDot =
         n.syncBadge === 'dirty'
@@ -421,16 +432,20 @@ function renderNoteList() {
         : `<button class="icon-btn" data-card-act="pin" title="${n.pinned ? '取消置顶' : '置顶'}">${icons.ui('pin', 13)}</button>
            <button class="icon-btn" data-card-act="fav" title="${n.favorite ? '取消星标' : '星标'}">${icons.ui(n.favorite ? 'starFilled' : 'star', 13)}</button>
            <button class="icon-btn" data-card-act="trash" title="移入回收站">${icons.ui('trash', 13)}</button>`;
+      const metaLeft = n.noteLocked
+        ? `<span class="note-locked-excerpt">${escapeHtml(n.excerpt || '已加锁')}</span>`
+        : tagsHtml || (n.type === 'voice' ? '语音' : MODE_META[n.type]?.label || '');
 
       return `
         <div class="note-card${isActive ? ' active' : ''}" data-note-id="${escapeHtml(n.id)}" data-pinned="${n.pinned ? '1' : '0'}">
           <div class="note-card-header">
             <span class="note-type-dot type-${escapeHtml(n.type)}">${n.type === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(n.type, 13)}</span>
             <span class="note-card-title">${escapeHtml(n.title || '无标题笔记')}</span>
+            ${lockMark}
             ${badges ? `<span class="note-card-badges">${badges}</span>` : ''}
           </div>
           <div class="note-card-meta">
-            <span class="note-card-tags">${tagsHtml || (n.type === 'voice' ? '语音' : MODE_META[n.type]?.label || '')}</span>
+            <span class="note-card-tags">${metaLeft}</span>
             <span style="display:inline-flex;align-items:center;gap:4px;">${syncDot}<span>${formatTime(n.updatedAt)}</span></span>
           </div>
           <div class="note-card-actions">${quickActions}</div>
@@ -546,6 +561,7 @@ function syncNoteChromeVisibility(hasNote) {
     els.titleInput.value = '';
     els.btnReturnSource.classList.add('hidden');
   }
+  els.titleInput.readOnly = false;
   els.titleInput.classList.toggle('hidden', !show);
   els.modeBadge.classList.toggle('hidden', !show);
   els.noteMetaBar.classList.toggle('hidden', !show);
@@ -629,6 +645,7 @@ async function openNoteById(noteId, jumpMeta = null) {
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
+  state.activeNoteLocked = false;
   if (prevEditor?.destroy) {
     try {
       prevEditor.destroy();
@@ -650,18 +667,89 @@ async function openNoteById(noteId, jumpMeta = null) {
     const meta = MODE_META[res.note.type] || MODE_META.text;
     els.modeBadge.innerHTML = `${icons.ui(meta.icon, 13)}<span>${meta.label}</span>`;
   }
+
+  if (res.locked) {
+    if (state.historyOpen) {
+      state.historyOpen = false;
+      els.btnToggleHistory.classList.remove('active');
+      els.historyDrawer.classList.add('hidden');
+    }
+    state.activeNoteLocked = true;
+    applyLockedNoteChrome(els, true);
+    renderNoteList();
+    await renderLockedNoteGate(els.editorMount, res.note, {
+      api,
+      state,
+      icons,
+      escapeHtml,
+      onNoteUnlocked: async (unlockedNote, summary) => {
+        if (state.activeNote?.id !== res.note.id) return;
+        const idx = state.notes.findIndex((x) => x.id === res.note.id);
+        if (idx >= 0 && summary) state.notes[idx] = { ...state.notes[idx], ...summary };
+        refreshTodoPendingCount();
+        await mountNoteEditorInstance(unlockedNote, ++state.openSeq);
+      },
+    });
+    return true;
+  }
+
+  return await mountNoteEditorInstance(res.note, mySeq);
+}
+
+async function lockActiveNoteInStage(noteId, summary = null) {
+  const mySeq = ++state.openSeq;
+  if (state.historyOpen) {
+    state.historyOpen = false;
+    els.btnToggleHistory.classList.remove('active');
+    els.historyDrawer.classList.add('hidden');
+  }
+  unmountLinksCompanion();
+  const prevEditor = state.activeEditor;
+  state.activeEditor = null;
+  if (prevEditor?.destroy) {
+    try {
+      prevEditor.destroy();
+    } catch {}
+  }
+  const lockedRes = await api.get_note(noteId);
+  if (mySeq !== state.openSeq || !lockedRes?.ok || !lockedRes.note) return;
+  state.activeNote = lockedRes.note;
+  state.activeNoteLocked = true;
+  syncNoteChromeVisibility(true);
+  applyLockedNoteChrome(els, true);
+  renderNoteList();
+  await renderLockedNoteGate(els.editorMount, lockedRes.note, {
+    api,
+    state,
+    icons,
+    escapeHtml,
+    onNoteUnlocked: async (unlockedNote, nextSummary) => {
+      if (state.activeNote?.id !== noteId) return;
+      const idx = state.notes.findIndex((x) => x.id === noteId);
+      if (idx >= 0 && (nextSummary || summary)) state.notes[idx] = { ...state.notes[idx], ...(nextSummary || summary) };
+      refreshTodoPendingCount();
+      await mountNoteEditorInstance(unlockedNote, ++state.openSeq);
+    },
+  });
+}
+
+async function mountNoteEditorInstance(noteObj, mySeq) {
+  state.activeNote = noteObj;
+  state.activeNoteLocked = false;
+  syncNoteChromeVisibility(true);
+  els.titleInput.value = noteObj.title || '';
   renderNoteMetaBar();
   renderNoteList();
 
   // 动态挂载对应模式编辑器
   els.editorMount.innerHTML = '';
-  const modulePath = noteTypeRegistry.resolveModulePath(res.note.type) || EDITOR_MODULES[res.note.type] || EDITOR_MODULES.text;
+  const modulePath = noteTypeRegistry.resolveModulePath(noteObj.type) || EDITOR_MODULES[noteObj.type] || EDITOR_MODULES.text;
   try {
     const mod = await import(modulePath);
-    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) return false;
-    const ctx = buildEditorContext(res.note.id);
-    const inst = mod.createEditor(els.editorMount, structuredClone(res.note), ctx);
-    if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) {
+    if (mySeq !== state.openSeq || state.activeNote?.id !== noteObj.id) return false;
+    const ctx = buildEditorContext(noteObj.id);
+    const inst = mod.createEditor(els.editorMount, structuredClone(noteObj), ctx);
+    if (mySeq !== state.openSeq || state.activeNote?.id !== noteObj.id) {
       try {
         inst?.destroy?.();
       } catch {}
@@ -681,11 +769,11 @@ async function openNoteById(noteId, jumpMeta = null) {
             : state.activeNote?.content,
         onFlushSave: () => flushPendingSave(),
         onNodeLinksUpdated: (nextNodeLinks, updatedAt, syncMeta, summary) => {
-          if (!state.activeNote || state.activeNote.id !== res.note.id) return;
+          if (!state.activeNote || state.activeNote.id !== noteObj.id) return;
           state.activeNote.content = { ...(state.activeNote.content || {}), nodeLinks: structuredClone(nextNodeLinks) };
           if (updatedAt) state.activeNote.updatedAt = updatedAt;
           if (syncMeta) state.activeNote.syncMeta = syncMeta;
-          const sIdx = state.notes.findIndex((x) => x.id === res.note.id);
+          const sIdx = state.notes.findIndex((x) => x.id === noteObj.id);
           if (sIdx >= 0 && summary) {
             state.notes[sIdx] = { ...state.notes[sIdx], ...summary };
             renderNoteList();
@@ -706,7 +794,7 @@ async function openNoteById(noteId, jumpMeta = null) {
     console.error('Failed to mount editor:', modulePath, err);
     els.editorMount.innerHTML = `
       <div class="empty-state">
-        <div class="empty-state-icon">${icons.modeIcon(res.note.type, 26)}</div>
+        <div class="empty-state-icon">${icons.modeIcon(noteObj.type, 26)}</div>
         <div>编辑器模块暂不可用</div>
       </div>
     `;
@@ -778,7 +866,7 @@ function buildEditorContext(noteId) {
 /** 离屏渲染指定画板/导图/拓扑笔记并生成加密快照资产 */
 async function captureNoteSnapshotAsset(sourceNoteId) {
   const res = await api.get_note(sourceNoteId);
-  if (!res.ok || !res.note) return null;
+  if (!res.ok || !res.note || res.locked) return null;
   const srcNote = res.note;
   const modPath = noteTypeRegistry.has(srcNote.type) ? noteTypeRegistry.resolveModulePath(srcNote.type) : EDITOR_MODULES[srcNote.type];
   if (!modPath) return null;
@@ -866,6 +954,7 @@ function renderNoteMetaBar() {
   els.btnNoteTrash.title = isTrashed ? '还原' : '移入回收站';
 
   const summary = state.notes.find((x) => x.id === n.id);
+  syncNoteLockButtonUI(els.btnNoteLock, n, summary, icons);
   const peersMap = n.syncMeta?.peers || {};
   const peerList = Object.values(peersMap);
   const hasSyncPeers = peerList.length > 0 || (summary && summary.syncBadge && summary.syncBadge !== 'none');
@@ -928,6 +1017,7 @@ async function openGraphView() {
   unmountTodoBoard();
   unmountGraphView();
   state.graphViewOpen = true;
+  state.activeNoteLocked = false;
   syncNoteChromeVisibility(false);
   renderNavSection();
   renderNoteList();
@@ -986,6 +1076,7 @@ async function openTodoBoardView() {
   unmountTodoBoard();
   unmountGraphView();
   state.todoBoardOpen = true;
+  state.activeNoteLocked = false;
   syncNoteChromeVisibility(false);
   renderNavSection();
   renderNoteList();
@@ -1044,6 +1135,7 @@ function renderEmptyStage() {
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
+  state.activeNoteLocked = false;
   if (prevEditor?.destroy) {
     try {
       prevEditor.destroy();
@@ -1186,6 +1278,7 @@ async function triggerLock() {
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
+  state.activeNoteLocked = false;
   if (prevEditor?.destroy) {
     try {
       prevEditor.destroy();
@@ -1248,6 +1341,7 @@ function initStaticUI() {
   if (els.btnQuickCapture) els.btnQuickCapture.innerHTML = `${icons.ui('zap', 13)}<span>速记</span>`;
   els.btnNewNote.innerHTML = `${icons.ui('plus', 14)}<span>新建</span>`;
   if (els.btnNotePreview) els.btnNotePreview.innerHTML = PRESENTER_ICON_SVG;
+  if (els.btnNoteLock) els.btnNoteLock.innerHTML = icons.ui('unlock', 15);
   els.btnNotePin.innerHTML = icons.ui('pin', 15);
   els.btnNoteFav.innerHTML = icons.ui('star', 15);
   els.btnNoteDup.innerHTML = icons.ui('duplicate', 15);
@@ -1333,7 +1427,7 @@ function initStaticUI() {
 
   // 标题内联编辑
   els.titleInput.addEventListener('input', () => {
-    if (!state.activeNote) return;
+    if (!state.activeNote || state.activeNoteLocked) return;
     state.activeNote.title = els.titleInput.value;
     scheduleSave();
   });
@@ -1464,22 +1558,22 @@ function initStaticUI() {
           state.todoBoardCtrl?.refresh?.();
           notify('已从回收站还原', 'info');
         } else if (act === 'pin' || act === 'fav') {
-          if (state.activeNote?.id === noteId) {
+          if (state.activeNote?.id === noteId && !state.activeNoteLocked) {
             if (!(await flushPendingSave())) return;
           }
-          const res = await api.get_note(noteId);
+          const curCard = state.notes.find((x) => x.id === noteId);
+          if (!curCard) return;
+          const nextPin = act === 'pin' ? !curCard.pinned : null;
+          const nextFav = act === 'fav' ? !curCard.favorite : null;
+          const saveRes = await api.set_note_flags(noteId, nextPin, nextFav);
           if (!state.status?.unlocked) return;
-          if (res.ok && res.note) {
-            if (act === 'pin') res.note.pinned = !res.note.pinned;
-            if (act === 'fav') res.note.favorite = !res.note.favorite;
-            const saveRes = await api.save_note(res.note);
-            if (!state.status?.unlocked) return;
+          if (saveRes?.ok) {
             if (state.activeNote?.id === noteId) {
-              state.activeNote.pinned = res.note.pinned;
-              state.activeNote.favorite = res.note.favorite;
-              const sm = saveRes?.syncMeta || saveRes?.summary?.syncMeta;
+              if (nextPin !== null) state.activeNote.pinned = nextPin;
+              if (nextFav !== null) state.activeNote.favorite = nextFav;
+              const sm = saveRes.syncMeta || saveRes.summary?.syncMeta;
               if (sm) state.activeNote.syncMeta = sm;
-              renderNoteMetaBar();
+              if (!state.activeNoteLocked) renderNoteMetaBar();
             }
             await refreshNoteList();
           }
@@ -1533,6 +1627,26 @@ function initStaticUI() {
       closeModals,
       escapeHtml,
       notify,
+    });
+  });
+
+  els.btnNoteLock?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    handleNoteLockButtonClick(els.btnNoteLock, {
+      api,
+      state,
+      els,
+      icons,
+      escapeHtml,
+      notify,
+      closePopovers,
+      closeModals,
+      openPopoverNear,
+      flushPendingSave,
+      refreshNoteList,
+      renderNoteMetaBar,
+      refreshTodoPendingCount,
+      lockActiveNoteInStage,
     });
   });
 
@@ -1639,6 +1753,7 @@ function initStaticUI() {
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (state.status?.unlocked && state.activeNote) {
+        if (state.activeNoteLocked) return;
         state.pendingSave = true;
         flushPendingSave().then((ok) => {
           if (ok) notify('已保存', 'info');
