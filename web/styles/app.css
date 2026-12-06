@@ -4110,6 +4110,120 @@ body.is-dragging-note .ocr-result-card {
   pointer-events: none;
 }
 
+/* 单篇笔记二级隐私锁 */
+.note-lock-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  opacity: 0.86;
+  flex-shrink: 0;
+}
 
+.note-locked-excerpt {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
 
+#btn-note-lock.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.note-lock-gate {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
+  padding: 28px;
+}
+
+.note-lock-card {
+  width: 100%;
+  max-width: 332px;
+  padding: 28px 26px 24px;
+  border-radius: var(--radius-modal);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-md), var(--glaze-top);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.note-lock-card.shake {
+  animation: run-shake 360ms var(--ease-run);
+}
+
+.note-lock-emblem {
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.note-lock-title {
+  max-width: 100%;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.note-lock-status {
+  margin: 4px 0 18px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.note-lock-gate-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.note-lock-btn {
+  width: 100%;
+  height: 36px;
+  justify-content: center;
+}
+
+.note-lock-modal-card {
+  max-width: 360px;
+}
+
+.note-lock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.note-lock-bio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 2px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.note-lock-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 
