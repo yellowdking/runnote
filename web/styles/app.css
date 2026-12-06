@@ -1436,6 +1436,71 @@ html[data-platform="macos"] body {
   -webkit-user-select: text;
 }
 
+.search-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.search-scope-pill {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.search-scope-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.search-scope-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.local-snap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.local-snap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft, rgba(0, 0, 0, 0.025));
+}
+
+.local-snap-meta {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.local-snap-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.local-snap-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+
 .search-results {
   max-height: 360px;
   overflow-y: auto;
