@@ -34,9 +34,9 @@ from .vault_codec import (
     _strip_html, apply_incoming_sync_note_in_vault, canonical_json_str, compute_note_content_hash,
     default_config, default_sync_meta, empty_all_trash_in_vault, export_vault_archive, extract_search_and_excerpt, html_to_markdown,
     list_note_history_files, make_index_entry, markdown_to_html, max_peer_sync_epoch_in_vault,
-    mutate_peer_meta_in_vault, normalize_ocr_host_port, prune_orphan_asset_files, public_summary,
+    mutate_peer_meta_in_vault, normalize_ocr_endpoint, normalize_ocr_host_port, prune_orphan_asset_files, public_summary,
     purge_expired_trash_in_vault, rank_note_search_results, read_encrypted_asset_file,
-    read_note_history_file, resolve_app_dir, resolve_data_dir, save_encrypted_asset_file,
+    read_note_history_file, resolve_app_dir, resolve_data_dir, save_encrypted_asset_bytes, save_encrypted_asset_file,
     summarize_sync_meta, utc_now_iso, validate_and_stage_restore_archive, write_note_history_file,
 )
 
@@ -192,42 +192,9 @@ class VaultManager:
         self._tighten_posix_perms()
 
     def _migrate_ocr_config_dict(self, loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
-        """Migrate legacy OCR config to `{mode, host, port, autoIndex}` without leaking builtin IP."""
-        defaults = copy.deepcopy(default_config()["ocr"])
-        if not isinstance(loaded_ocr, dict):
-            return defaults, False
-        changed = False
-        auto_index = bool(loaded_ocr.get("autoIndex", True))
-        host = str(loaded_ocr.get("host") or "").strip()
-        port = loaded_ocr.get("port", DEFAULT_OCR_PORT)
+        from .ocr_client import migrate_ocr_config_dict
 
-        if "apiKey" in loaded_ocr or "endpoint" in loaded_ocr:
-            changed = True
-        if not host and loaded_ocr.get("endpoint"):
-            try:
-                host, port = normalize_ocr_host_port(str(loaded_ocr["endpoint"]), port)
-            except ValueError:
-                host, port = "", DEFAULT_OCR_PORT
-        else:
-            try:
-                host, port = normalize_ocr_host_port(host, port)
-            except ValueError:
-                host, port = "", DEFAULT_OCR_PORT
-
-        from .ocr_client import is_builtin_ocr_host
-
-        if host and is_builtin_ocr_host(host):
-            host = ""
-            changed = True
-
-        raw_mode = str(loaded_ocr.get("mode") or "").strip().lower()
-        if raw_mode not in ("builtin", "custom"):
-            mode = "custom" if host else "builtin"
-            changed = True
-        else:
-            mode = raw_mode
-
-        return {"mode": mode, "host": host, "port": int(port), "autoIndex": auto_index}, changed
+        return migrate_ocr_config_dict(loaded_ocr)
 
     def _ensure_index_sort_orders(self) -> bool:
         """Ensure every index entry has numeric sortOrder & sync summary fields."""
@@ -478,7 +445,8 @@ class VaultManager:
                     continue
         loaded_notes.sort(key=lambda n: n.get("updatedAt") or "", reverse=True)
         for idx, note in enumerate(loaded_notes):
-            rebuilt[note["id"]] = make_index_entry(note, fallback_sort_order=float(idx) * SORT_STEP)
+            ocr_txt = str((note.get("syncMeta") or {}).get("ocrText") or note.get("ocrText") or "")
+            rebuilt[note["id"]] = make_index_entry(note, prev_ocr_text=ocr_txt, fallback_sort_order=float(idx) * SORT_STEP)
         self._index = rebuilt
         self._persist_index()
 
@@ -684,110 +652,46 @@ class VaultManager:
     def save_voice_config(
         self,
         host: str = "",
-        port: int | str | None = 18630,
+        port: int | str | None = None,
         mode: str = "",
+        scheme: str = "",
     ) -> dict[str, Any]:
         self._require_unlocked()
         from .voice_client import normalize_voice_config_for_save
 
-        self._config["voice"] = normalize_voice_config_for_save(self._config.get("voice"), host=host, port=port, mode=mode)
+        self._config["voice"] = normalize_voice_config_for_save(
+            self._config.get("voice"), host=host, port=port, mode=mode, scheme=scheme
+        )
         self._persist_config()
         return self.get_voice_public_config()
 
     @_synchronized
     def get_ocr_public_config(self) -> dict[str, Any]:
         self._require_unlocked()
-        from .ocr_client import has_builtin_ocr, is_builtin_ocr_host
+        from .ocr_client import get_ocr_public_config_dict
 
-        ocr_cfg = self._config.get("ocr") or {}
-        host = str(ocr_cfg.get("host") or "").strip()
-        if host and is_builtin_ocr_host(host):
-            host = ""
-        port = int(ocr_cfg.get("port") or DEFAULT_OCR_PORT)
-        auto_index = bool(ocr_cfg.get("autoIndex", True))
-        raw_mode = str(ocr_cfg.get("mode") or "").strip().lower()
-        mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
-        has_builtin = has_builtin_ocr()
-        if mode == "builtin":
-            configured = bool(has_builtin)
-            status_text = "官方中继"
-        else:
-            configured = bool(host)
-            status_text = "自定义中继" if host else "未配置自定义中继"
-        return {
-            "mode": mode,
-            "hasBuiltinOcr": has_builtin,
-            "host": host,
-            "port": port,
-            "autoIndex": auto_index,
-            "configured": configured,
-            "statusText": status_text,
-        }
+        return get_ocr_public_config_dict(self._config.get("ocr"))
 
     @_synchronized
     def save_ocr_config(
         self,
         host: str = "",
-        port: int | str | None = DEFAULT_OCR_PORT,
+        port: int | str | None = None,
         auto_index: bool = True,
         mode: str = "",
+        scheme: str = "",
     ) -> dict[str, Any]:
         self._require_unlocked()
-        from .ocr_client import is_builtin_ocr_host
+        from .ocr_client import normalize_ocr_config_for_save
 
-        cur_ocr = self._config.get("ocr") if isinstance(self._config.get("ocr"), dict) else {}
-        cur_host = str(cur_ocr.get("host") or "").strip()
-        if cur_host and is_builtin_ocr_host(cur_host):
-            cur_host = ""
-        cur_port = int(cur_ocr.get("port") or DEFAULT_OCR_PORT)
-
-        raw_host = str(host or "").strip()
-        raw_mode = str(mode or "").strip().lower()
-        if raw_mode == "":
-            eff_mode = "custom" if raw_host else "builtin"
-        elif raw_mode in ("builtin", "custom"):
-            eff_mode = raw_mode
-        else:
-            raise ValueError("无效的中继模式")
-
-        if eff_mode == "builtin":
-            if raw_host:
-                try:
-                    cand_host, cand_port = normalize_ocr_host_port(raw_host, port)
-                    if is_builtin_ocr_host(cand_host):
-                        cand_host = ""
-                    saved_host, saved_port = cand_host, int(cand_port)
-                except ValueError:
-                    saved_host, saved_port = cur_host, cur_port
-            elif raw_mode == "builtin":
-                saved_host = cur_host
-                try:
-                    _, p_val = _parse_host_port_fallback("", port)
-                    saved_port = int(p_val)
-                except ValueError:
-                    saved_port = cur_port
-            else:
-                saved_host = ""
-                _, p_val = _parse_host_port_fallback("", port)
-                saved_port = int(p_val)
-        else:
-            if not raw_host:
-                raise ValueError("请输入服务地址")
-            clean_host, clean_port = normalize_ocr_host_port(raw_host, port)
-            if is_builtin_ocr_host(clean_host):
-                saved_host = ""
-                saved_port = int(clean_port)
-                eff_mode = "builtin"
-            else:
-                saved_host = clean_host
-                saved_port = int(clean_port)
-
-        self._config["ocr"] = {
-            "mode": eff_mode,
-            "host": saved_host,
-            "port": int(saved_port),
-            "autoIndex": bool(auto_index),
-        }
+        self._config["ocr"] = normalize_ocr_config_for_save(
+            self._config.get("ocr"),
+            host=host,
+            port=port,
+            auto_index=auto_index,
+            mode=mode,
+            scheme=scheme,
+        )
         self._persist_config()
         return self.get_ocr_public_config()
 
@@ -810,6 +714,7 @@ class VaultManager:
         for k, v in cfg.items():
             if k in allowed_keys:
                 self._config[k] = v
+        persisted = False
         if isinstance(cfg.get("ocr"), dict):
             ocr_in = cfg["ocr"]
             cur = self.get_ocr_public_config()
@@ -818,16 +723,20 @@ class VaultManager:
                 port=ocr_in.get("port", cur["port"]),
                 auto_index=ocr_in.get("autoIndex", cur["autoIndex"]),
                 mode=ocr_in.get("mode", ""),
+                scheme=ocr_in.get("scheme", ""),
             )
-        elif isinstance(cfg.get("voice"), dict):
+            persisted = True
+        if isinstance(cfg.get("voice"), dict):
             v_in = cfg["voice"]
             v_cur = self.get_voice_public_config()
             self.save_voice_config(
                 host=v_in.get("host", v_cur["host"]),
                 port=v_in.get("port", v_cur["port"]),
                 mode=v_in.get("mode", ""),
+                scheme=v_in.get("scheme", ""),
             )
-        else:
+            persisted = True
+        if not persisted:
             self._persist_config()
         return self.get_public_config()
 
@@ -907,6 +816,7 @@ class VaultManager:
             "sketch": "未命名涂鸦画板",
             "mindmap": "未命名思维导图",
             "topology": "未命名网络拓扑",
+            "voice": "未命名语音笔记",
         }
         sort_order = payload.get("sortOrder")
         if sort_order is None:
@@ -917,7 +827,7 @@ class VaultManager:
             "schemaVersion": 2,
             "id": note_id,
             "type": ntype,
-            "title": (payload.get("title") or "").strip() or default_titles[ntype],
+            "title": (payload.get("title") or "").strip() or default_titles.get(ntype, "未命名笔记"),
             "notebookId": payload.get("notebookId"),
             "tags": [str(t).strip() for t in (payload.get("tags") or []) if str(t).strip()],
             "pinned": pinned,
@@ -1223,6 +1133,7 @@ class VaultManager:
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
 
+        prev_ocr = str(existing_meta.get("ocrText") or "")
         if existing_disk is not None:
             disk_sync = _normalize_sync_meta(existing_disk.get("syncMeta"), existing_disk)
             if isinstance(note.get("syncMeta"), dict):
@@ -1230,12 +1141,16 @@ class VaultManager:
                 disk_sync["ocrAssetIds"] = list(dict.fromkeys([*disk_sync["ocrAssetIds"], *client_sync["ocrAssetIds"]]))
                 if client_sync["rev"] > disk_sync["rev"]:
                     disk_sync["rev"] = client_sync["rev"]
+                if not disk_sync.get("ocrText") and client_sync.get("ocrText"):
+                    disk_sync["ocrText"] = client_sync["ocrText"]
             prev_sync = disk_sync
         else:
             prev_sync = _normalize_sync_meta(
                 note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else None,
                 clean_note,
             )
+        eff_ocr = str(prev_sync.get("ocrText") or prev_ocr)[:4000]
+        prev_sync["ocrText"] = eff_ocr
         new_hash = compute_note_content_hash(clean_note)
         if existing_disk is not None and new_hash != prev_sync["contentHash"]:
             prev_sync["rev"] = int(prev_sync.get("rev", 1)) + 1
@@ -1246,8 +1161,7 @@ class VaultManager:
 
         blob = encrypt_json(clean_note, dek, kind=KIND_NOTE, file_id=note_id)
         atomic_write_bytes(note_path, blob)
-        prev_ocr = str(existing_meta.get("ocrText", ""))
-        self._index[note_id] = make_index_entry(clean_note, prev_ocr_text=prev_ocr)
+        self._index[note_id] = make_index_entry(clean_note, prev_ocr_text=eff_ocr)
         self._persist_index()
 
         if not skip_auto_history and not clean_note["trashed"]:
@@ -1367,8 +1281,7 @@ class VaultManager:
 
     @_synchronized
     def update_note_ocr_text(self, note_id: str, ocr_text: str, append: bool = True) -> dict[str, Any]:
-        """Persist OCR-extracted text inside index.enc for instant Ctrl+K search."""
-        self._require_unlocked()
+        dek = self._require_unlocked()
         entry = self._index.get(note_id)
         if entry is None:
             raise FileNotFoundError("找不到该笔记")
@@ -1381,6 +1294,17 @@ class VaultManager:
         else:
             merged = cleaned
         merged = merged[:4000]
+        npath = self._note_path(note_id)
+        if npath.is_file():
+            try:
+                note = decrypt_json(npath.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=note_id)
+                smeta = _normalize_sync_meta(note.get("syncMeta"), note)
+                if smeta.get("ocrText", "") != merged:
+                    smeta["ocrText"] = merged
+                    note["syncMeta"] = smeta
+                    atomic_write_bytes(npath, encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id))
+            except VaultCorruptionError:
+                pass
         updated = merged != entry.get("ocrText", "")
         if updated:
             entry["ocrText"] = merged
@@ -1393,7 +1317,6 @@ class VaultManager:
 
     @_synchronized
     def update_note_ocr(self, note_id: str, text: str, *, append: bool = False) -> bool:
-        """Backward-compatible wrapper around update_note_ocr_text."""
         self._require_unlocked()
         if note_id not in self._index:
             return False
@@ -1412,6 +1335,7 @@ class VaultManager:
             self._last_snapshot_meta.pop(note_id, None)
             self._index.pop(note_id, None)
             self._persist_index()
+            self.prune_orphan_assets(min_age_sec=300.0)
         else:
             note = self.get_note(note_id)
             note["trashed"] = True
@@ -1436,7 +1360,7 @@ class VaultManager:
         if index_dirty:
             self._persist_index()
         if purged > 0:
-            self.prune_orphan_assets()
+            self.prune_orphan_assets(min_age_sec=300.0, now_sec=now_sec)
         return purged
 
     @_synchronized
@@ -1445,7 +1369,7 @@ class VaultManager:
         removed = empty_all_trash_in_vault(self)
         if removed > 0:
             self._persist_index()
-            self.prune_orphan_assets()
+            self.prune_orphan_assets(min_age_sec=300.0)
         return removed
 
     @_synchronized
@@ -1519,6 +1443,11 @@ class VaultManager:
     # ---- Assets & Orphan GC ----
 
     @_synchronized
+    def save_asset_bytes(self, raw_bytes: bytes, mime: str = "application/octet-stream") -> tuple[str, str]:
+        dek = self._require_unlocked()
+        return save_encrypted_asset_bytes(self.assets_dir, dek, raw_bytes, mime=mime)
+
+    @_synchronized
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
         dek = self._require_unlocked()
         return save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime)
@@ -1583,9 +1512,11 @@ class VaultManager:
         return data_url, mime
 
     @_synchronized
-    def prune_orphan_assets(self) -> int:
+    def prune_orphan_assets(self, min_age_sec: float = 0.0, *, now_sec: float | None = None) -> int:
         dek = self._require_unlocked()
-        return prune_orphan_asset_files(self.assets_dir, self.notes_dir, self.history_dir, dek)
+        return prune_orphan_asset_files(
+            self.assets_dir, self.notes_dir, self.history_dir, dek, min_age_sec=min_age_sec, now_sec=now_sec
+        )
 
     @_synchronized
     def export_backup(self, dest_path: str | Path) -> int:
