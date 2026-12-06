@@ -322,6 +322,8 @@ def run_self_test() -> int:
     web_dir = resolve_web_dir()
     if not (web_dir / "index.html").is_file():
         raise RuntimeError(f"Missing bundled frontend index.html in {web_dir}")
+    if not (web_dir / "quick_capture.html").is_file():
+        raise RuntimeError(f"Missing bundled frontend quick_capture.html in {web_dir}")
 
     fast_kdf = {
         "algorithm": "argon2id",
@@ -510,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
                 tray.stop()
             except Exception:
                 pass
+        api.quick_capture_destroy()
         _ui_call(window.destroy)
         if sys.platform == "darwin":
             stop_macos_event_loop()
@@ -518,11 +521,7 @@ def main(argv: list[str] | None = None) -> int:
         _bring_window_to_front(window)
 
     def _on_tray_quick_capture():
-        _bring_window_to_front(window)
-        try:
-            window.evaluate_js("window.__runnoteOpenQuickCapture && window.__runnoteOpenQuickCapture()")
-        except Exception:
-            pass
+        api.trigger_global_quick_capture(bring_main_front_fn=lambda: _bring_window_to_front(window))
 
     def _lock_vault_safely(bring_front_if_no_password: bool = False) -> None:
         if not lock_guard.acquire(blocking=False):

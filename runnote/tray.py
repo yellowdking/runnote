@@ -830,7 +830,7 @@ class RunNoteTray:
                     menu = AppKit.NSMenu.alloc().initWithTitle_("润记")
                     for title, action in (
                         ("打开润记", "onShow:"),
-                        ("全局速记", "onQuickCapture:"),
+                        ("速记", "onQuickCapture:"),
                         ("锁屏", "onLock:"),
                         (None, None),
                         ("退出", "onQuit:"),
@@ -1006,7 +1006,7 @@ class RunNoteTray:
             return
         try:
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_SHOW, "打开润记")
-            _user32.AppendMenuW(hmenu, MF_STRING, MENU_QUICK_CAPTURE, "全局速记")
+            _user32.AppendMenuW(hmenu, MF_STRING, MENU_QUICK_CAPTURE, "速记")
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_LOCK, "锁屏")
             _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_QUIT, "退出")

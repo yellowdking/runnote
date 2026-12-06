@@ -13,6 +13,7 @@ from .domains.ai_services_api import AiServicesApiMixin
 from .domains.diag import _decode_data_url, _err, diag_logger
 from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixin
 from .domains.notes_api import NotesApiMixin
+from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
 from .domains.sync_lan_api import (
     AUTOPUSH_DEBOUNCE_SEC,
     DEFAULT_SYNC_LABEL,
@@ -26,6 +27,8 @@ from .vault import VaultLockedError, VaultManager
 __all__ = [
     "AUTOPUSH_DEBOUNCE_SEC",
     "DEFAULT_SYNC_LABEL",
+    "QuickCaptureApiMixin",
+    "QuickCaptureWindowController",
     "RunNoteApi",
     "SAFE_EXTERNAL_DOC_EXTS",
     "SYNC_STATE_MAP",
@@ -37,6 +40,7 @@ __all__ = [
 
 class RunNoteApi(
     NotesApiMixin,
+    QuickCaptureApiMixin,
     MediaOfficeApiMixin,
     AiServicesApiMixin,
     SyncLanApiMixin,
@@ -48,12 +52,15 @@ class RunNoteApi(
         vault: VaultManager,
         *,
         on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
+        clipboard_provider_override: Callable[[], dict[str, Any]] | None = None,
     ):
         self._vault = vault
         self._lock = threading.RLock()
         self._window: Any = None
         self._current_theme: str = "light"
         self._on_tray_settings = on_tray_settings
+        self._qc_controller: QuickCaptureWindowController | None = None
+        self._clipboard_provider_override = clipboard_provider_override
         self._sync_engine: Any = None
         self._autopush_timers: dict[str, threading.Timer] = {}
         self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
@@ -71,6 +78,7 @@ class RunNoteApi(
         self._on_tray_settings = cb
 
     def shutdown(self) -> None:
+        self.quick_capture_destroy()
         self._cancel_all_autopush_timers()
         self._clear_auto_ocr_queue(stop_worker=True)
         self._pdf_sessions.close_all()
