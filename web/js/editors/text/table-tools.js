@@ -13,6 +13,7 @@ export function splitGfmRow(rawLine = '') {
   }
   const cells = [];
   let buf = '';
+  let inWiki = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
@@ -20,7 +21,19 @@ export function splitGfmRow(rawLine = '') {
       i++;
       continue;
     }
-    if (ch === '|') {
+    if (ch === '[' && i + 1 < s.length && s[i + 1] === '[') {
+      inWiki++;
+      buf += '[[';
+      i++;
+      continue;
+    }
+    if (ch === ']' && i + 1 < s.length && s[i + 1] === ']' && inWiki > 0) {
+      inWiki--;
+      buf += ']]';
+      i++;
+      continue;
+    }
+    if (ch === '|' && inWiki === 0) {
       cells.push(buf.trim());
       buf = '';
       continue;
