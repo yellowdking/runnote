@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from .ai_services_api import AiServicesApiMixin
 from .diag import DiagLogger, VALID_DIAG_DOMAINS, diag_logger, sanitize_diag_text
+from .links_api import (
+    LinksApiMixin,
+    extract_diagram_nodes_map,
+    extract_note_wikilinks,
+    normalize_node_links,
+)
 from .media_office_api import MediaOfficeApiMixin, SAFE_EXTERNAL_DOC_EXTS
 from .notes_api import NotesApiMixin
 from .pdf_export_api import (
@@ -68,6 +74,7 @@ __all__ = [
     "DEFAULT_SYNC_LABEL",
     "DEFAULT_TODO_NOTE_TITLE",
     "DiagLogger",
+    "LinksApiMixin",
     "MediaOfficeApiMixin",
     "NoteTypeDescriptor",
     "NoteTypeRegistry",
@@ -91,10 +98,13 @@ __all__ = [
     "detect_script_lang",
     "diag_logger",
     "ensure_offline_models",
+    "extract_diagram_nodes_map",
     "extract_inline_tags",
     "extract_note_todos",
+    "extract_note_wikilinks",
     "mutate_note_todo_content",
     "normalize_due_at",
+    "normalize_node_links",
     "normalize_pdf_page_annotations",
     "note_type_registry",
     "offline_models_ready",
