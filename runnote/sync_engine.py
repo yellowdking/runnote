@@ -1,18 +1,4 @@
-"""Encrypted multi-device sync engine powered by `yellowdking/synctool` CLI.
-
-Key design guarantees:
-- Zero-plaintext-at-rest: `synctool` keystore is persisted inside RunNote's
-  encrypted vault via `vault.save_sync_state(bytes)` / `vault.load_sync_state()`.
-  While unlocked, it is hydrated into a private ephemeral temp directory and
-  wiped + deleted on `lock()` / `close()` / process exit.
-- Secret hygiene: secret URIs carrying `#k=` or `#s=` are NEVER passed in argv
-  (always passed via stdin or env) and NEVER logged or echoed in errors.
-- Non-blocking UX: `pair offer`, `pair accept`, `send --oneshot`, and `recv`
-  run as managed background sessions that stream NDJSON events and can be polled,
-  confirmed (6-digit SAS), or cancelled from the UI.
-- Offline rounded QR SVG: pure-Python ISO/IEC 18004 QR encoder (Versions 1..16,
-  ECC-M, Byte mode) renders crisp rounded SVG with zero external dependencies.
-"""
+"""Encrypted multi-device sync engine powered by `yellowdking/synctool` CLI."""
 
 from __future__ import annotations
 
@@ -205,13 +191,18 @@ def find_synctool_binary(
             if eff_plat != "win32" and not os.access(cand, os.X_OK):
                 with contextlib.suppress(OSError):
                     os.chmod(cand, 0o755)
+            if eff_plat != "win32" and not os.access(cand, os.X_OK):
+                continue
             return cand.resolve()
 
     if root_dir is None:
         for nm in names:
             on_path = shutil.which(nm)
             if on_path:
-                return Path(on_path).resolve()
+                p_bin = Path(on_path)
+                if sys.platform != "win32" and not os.access(p_bin, os.X_OK):
+                    continue
+                return p_bin.resolve()
     return None
 
 
@@ -764,13 +755,16 @@ class SyncEngine:
         meta = self._read_sync_meta(cfg_dir)
         info = self._extract_status_from_keystore(ks)
 
+        relay_mode = self._resolve_relay_mode(ks, meta)
         if not info["configured"]:
-            builtin_uri = _unseal_builtin_relay_uri()
+            want_cn = relay_mode == "builtin_cn"
+            builtin_uri = unseal_cn_builtin_relay_uri() if want_cn else _unseal_builtin_relay_uri()
             if builtin_uri and self.bin_path is not None:
-                init_res = self._init_with_relay_uri(builtin_uri, clean, relay_mode="builtin")
+                init_res = self._init_with_relay_uri(
+                    builtin_uri, clean, relay_mode="builtin_cn" if want_cn else "builtin"
+                )
                 if init_res.get("ok"):
                     return init_res
-            relay_mode = self._resolve_relay_mode(ks, meta)
             self._write_sync_meta(cfg_dir, {"relayMode": relay_mode, "deviceLabel": clean})
             self._persist_state()
             st = self.get_status()
@@ -1518,8 +1512,7 @@ class SyncEngine:
         return push_note_on_engine(self, note_id, device_id=device_id)
 
     def check_inbox(self) -> dict[str, Any]:
-        """Quiet inbox check for topbar badge polling (never noisy when unconfigured or unpaired)."""
-        if self.bin_path is None or not getattr(self._vault, "is_unlocked", False):
+        if self.bin_path is None or not getattr(self._vault, "is_unlocked", False) or self._has_active_session():
             return {"ok": True, "count": 0, "items": []}
         try:
             cfg_dir = self._ensure_hydrated()
