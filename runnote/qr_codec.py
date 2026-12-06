@@ -238,15 +238,43 @@ def detect_pair_input_purpose(raw: str) -> tuple[str, str]:
     return clean, ""
 
 
+def _cn_relay_redact_tokens() -> tuple[str, ...]:
+    ep = _extract_uri_endpoint(unseal_cn_builtin_relay_uri())
+    if not ep:
+        return ()
+    split = urllib.parse.urlsplit(ep if "://" in ep else f"https://{ep}")
+    h = (split.hostname or "").strip()
+    if not h:
+        return ()
+    p = split.port
+    tokens: list[str] = []
+    if p:
+        tokens.extend([
+            f"https://{h}:{p}",
+            f"http://{h}:{p}",
+            f"https%3A%2F%2F{h}%3A{p}",
+            f"https%3a%2f%2f{h}%3a{p}",
+            f"{h}:{p}",
+            f"{h}%3A{p}",
+            f"{h}%3a{p}",
+        ])
+    tokens.extend([f"https://{h}", f"http://{h}", h])
+    return tuple(tokens)
+
+
 def redact_secrets(text: str) -> str:
-    """Scrub any synctool:// URI fragments or k=/s= secrets before surfacing text."""
+    """Scrub any synctool:// URI fragments, k=/s= secrets, or sealed CN relay hosts."""
     if not text:
         return ""
     s = _SECRET_URI_RE.sub(
         lambda m: (m.group(0).split("#", 1)[0] + "#[REDACTED]") if "#" in m.group(0) else m.group(0),
         text,
     )
-    return _SECRET_FRAG_RE.sub(r"\1[REDACTED]", s)
+    s = _SECRET_FRAG_RE.sub(r"\1[REDACTED]", s)
+    for tok in _cn_relay_redact_tokens():
+        if tok in s:
+            s = s.replace(tok, "[REDACTED]")
+    return s
 
 
 def _map_sync_error(err_obj: dict[str, Any] | None, fallback: str = "同步操作失败") -> str:
@@ -1028,6 +1056,8 @@ def prune_inactive_devices_on_engine(
             return []
 
         meta = engine._read_sync_meta(cfg_dir)
+        if engine._resolve_relay_mode(ks, meta) == "builtin":
+            return []
         last_map: dict[str, int] = {}
         for k, v in (meta.get("deviceLastTransferAt") or {}).items():
             with contextlib.suppress(TypeError, ValueError):

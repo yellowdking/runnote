@@ -52,18 +52,10 @@ SYNCTOOL_SCHEMA = "runnote.note.v2"
 DEFAULT_DEVICE_LABEL = default_device_label()
 _SYNC_META_FILENAME = "runnote_sync_meta.json"
 _BUILTIN_RELAY_DOMAIN = b"runnote:builtin-relay:v1"
-_BUILTIN_RELAY_SEALED_HEX = (
-    "cfedaa5c6277ab54cfead09855a52b7dbcc45216bf7fdf988928a66125594e0c"
-    "bbdb79883aec9abe9efdc876452a7ddf537d06d34f5365aefa3445b08319c140"
-    "5f7755e0f2e62fbd7a5d9fc620173a8076c9a9c15d08d58bfee3a1cf98ca7852"
-    "e16314805413dd191564cadcf16d8ea9a8f7bfedf697e91ae87500cd7bce132f"
-    "7a8088ec4c2ec62290a460d24beeda6b8a7cc2bcb897c41b5178e766e8e11b89"
-    "a880d834432e5e13efdc7996eb"
-)
+_BUILTIN_RELAY_SEALED_HEX = ""
 
 
 def _unseal_builtin_relay_uri() -> str:
-    """Unseal the built-in official relay URI strictly in memory."""
     sealed_hex = (_BUILTIN_RELAY_SEALED_HEX or "").strip()
     if not sealed_hex:
         return ""
@@ -76,15 +68,13 @@ def _unseal_builtin_relay_uri() -> str:
             stream.extend(hmac.new(key, _BUILTIN_RELAY_DOMAIN + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
             ctr += 1
         uri = bytes(a ^ b for a, b in zip(raw, stream[: len(raw)])).decode("utf-8").strip()
-        if not uri.lower().startswith("synctool://relay"):
-            return ""
-        return uri
+        return uri if uri.lower().startswith("synctool://relay") else ""
     except Exception:
         return ""
 
 
 def _has_builtin_relay() -> bool:
-    return bool(_unseal_builtin_relay_uri())
+    return bool(unseal_cn_builtin_relay_uri())
 
 
 from .qr_codec import (
@@ -553,7 +543,6 @@ class SyncEngine:
             return {"ok": False, "error": "中继配置失败"}
 
     def _ensure_relay_initialized(self, label: str = "") -> dict[str, Any]:
-        """Silently initialize the keystore with the built-in official relay on first use."""
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
         with self._init_lock:
@@ -562,19 +551,23 @@ class SyncEngine:
             except PermissionError as exc:
                 return {"ok": False, "error": str(exc)}
             ks = self._read_keystore_dict(cfg_dir)
+            meta = self._read_sync_meta(cfg_dir)
+            relay_mode = self._resolve_relay_mode(ks, meta)
+            if relay_mode == "builtin":
+                return {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"}
             info = self._extract_status_from_keystore(ks)
             if info["configured"]:
                 return {"ok": True, "alreadyConfigured": True}
-            meta = self._read_sync_meta(cfg_dir)
-            want_cn = str(meta.get("relayMode") or "").strip().lower() == "builtin_cn"
-            builtin_uri = unseal_cn_builtin_relay_uri() if want_cn else _unseal_builtin_relay_uri()
-            if not builtin_uri:
-                return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
-            eff_label = self._resolve_device_label(cfg_dir, label)
-            res = self._init_with_relay_uri(builtin_uri, eff_label, relay_mode="builtin_cn" if want_cn else "builtin")
-            if res.get("ok"):
-                res["alreadyConfigured"] = False
-            return res
+            if relay_mode == "builtin_cn":
+                cn_uri = unseal_cn_builtin_relay_uri()
+                if not cn_uri:
+                    return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
+                eff_label = self._resolve_device_label(cfg_dir, label)
+                res = self._init_with_relay_uri(cn_uri, eff_label, relay_mode="builtin_cn")
+                if res.get("ok"):
+                    res["alreadyConfigured"] = False
+                return res
+            return {"ok": False, "code": "RELAY_NOT_CONFIGURED", "error": "请先配置同步中继"}
 
     # ---- Subprocess invocation helpers ----
 
@@ -757,14 +750,12 @@ class SyncEngine:
 
         relay_mode = self._resolve_relay_mode(ks, meta)
         if not info["configured"]:
-            want_cn = relay_mode == "builtin_cn"
-            builtin_uri = unseal_cn_builtin_relay_uri() if want_cn else _unseal_builtin_relay_uri()
-            if builtin_uri and self.bin_path is not None:
-                init_res = self._init_with_relay_uri(
-                    builtin_uri, clean, relay_mode="builtin_cn" if want_cn else "builtin"
-                )
-                if init_res.get("ok"):
-                    return init_res
+            if relay_mode == "builtin_cn":
+                cn_uri = unseal_cn_builtin_relay_uri()
+                if cn_uri and self.bin_path is not None:
+                    init_res = self._init_with_relay_uri(cn_uri, clean, relay_mode="builtin_cn")
+                    if init_res.get("ok"):
+                        return init_res
             self._write_sync_meta(cfg_dir, {"relayMode": relay_mode, "deviceLabel": clean})
             self._persist_state()
             st = self.get_status()
@@ -778,13 +769,12 @@ class SyncEngine:
                 "status": st,
             }
 
-        relay_mode = self._resolve_relay_mode(ks, meta)
         self._update_keystore_local_label(cfg_dir, clean)
         self._write_sync_meta(cfg_dir, {"relayMode": relay_mode, "deviceLabel": clean})
         self._persist_state()
         st = self.get_status()
 
-        if broadcast and clean != prev_label and self.bin_path is not None:
+        if broadcast and relay_mode != "builtin" and clean != prev_label and self.bin_path is not None:
             devices_map = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
             peer_ids = [
                 str(did)
@@ -844,15 +834,22 @@ class SyncEngine:
     def use_default_relay(self, device_label: str = "") -> dict[str, Any]:
         if self.bin_path is None:
             return {"ok": False, "error": "未检测到同步组件"}
-        builtin_uri = _unseal_builtin_relay_uri()
-        if not builtin_uri:
-            return {"ok": False, "error": "未内置默认中继"}
         try:
             cfg_dir = self._ensure_hydrated()
         except PermissionError as exc:
             return {"ok": False, "error": str(exc)}
-        label = self._resolve_device_label(cfg_dir, device_label)
-        return self._init_with_relay_uri(builtin_uri, label, relay_mode="builtin")
+        label = clamp_device_label(device_label, self._resolve_device_label(cfg_dir))
+        self._update_keystore_local_label(cfg_dir, label)
+        self._write_sync_meta(cfg_dir, {"relayMode": "builtin", "deviceLabel": label})
+        self._persist_state()
+        return {
+            "ok": True,
+            "relayMode": "builtin",
+            "hasBuiltinRelay": _has_builtin_relay(),
+            "deviceLabel": label,
+            "statusText": "官方中继",
+            "status": self.get_status(),
+        }
 
     def use_cn_relay(self, passcode: str = "", device_label: str = "") -> dict[str, Any]:
         if not verify_cn_relay_passcode(passcode):
@@ -1517,6 +1514,9 @@ class SyncEngine:
         try:
             cfg_dir = self._ensure_hydrated()
             ks = self._read_keystore_dict(cfg_dir)
+            meta = self._read_sync_meta(cfg_dir)
+            if self._resolve_relay_mode(ks, meta) == "builtin":
+                return {"ok": True, "count": 0, "items": []}
             info = self._extract_status_from_keystore(ks)
             if not info["configured"] or info["deviceCount"] == 0:
                 return {"ok": True, "count": 0, "items": []}
