@@ -332,6 +332,11 @@ class PdfExportApiMixin:
             return note, render_note_long_pil(note, vault=self._vault)
 
     def export_note_long_image(self, note_id: str, rendered_png_data_url: str = "") -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            if self._vault.is_note_locked_effective(str(note_id or "").strip()):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
         try:
             note, img = self._prepare_note_long_image(note_id, rendered_png_data_url)
             buf = io.BytesIO()
@@ -348,7 +353,15 @@ class PdfExportApiMixin:
             {"width": img.width, "height": img.height},
         )
 
+    def export_note_image(self, note_id: str, rendered_png_data_url: str = "") -> dict[str, Any]:
+        return self.export_note_long_image(note_id, rendered_png_data_url)
+
     def export_note_pdf(self, note_id: str, rendered_png_data_url: str = "") -> dict[str, Any]:
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            if self._vault.is_note_locked_effective(str(note_id or "").strip()):
+                return _err("请先解锁该笔记", code="NOTE_LOCKED")
         try:
             note, img = self._prepare_note_long_image(note_id, rendered_png_data_url)
             pages = slice_long_image_to_a4_pages(img)
