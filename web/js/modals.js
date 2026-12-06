@@ -442,7 +442,7 @@ export async function openEmbedPickerModal(onPick) {
   const res = await api.list_notes({ trashed: false });
   if (!state.status?.unlocked || (hostNoteId && state.activeNote?.id !== hostNoteId)) return;
   const candidates = (res.ok ? res.notes : []).filter(
-    (n) => n.type === 'sketch' || n.type === 'mindmap' || n.type === 'topology'
+    (n) => !n.noteLocked && (n.type === 'sketch' || n.type === 'mindmap' || n.type === 'topology')
   );
 
   const backdrop = document.createElement('div');
