@@ -298,17 +298,26 @@ export function openSearchModal() {
         <input id="sm-input" class="search-modal-input" type="text" placeholder="搜索笔记、节点、IP…" autocomplete="off" />
         <span class="kbd-chip">ESC</span>
       </div>
+      <div id="sm-scope-bar" class="search-scope-bar">
+        <button type="button" class="search-scope-pill active" data-scope="all">全部</button>
+        <button type="button" class="search-scope-pill" data-scope="text">图文</button>
+        <button type="button" class="search-scope-pill" data-scope="voice">语音</button>
+        <button type="button" class="search-scope-pill" data-scope="attachment">附件</button>
+        <button type="button" class="search-scope-pill" data-scope="ocr">图片</button>
+      </div>
       <div id="sm-results" class="search-results"></div>
     </div>
   `;
   els.modalRoot.appendChild(backdrop);
 
   const input = $('sm-input');
+  const scopeBar = $('sm-scope-bar');
   const resultsEl = $('sm-results');
   let items = [];
   let selectedIdx = 0;
   let searchSeq = 0;
   let searchDebounce = null;
+  let activeScope = 'all';
 
   state.activeModalCleanup = () => {
     searchSeq++;
@@ -318,6 +327,9 @@ export function openSearchModal() {
     }
   };
 
+  const sourceBadgeLabel = (src) =>
+    src === 'attachment' ? '附件' : src === 'ocr' ? '图片' : src === 'voice' ? '语音' : '';
+
   const renderResults = () => {
     if (!backdrop.isConnected) return;
     if (!items.length) {
@@ -325,21 +337,22 @@ export function openSearchModal() {
       return;
     }
     resultsEl.innerHTML = items
-      .map(
-        (r, i) => `
+      .map((r, i) => {
+        const srcBadge = sourceBadgeLabel(r.matchSource);
+        return `
           <button class="search-result-item${i === selectedIdx ? ' selected' : ''}" data-idx="${i}">
             <span class="note-type-dot type-${escapeHtml(r.type)}">${r.type === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(r.type, 13)}</span>
             <div style="flex:1;min-width:0;">
               <div style="display:flex;align-items:center;gap:6px;">
                 <span style="font-size:13.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.title || '无标题')}</span>
-                ${r.matchSource === 'ocr' ? '<span class="ocr-badge">图/手写</span>' : ''}
+                ${srcBadge ? `<span class="ocr-badge">${srcBadge}</span>` : ''}
               </div>
               <div class="search-result-snippet">${escapeHtml(r.snippet || r.excerpt || MODE_META[r.type]?.label || '')}</div>
             </div>
             <span style="font-size:11px;color:var(--text-muted);">${formatTime(r.updatedAt)}</span>
           </button>
-        `
-      )
+        `;
+      })
       .join('');
     resultsEl.querySelectorAll('.search-result-item').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -352,12 +365,32 @@ export function openSearchModal() {
 
   const runSearch = async (q) => {
     const seq = ++searchSeq;
-    const res = await api.search_notes(q);
+    const res = await api.searchNotes(q, activeScope);
     if (seq !== searchSeq || !backdrop.isConnected || !state.status?.unlocked) return;
     items = res.ok && Array.isArray(res.results) ? res.results : [];
     selectedIdx = 0;
     renderResults();
   };
+
+  scopeBar?.querySelectorAll('[data-scope]').forEach((pill) => {
+    pill.addEventListener('click', () => {
+      const nextScope = pill.dataset.scope || 'all';
+      if (nextScope === activeScope) {
+        input?.focus();
+        return;
+      }
+      activeScope = nextScope;
+      scopeBar.querySelectorAll('[data-scope]').forEach((p) => {
+        p.classList.toggle('active', p.dataset.scope === activeScope);
+      });
+      if (searchDebounce) {
+        clearTimeout(searchDebounce);
+        searchDebounce = null;
+      }
+      runSearch(input.value);
+      input?.focus();
+    });
+  });
 
   input.addEventListener('input', (e) => {
     if (e.isComposing) return;
@@ -545,6 +578,16 @@ export function openSettingsModal(focusPassword = false) {
             <button id="btn-export-diag" class="btn btn-soft btn-sm" type="button">导出诊断</button>
           </div>
         </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title" style="justify-content:space-between;">
+            <span style="display:inline-flex;align-items:center;gap:7px;">${icons.ui('backup', 15)}<span>本地快照</span></span>
+            <button id="btn-create-snap" class="btn btn-soft btn-sm" type="button">创建快照</button>
+          </div>
+          <div id="set-local-snapshots" class="local-snap-list">
+            <div class="local-snap-empty">暂无快照</div>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -664,31 +707,7 @@ export function openSettingsModal(focusPassword = false) {
     notify('已关闭密码', 'info');
   });
 
-  $('btn-export-bak').addEventListener('click', async () => {
-    if (!(await flushPendingSave())) return;
-    const res = await api.export_backup();
-    if (res.ok) notify('已导出备份', 'info');
-    else if (!res.cancelled) notify(res.error || '导出失败', 'error');
-  });
-
-  $('btn-restore-bak').addEventListener('click', async () => {
-    if (state.restoringBackup) return;
-    if (!(await flushPendingSave())) return;
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    state.restoringBackup = true;
-    let res;
-    try {
-      res = await api.restore_backup();
-    } finally {
-      state.restoringBackup = false;
-    }
-    if (!res?.ok) {
-      if (!res?.cancelled) notify(res?.error || '恢复失败', 'error');
-      return;
-    }
+  const applyRestoredVaultState = async (res, okLabel = '已恢复备份') => {
     if (state.saveTimer) {
       clearTimeout(state.saveTimer);
       state.saveTimer = null;
@@ -726,8 +745,128 @@ export function openSettingsModal(focusPassword = false) {
       notify('已恢复，请解锁', 'info');
     } else {
       await enterWorkspace(res);
-      notify('已恢复备份', 'info');
+      notify(okLabel, 'info');
     }
+  };
+
+  const formatSnapRowLabel = (s) => {
+    const dt = new Date(s.createdAt || '');
+    const pad = (n) => String(n).padStart(2, '0');
+    const timeStr = Number.isNaN(dt.getTime())
+      ? String(s.createdAt || '').slice(0, 16).replace('T', ' ')
+      : `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    const bytes = Math.max(0, Number(s.sizeBytes) || 0);
+    const sizeStr =
+      bytes >= 1024 * 1024
+        ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${timeStr} · ${sizeStr}`;
+  };
+
+  const snapListEl = $('set-local-snapshots');
+  const renderSnapshotsList = (snaps = []) => {
+    if (!snapListEl || !backdrop.isConnected) return;
+    if (!Array.isArray(snaps) || !snaps.length) {
+      snapListEl.innerHTML = `<div class="local-snap-empty">暂无快照</div>`;
+      return;
+    }
+    snapListEl.innerHTML = snaps
+      .slice(0, 5)
+      .map(
+        (s) => `
+        <div class="local-snap-row">
+          <span class="local-snap-meta">${escapeHtml(formatSnapRowLabel(s))}</span>
+          <div class="local-snap-actions">
+            <button type="button" class="btn btn-soft btn-sm" data-restore-snap="${escapeHtml(s.id)}">恢复</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-del-snap="${escapeHtml(s.id)}">删除</button>
+          </div>
+        </div>
+      `
+      )
+      .join('');
+  };
+
+  api.listLocalSnapshots().then((res) => {
+    if (res?.ok) renderSnapshotsList(res.snapshots || []);
+  });
+
+  $('btn-create-snap')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      if (!(await flushPendingSave())) return;
+      const res = await api.createLocalSnapshot();
+      if (res?.ok) {
+        renderSnapshotsList(res.snapshots || []);
+        notify('已创建快照', 'info');
+      } else {
+        notify(res?.error || '创建失败', 'error');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  snapListEl?.addEventListener('click', async (ev) => {
+    const restoreBtn = ev.target.closest('[data-restore-snap]');
+    if (restoreBtn) {
+      if (state.restoringBackup) return;
+      const sid = restoreBtn.dataset.restoreSnap || '';
+      if (!sid || !(await flushPendingSave())) return;
+      state.restoringBackup = true;
+      let res;
+      try {
+        res = await api.restoreLocalSnapshot(sid);
+      } finally {
+        state.restoringBackup = false;
+      }
+      if (!res?.ok) {
+        notify(res?.error || '恢复失败', 'error');
+        return;
+      }
+      await applyRestoredVaultState(res, '已恢复快照');
+      return;
+    }
+    const delBtn = ev.target.closest('[data-del-snap]');
+    if (delBtn) {
+      const sid = delBtn.dataset.delSnap || '';
+      if (!sid) return;
+      const res = await api.deleteLocalSnapshot(sid);
+      if (res?.ok) {
+        renderSnapshotsList(res.snapshots || []);
+        notify('已删除', 'info');
+      } else {
+        notify(res?.error || '删除失败', 'error');
+      }
+    }
+  });
+
+  $('btn-export-bak').addEventListener('click', async () => {
+    if (!(await flushPendingSave())) return;
+    const res = await api.export_backup();
+    if (res.ok) notify('已导出备份', 'info');
+    else if (!res.cancelled) notify(res.error || '导出失败', 'error');
+  });
+
+  $('btn-restore-bak').addEventListener('click', async () => {
+    if (state.restoringBackup) return;
+    if (!(await flushPendingSave())) return;
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.restoringBackup = true;
+    let res;
+    try {
+      res = await api.restore_backup();
+    } finally {
+      state.restoringBackup = false;
+    }
+    if (!res?.ok) {
+      if (!res?.cancelled) notify(res?.error || '恢复失败', 'error');
+      return;
+    }
+    await applyRestoredVaultState(res, '已恢复备份');
   });
 
   $('btn-open-datadir').addEventListener('click', async () => {
