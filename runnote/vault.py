@@ -26,6 +26,7 @@ from .crypto import (
     decrypt_envelope, decrypt_json, derive_kek, derive_kek_from_params, encrypt_envelope,
     encrypt_json, generate_dek, generate_salt, unwrap_dek, wrap_dek, zero_bytearray,
 )
+from .domains.registry import note_type_registry
 from .templates import DEFAULT_NOTEBOOKS, default_content_for_type, get_seed_templates, get_template_by_id
 from .vault_codec import (
     ASSET_HEX_RE, DEFAULT_OCR_PORT, KIND_HISTORY, KIND_SYNC_STATE, SAFE_ID_RE,
@@ -811,13 +812,6 @@ class VaultManager:
         if not SAFE_ID_RE.match(note_id):
             note_id = str(uuid.uuid4())
         pinned = bool(payload.get("pinned", False))
-        default_titles = {
-            "text": "未命名图文笔记",
-            "sketch": "未命名涂鸦画板",
-            "mindmap": "未命名思维导图",
-            "topology": "未命名网络拓扑",
-            "voice": "未命名语音笔记",
-        }
         sort_order = payload.get("sortOrder")
         if sort_order is None:
             sort_order = self._next_top_sort_order(pinned=pinned)
@@ -827,7 +821,7 @@ class VaultManager:
             "schemaVersion": 2,
             "id": note_id,
             "type": ntype,
-            "title": (payload.get("title") or "").strip() or default_titles.get(ntype, "未命名笔记"),
+            "title": (payload.get("title") or "").strip() or note_type_registry.default_title(ntype),
             "notebookId": payload.get("notebookId"),
             "tags": [str(t).strip() for t in (payload.get("tags") or []) if str(t).strip()],
             "pinned": pinned,
@@ -838,7 +832,7 @@ class VaultManager:
             "sortOrder": float(sort_order),
             "content": copy.deepcopy(payload.get("content"))
             if payload.get("content") is not None
-            else default_content_for_type(ntype),
+            else note_type_registry.default_content(ntype),
         }
         if is_trashed:
             note["trashedAt"] = str(payload.get("trashedAt") or now)
@@ -1124,7 +1118,7 @@ class VaultManager:
             "createdAt": note.get("createdAt") or existing_meta.get("createdAt") or now,
             "updatedAt": now,
             "sortOrder": float(sort_order),
-            "content": note.get("content") if note.get("content") is not None else default_content_for_type(ntype),
+            "content": note.get("content") if note.get("content") is not None else note_type_registry.default_content(ntype),
         }
         if is_trashed:
             clean_note["trashedAt"] = str(
