@@ -25,6 +25,7 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
+import { mountTodoBoard } from './todo_board.js';
 import { VOICE_ICON_SVG, normalizeVoiceConfig } from './editors/voice-editor.js';
 import {
   RELAY_DEPLOY_CMD,
@@ -102,6 +103,10 @@ const state = {
   restoringBackup: false,
   confirmEmptyTrash: false,
   confirmEmptyTimer: null,
+  todoBoardOpen: false,
+  todoBoardCtrl: null,
+  todoPendingCount: 0,
+  todoAlertInterval: null,
 };
 
 /* ---------- DOM 引用 ---------- */
@@ -278,6 +283,8 @@ async function enterWorkspace(bundle) {
 
   await refreshNoteList();
   renderNavSection();
+  refreshTodoPendingCount();
+  startTodoReminderMonitor();
   startIdleMonitor();
   startInboxMonitor();
   refreshPairedDevicesCache();
@@ -324,14 +331,19 @@ async function refreshNoteList() {
 
 function renderNavSection() {
   const notebooks = state.config.notebooks || [];
+  const todoBadge =
+    state.todoPendingCount > 0
+      ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>`
+      : '';
   const chips = [
-    `<button class="nav-chip${state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
-    `<button class="nav-chip${state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
+    `<button class="nav-chip${state.todoBoardOpen ? ' active' : ''}" data-action="open-todos">${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}</button>`,
     ...notebooks.map(
       (nb) =>
-        `<button class="nav-chip${state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
+        `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
     ),
-    `<button class="nav-chip${state.filterView === 'trash' ? ' active' : ''}" data-view="trash">${icons.ui('trash', 12)}<span>回收站</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'trash' ? ' active' : ''}" data-view="trash">${icons.ui('trash', 12)}<span>回收站</span></button>`,
     `<button class="nav-chip" data-action="add-notebook" title="新建笔记本">${icons.ui('plus', 12)}</button>`,
   ];
   els.navSection.innerHTML = chips.join('');
@@ -458,6 +470,7 @@ async function flushPendingSave() {
       if (state.historyOpen && state.activeNote?.id === targetId) {
         renderHistoryDrawer();
       }
+      refreshTodoPendingCount();
       return true;
     }
     if (state.activeNote?.id === targetId) {
@@ -576,6 +589,7 @@ async function openNoteById(noteId, jumpMeta = null) {
   }
 
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountTodoBoard();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
@@ -803,6 +817,93 @@ function renderNoteMetaBar() {
   }
 }
 
+function unmountTodoBoard() {
+  if (state.todoBoardCtrl) {
+    try {
+      state.todoBoardCtrl.destroy();
+    } catch {}
+    state.todoBoardCtrl = null;
+  }
+  if (state.todoBoardOpen) {
+    state.todoBoardOpen = false;
+    renderNavSection();
+  }
+}
+
+async function refreshTodoPendingCount() {
+  if (!state.status?.unlocked) return;
+  const res = await api.listGlobalTodos('all');
+  if (res?.ok && res.counts && state.status?.unlocked) {
+    state.todoPendingCount = Number(res.counts.pending || 0);
+    renderNavSection();
+  }
+}
+
+async function openTodoBoardView() {
+  const mySeq = ++state.openSeq;
+  if (!(await flushPendingSave()) || mySeq !== state.openSeq) return false;
+  if (state.historyOpen) {
+    state.historyOpen = false;
+    els.btnToggleHistory.classList.remove('active');
+    els.historyDrawer.classList.add('hidden');
+  }
+  closePopovers();
+  window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  const prevEditor = state.activeEditor;
+  state.activeEditor = null;
+  state.activeNote = null;
+  if (prevEditor?.destroy) {
+    try {
+      prevEditor.destroy();
+    } catch {}
+  }
+  unmountTodoBoard();
+  state.todoBoardOpen = true;
+  syncNoteChromeVisibility(false);
+  renderNavSection();
+  renderNoteList();
+  state.todoBoardCtrl = mountTodoBoard(els.editorMount, {
+    api,
+    icons,
+    escapeHtml,
+    notify,
+    onOpenNote: (nid) => openNoteById(nid),
+    onTodoMutated: async ({ counts, refreshNotes }) => {
+      if (counts) {
+        state.todoPendingCount = Number(counts.pending || 0);
+        renderNavSection();
+      }
+      if (refreshNotes) {
+        await refreshNoteList();
+      }
+    },
+  });
+  return true;
+}
+
+const _seenTodoAlerts = new Set();
+
+function handleDueTodoAlert(alert) {
+  if (!alert || !state.status?.unlocked) return;
+  const key = `${alert.id || ''}|${alert.dueAt || ''}`;
+  if (_seenTodoAlerts.has(key)) return;
+  _seenTodoAlerts.add(key);
+  notify(`待办：${alert.text || ''}`, 'warn');
+  refreshTodoPendingCount();
+  state.todoBoardCtrl?.refresh?.();
+}
+
+function startTodoReminderMonitor() {
+  if (state.todoAlertInterval) clearInterval(state.todoAlertInterval);
+  state.todoAlertInterval = setInterval(async () => {
+    if (!state.status?.unlocked || state.lockingInProgress) return;
+    const res = await api.todoPollDueAlerts();
+    if (res?.ok && Array.isArray(res.alerts)) {
+      for (const al of res.alerts) handleDueTodoAlert(al);
+    }
+  }, 15000);
+}
+
 function renderEmptyStage() {
   if (state.historyOpen) {
     state.historyOpen = false;
@@ -810,6 +911,7 @@ function renderEmptyStage() {
     els.historyDrawer.classList.add('hidden');
   }
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountTodoBoard();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
@@ -940,6 +1042,12 @@ async function triggerLock() {
     clearInterval(state.inboxInterval);
     state.inboxInterval = null;
   }
+  if (state.todoAlertInterval) {
+    clearInterval(state.todoAlertInterval);
+    state.todoAlertInterval = null;
+  }
+  state.todoPendingCount = 0;
+  unmountTodoBoard();
   updateInboxBadge(0);
   state.pairedDevices = [];
   state.status = res.status || { ...state.status, unlocked: false };
@@ -1115,6 +1223,14 @@ function initStaticUI() {
       openNewNotebookModal();
       return;
     }
+    if (chip.dataset.action === 'open-todos') {
+      openTodoBoardView();
+      return;
+    }
+    if (state.todoBoardOpen) {
+      unmountTodoBoard();
+      renderEmptyStage();
+    }
     state.filterView = chip.dataset.view;
     state.filterNotebookId = chip.dataset.nb || null;
     state.confirmEmptyTrash = false;
@@ -1160,6 +1276,7 @@ function initStaticUI() {
         const res = await api.empty_trash();
         if (!res?.ok) return notify(res?.error || '清空失败', 'error');
         await refreshNoteList();
+        refreshTodoPendingCount();
         notify('已清空回收站', 'info');
         return;
       }
@@ -1184,6 +1301,8 @@ function initStaticUI() {
             await closeActiveNote({ skipFlush: true });
           }
           await refreshNoteList();
+          refreshTodoPendingCount();
+          state.todoBoardCtrl?.refresh?.();
           notify('已移入回收站', 'info');
         } else if (act === 'purge') {
           const isCurrent = state.activeNote?.id === noteId;
@@ -1204,6 +1323,8 @@ function initStaticUI() {
             await closeActiveNote({ skipFlush: true });
           }
           await refreshNoteList();
+          refreshTodoPendingCount();
+          state.todoBoardCtrl?.refresh?.();
           notify('已从回收站还原', 'info');
         } else if (act === 'pin' || act === 'fav') {
           if (state.activeNote?.id === noteId) {
@@ -1496,9 +1617,15 @@ async function bootstrap() {
   renderUnlockScreen();
 }
 
+window.__runnoteOnTodoReminder = (alert) => {
+  handleDueTodoAlert(alert);
+};
+
 window.__runnoteOnExternalVaultChange = async (changedNoteId = '') => {
   if (!state.status?.unlocked || state.restoringBackup || state.lockingInProgress) return;
   await refreshNoteList();
+  refreshTodoPendingCount();
+  state.todoBoardCtrl?.refresh?.();
   if (changedNoteId && state.activeNote?.id === changedNoteId && !state.pendingSave) {
     await openNoteById(changedNoteId);
   }
