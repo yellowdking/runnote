@@ -1,5 +1,9 @@
-import api, { clearAssetCache } from './bridge.js';
+import api, { clearAssetCache, exportDiagnostics } from './bridge.js';
+import { noteTypeRegistry } from './core/registry.js';
+import { createSevenTapTracker, promptRelayPasscodeModal } from './core/relay-card.js';
 import icons, { MODE_META } from './icons.js';
+
+export { createSevenTapTracker, noteTypeRegistry, promptRelayPasscodeModal };
 import {
   bindModalsContext,
   openEmbedPickerModal,
@@ -592,7 +596,7 @@ async function openNoteById(noteId, jumpMeta = null) {
 
   // 动态挂载对应模式编辑器
   els.editorMount.innerHTML = '';
-  const modulePath = EDITOR_MODULES[res.note.type] || EDITOR_MODULES.text;
+  const modulePath = noteTypeRegistry.resolveModulePath(res.note.type) || EDITOR_MODULES[res.note.type] || EDITOR_MODULES.text;
   try {
     const mod = await import(modulePath);
     if (mySeq !== state.openSeq || state.activeNote?.id !== res.note.id) return false;
@@ -686,7 +690,7 @@ async function captureNoteSnapshotAsset(sourceNoteId) {
   const res = await api.get_note(sourceNoteId);
   if (!res.ok || !res.note) return null;
   const srcNote = res.note;
-  const modPath = EDITOR_MODULES[srcNote.type];
+  const modPath = noteTypeRegistry.has(srcNote.type) ? noteTypeRegistry.resolveModulePath(srcNote.type) : EDITOR_MODULES[srcNote.type];
   if (!modPath) return null;
 
   const offscreen = document.createElement('div');
@@ -842,7 +846,7 @@ async function createNewNote(type) {
 
   const res = await api.create_note({
     type,
-    title: titles[type] || '新建笔记',
+    title: titles[type] || noteTypeRegistry.resolveNewTitle(type) || '新建笔记',
     notebookId,
   });
   if (!res.ok || !res.note) {
@@ -1379,6 +1383,21 @@ function initStaticUI() {
   });
 }
 
+async function exportDiagnosticsReport() {
+  const res = await exportDiagnostics();
+  if (!res?.ok) {
+    if (!res?.cancelled) notify(res?.error || '导出失败', 'error');
+    return;
+  }
+  if (res.path) {
+    notify('已导出诊断', 'info');
+  } else if (res.json) {
+    await copyToClipboard(res.json, '已复制诊断信息');
+  } else {
+    notify('已导出诊断', 'info');
+  }
+}
+
 /* ==========================================================================
    应用启动入口
    ========================================================================== */
@@ -1412,6 +1431,7 @@ async function bootstrap() {
     refreshPairedDevicesCache,
     renderRelayDeployGuideHtml,
     copyToClipboard,
+    exportDiagnosticsReport,
     relayDeployCmd: RELAY_DEPLOY_CMD,
   });
   bindSyncAppContext({

@@ -3,8 +3,11 @@
  */
 
 import api from './bridge.js';
+import { createSevenTapTracker, openCnRelayPasscodePrompt } from './core/relay-card.js';
 import icons from './icons.js';
 import { copyToClipboard } from './sync_modal.js';
+
+export { openCnRelayPasscodePrompt };
 
 export const OCR_DEPLOY_CMD = `# 1. 启动文字识别服务
 docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest
@@ -155,8 +158,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
   let portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18620));
-  let ocrTapCount = 0;
-  let ocrLastTapAt = 0;
+  const ocrTapTracker = createSevenTapTracker(null, 2500);
 
   const syncDraftFromDom = () => {
     const hEl = $('set-ocr-host');
@@ -252,13 +254,9 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     const buildHostArg = (h, sch) => (sch === 'https' && h ? `https://${h}` : h);
 
     $('btn-set-ocr-builtin')?.addEventListener('click', async () => {
-      const now = Date.now();
-      ocrTapCount = now - ocrLastTapAt <= 2500 ? ocrTapCount + 1 : 1;
-      ocrLastTapAt = now;
       choice = 'builtin';
 
-      if (ocrTapCount >= 7) {
-        ocrTapCount = 0;
+      if (ocrTapTracker.tap()) {
         const autoIdx = autoEl ? Boolean(autoEl.checked) : savedCfg.autoIndex;
         const portNum = Number(portDraft) || savedCfg.port || 18620;
         if (savedCfg.mode === 'builtin_cn') {
@@ -309,7 +307,7 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
     });
 
     $('btn-set-ocr-custom')?.addEventListener('click', () => {
-      ocrTapCount = 0;
+      ocrTapTracker.reset();
       choice = 'custom';
       pingText = '';
       pingOk = null;
@@ -442,65 +440,6 @@ export function bindOcrSettingsControls({ $, state, escapeHtml, notify }) {
   });
 }
 
-export function openCnRelayPasscodePrompt() {
-  return new Promise((resolve) => {
-    const overlay = document.createElement('div');
-    overlay.className = 'modal-backdrop';
-    overlay.style.zIndex = '2200';
-    overlay.innerHTML = `
-      <div class="modal-card" style="width:min(340px,92vw);" role="dialog" aria-modal="true" aria-label="口令验证">
-        <div class="modal-header">
-          <span class="modal-title">口令验证</span>
-          <button class="icon-btn" type="button" data-cn-close="1">${icons.ui('close', 16)}</button>
-        </div>
-        <div class="modal-body" style="gap:12px;">
-          <input id="cn-relay-pass-input" class="run-input" type="password" placeholder="输入验证口令" autocomplete="off" />
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button class="btn btn-ghost btn-sm" type="button" data-cn-close="1">取消</button>
-            <button id="btn-cn-relay-confirm" class="btn btn-primary btn-sm" type="button">确认</button>
-          </div>
-        </div>
-      </div>
-    `;
-    let done = false;
-    const onForceClose = () => finish(null);
-    const onKey = (e) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        finish(null);
-      }
-    };
-    const finish = (val) => {
-      if (done) return;
-      done = true;
-      window.removeEventListener('runnote:close-modals', onForceClose);
-      window.removeEventListener('keydown', onKey, true);
-      overlay.remove();
-      resolve(val);
-    };
-    window.addEventListener('runnote:close-modals', onForceClose);
-    window.addEventListener('keydown', onKey, true);
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay || e.target.closest('[data-cn-close]')) finish(null);
-    });
-    const inp = overlay.querySelector('#cn-relay-pass-input');
-    overlay.querySelector('#btn-cn-relay-confirm')?.addEventListener('click', () => {
-      finish((inp?.value || '').trim());
-    });
-    inp?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        if (isImeEnter(e)) return;
-        e.preventDefault();
-        finish((inp.value || '').trim());
-      }
-    });
-    document.body.appendChild(overlay);
-    setTimeout(() => inp?.focus(), 20);
-  });
-}
-
 export function bindSettingsSyncRelayControls({
   $,
   escapeHtml,
@@ -525,8 +464,7 @@ export function bindSettingsSyncRelayControls({
   let setRelayPingOk = null;
   let setRelayUriDraft = '';
   let setRelayLabelDraft = defaultDeviceLabel;
-  let builtinTapCount = 0;
-  let builtinLastTapAt = 0;
+  const syncTapTracker = createSevenTapTracker(null, 2500);
 
   const renderSetRelayBox = () => {
     if (!setRelayBox.isConnected) return;
@@ -614,13 +552,9 @@ export function bindSettingsSyncRelayControls({
     });
 
     $('btn-set-relay-builtin')?.addEventListener('click', async () => {
-      const now = Date.now();
-      builtinTapCount = now - builtinLastTapAt <= 2500 ? builtinTapCount + 1 : 1;
-      builtinLastTapAt = now;
       setRelayChoice = 'builtin';
 
-      if (builtinTapCount >= 7) {
-        builtinTapCount = 0;
+      if (syncTapTracker.tap()) {
         const lbl = setRelayLabelDraft.trim() || setRelayStatus.deviceLabel || defaultDeviceLabel;
         if (setRelayStatus.relayMode === 'builtin_cn') {
           const res = await api.sync_use_default_relay(lbl);
@@ -669,7 +603,7 @@ export function bindSettingsSyncRelayControls({
     });
 
     $('btn-set-relay-custom')?.addEventListener('click', () => {
-      builtinTapCount = 0;
+      syncTapTracker.reset();
       setRelayChoice = 'custom';
       renderSetRelayBox();
     });
