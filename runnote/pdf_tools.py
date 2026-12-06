@@ -34,6 +34,7 @@ __all__ = [
     "crop_rgb_buffer_to_png",
     "dedupe_headers",
     "encode_rgb_png",
+    "extract_pdf_text",
     "filter_footers",
     "format_page_spec_unreserved",
     "is_bare_page_number",
@@ -1152,3 +1153,11 @@ class PdfSessionManager:
         finally:
             if job.status == "running":
                 job.status = "cancelled" if job.cancelled.is_set() else "failed"
+
+
+def extract_pdf_text(raw_bytes: bytes, max_chars: int = 8000) -> str:
+    """Extract bounded plain text from PDF bytes using pypdfium2 without leaving handles open."""
+    from .office_codec import extract_pdf_metadata_and_text
+
+    meta = extract_pdf_metadata_and_text(raw_bytes, max_chars=max(1, int(max_chars or 8000)))
+    return str(meta.get("previewText") or "").strip()[: max(1, int(max_chars or 8000))]
