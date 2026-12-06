@@ -315,7 +315,7 @@ class RunNoteApi:
             sw = int(cfg.get("windowWidth") or 1280)
             sh = int(cfg.get("windowHeight") or 820)
             if 960 <= sw <= 2560 and 640 <= sh <= 1600:
-                cw, ch = clamp_macos_window_size(sw, sh)
+                cw, ch = clamp_macos_window_size(sw, sh) if getattr(win, "native", None) is not None else (sw, sh)
                 if cw != 1280 or ch != 820:
                     if sys.platform == "darwin":
                         call_on_main_thread(lambda: win.resize(cw, ch))
