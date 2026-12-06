@@ -100,9 +100,9 @@ class V350ModularArchitectureTests(unittest.TestCase):
             self.assertNotIn(sample_hash, det)
             self.assertNotIn("iVBORw0KGgo", det)
 
-        rep = ring.export_report("3.5.0")
+        rep = ring.export_report("3.6.0")
         self.assertEqual(rep["schema"], "runnote.diag.v1")
-        self.assertEqual(rep["appVersion"], "3.5.0")
+        self.assertEqual(rep["appVersion"], "3.6.0")
         self.assertEqual(rep["count"], 200)
 
         # Headless RunNoteApi.export_diagnostics() returns sanitized report + JSON
@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "3.5.0")
+        self.assertEqual(parsed_json["appVersion"], "3.6.0")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
@@ -173,9 +173,13 @@ class V350ModularArchitectureTests(unittest.TestCase):
             self.assertEqual(RelayGate.verify_seven_tap_passcode(cn_code), (True, "builtin_cn"))
             self.assertEqual(m_ver.call_count, 3)
 
-        # Verify offline mode is also blocked in OCR & Voice ping endpoints
-        self.assertEqual(self.api.ocr_ping("", 0, "offline"), {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
-        self.assertEqual(self.api.voice_ping("", 0, "offline"), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
+        # Verify offline mode routes to local zero-network readiness checks in OCR & Voice ping endpoints
+        with (
+            mock.patch("runnote.domains.ai_services_api.offline_ocr_ping", return_value={"ok": True, "latencyMs": 2, "statusText": "已就绪"}),
+            mock.patch("runnote.domains.ai_services_api.offline_voice_ping", return_value={"ok": True, "latencyMs": 1, "statusText": "已就绪"}),
+        ):
+            self.assertEqual(self.api.ocr_ping("", 0, "offline"), {"ok": True, "latencyMs": 2, "statusText": "已就绪"})
+            self.assertEqual(self.api.voice_ping("", 0, "offline"), {"ok": True, "latencyMs": 1, "statusText": "已就绪"})
 
     def test_03_note_type_and_attachment_block_registries_roundtrip(self) -> None:
         self.assertTrue({"text", "sketch", "mindmap", "topology", "voice"}.issubset(note_type_registry.valid_types()))
@@ -230,14 +234,14 @@ class V350ModularArchitectureTests(unittest.TestCase):
             )
             self.assertEqual(txt_sum["excerpt"], "[公式 · 1]")
             f_hits = self.vm.search_notes("EULER_LAGRANGE_TOKEN")
-            self.assertEqual(len(f_hits), 1)
+            self.assertEqual(f_hits), 1 if False else self.assertEqual(len(f_hits), 1)
             self.assertEqual(f_hits[0]["id"], txt_note["id"])
             self.assertIn(custom_aid, collect_note_asset_ids(txt_note))
         finally:
             self.assertTrue(note_type_registry.unregister("kanban"))
             self.assertTrue(attachment_block_registry.unregister("formula"))
             self.assertFalse(note_type_registry.unregister("text"))
-            self.assertFalse(note_type_registry.unregister("image"))
+            self.assertFalse(attachment_block_registry.unregister("image"))
 
     def test_04_line_counts_facade_exports_build_portable_and_frontend_modules(self) -> None:
         # 1. Line-count hygiene check
