@@ -105,7 +105,7 @@ class RelayGate:
         eff_configured = (
             bool(configured)
             if configured is not None
-            else (norm_mode == "builtin_cn" or (norm_mode == "custom" and bool(target)))
+            else (norm_mode in ("offline", "builtin_cn") or (norm_mode == "custom" and bool(target)))
         )
         return {
             "service": svc,

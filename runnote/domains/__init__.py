@@ -6,6 +6,18 @@ from .ai_services_api import AiServicesApiMixin
 from .diag import DiagLogger, VALID_DIAG_DOMAINS, diag_logger, sanitize_diag_text
 from .media_office_api import MediaOfficeApiMixin, SAFE_EXTERNAL_DOC_EXTS
 from .notes_api import NotesApiMixin
+from .offline_ai import (
+    detect_script_lang,
+    ensure_offline_models,
+    offline_models_ready,
+    offline_ocr_ping,
+    offline_ocr_recognize_bytes,
+    offline_transcribe_bytes,
+    offline_translate_text,
+    offline_voice_ping,
+    resolve_offline_models_dir,
+    unload_offline_models,
+)
 from .registry import (
     AttachmentBlockRegistry,
     BlockExtractorDescriptor,
@@ -36,7 +48,17 @@ __all__ = [
     "SyncLanApiMixin",
     "VALID_DIAG_DOMAINS",
     "attachment_block_registry",
+    "detect_script_lang",
     "diag_logger",
+    "ensure_offline_models",
     "note_type_registry",
+    "offline_models_ready",
+    "offline_ocr_ping",
+    "offline_ocr_recognize_bytes",
+    "offline_transcribe_bytes",
+    "offline_translate_text",
+    "offline_voice_ping",
+    "resolve_offline_models_dir",
     "sanitize_diag_text",
+    "unload_offline_models",
 ]

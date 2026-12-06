@@ -76,10 +76,11 @@ class MediaOfficeApiMixin:
             asset_id, detected_mime = self._vault.save_asset(data_url, mime=mime or "image/png")
             if note_id and detected_mime.lower().startswith("image/"):
                 ocr_pub = self._vault.get_ocr_public_config()
+                ocr_mode = str(ocr_pub.get("mode") or "")
                 should_auto_ocr = bool(
                     ocr_pub.get("autoIndex")
                     and ocr_pub.get("configured")
-                    and not RelayGate.is_network_blocked(ocr_pub.get("mode"))
+                    and (ocr_mode == "offline" or not RelayGate.is_network_blocked(ocr_mode))
                 )
             return {"ok": True, "assetId": asset_id, "mime": detected_mime}
 
@@ -202,10 +203,11 @@ class MediaOfficeApiMixin:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
             return _err("读取配置失败", code="OCR_CONFIG_ERROR")
-        if RelayGate.is_network_blocked(eff_mode):
-            return _err("连接失败", code=RelayGate.disabled_error_code("ocr"))
-        if not target_host:
-            return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
+        if eff_mode != "offline":
+            if RelayGate.is_network_blocked(eff_mode):
+                return _err("连接失败", code=RelayGate.disabled_error_code("ocr"))
+            if not target_host:
+                return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
         cfg = config if isinstance(config, dict) else {}
         z_main = NormalizedRect.from_any(cfg.get("main"))
@@ -217,7 +219,7 @@ class MediaOfficeApiMixin:
         try:
             res = self._pdf_sessions.recognize_zones(
                 session_id,
-                host=self._format_ocr_host_arg(target_host, eff_scheme),
+                host="" if eff_mode == "offline" else self._format_ocr_host_arg(target_host, eff_scheme),
                 port=target_port,
                 z_main=z_main,
                 z_header=z_header,
@@ -225,6 +227,7 @@ class MediaOfficeApiMixin:
                 mirror_even=mirror_even,
                 page_spec=page_spec,
                 job_id=job_id,
+                mode=eff_mode,
             )
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ARGUMENT")
