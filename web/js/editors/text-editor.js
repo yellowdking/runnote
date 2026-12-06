@@ -4,15 +4,26 @@
  *       内嵌涂鸦/导图/拓扑圆角快照卡片（直达原图 + 刷新快照）、Markdown/PNG/SVG 导出。
  */
 
+import { inlineBlockRegistry } from '../core/registry.js';
 import { openPdfZoneModal, openPerspectiveCropModal } from '../ocr_studio.js';
 import {
-  bindMediaAndTableController,
+  bindImageLayoutController,
   decorateFigureControls,
   formatImageAltMeta,
   openZoomLightbox,
   parseImageAltMeta,
+  readFileAsDataUrl,
   stripTransientMediaDom,
-} from './text-media-table.js';
+  transcodeFileToPngDataUrl,
+} from './text/image-layout.js';
+import { lockPreviewStageReadOnly, mountPreviewInkController } from './text/preview-ink.js';
+import {
+  bindTableToolsController,
+  serializeTableToMarkdown,
+  tryParseGfmTableAt,
+} from './text/table-tools.js';
+
+export { lockPreviewStageReadOnly, mountPreviewInkController };
 import {
   TRANSLATE_ICON_SVG,
   VOICE_ICON_SVG,
@@ -48,51 +59,6 @@ function escapeHtml(str = '') {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function splitGfmRow(rawLine = '') {
-  let s = String(rawLine || '').trim();
-  if (!s.includes('|')) return null;
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) {
-    let bs = 0;
-    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs++;
-    if (bs % 2 === 0) s = s.slice(0, -1);
-  }
-  const cells = [];
-  let buf = '';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
-      buf += '|';
-      i++;
-      continue;
-    }
-    if (ch === '|') {
-      cells.push(buf.trim());
-      buf = '';
-      continue;
-    }
-    buf += ch;
-  }
-  cells.push(buf.trim());
-  return cells;
-}
-
-function parseGfmDelimiter(rawLine = '') {
-  const s = String(rawLine || '').trim();
-  if (!s.includes('|') || !s.includes('-') || s.includes('\\|')) return null;
-  const parts = splitGfmRow(s);
-  if (!parts || !parts.length) return null;
-  const aligns = [];
-  for (const part of parts) {
-    const c = part.trim();
-    if (!/^:?-+:?$/.test(c)) return null;
-    const left = c.startsWith(':');
-    const right = c.endsWith(':');
-    aligns.push(left && right ? 'center' : left ? 'left' : right ? 'right' : null);
-  }
-  return aligns;
 }
 
 /** 轻量 Markdown -> 安全 HTML（兼容后端模板纯 Markdown、GFM 管道表格与已有 HTML） */
@@ -167,48 +133,12 @@ function markdownToHtml(md = '') {
     }
     blankCount = 0;
 
-    if (stripped.includes('|') && idx + 1 < lines.length) {
-      const aligns = parseGfmDelimiter(lines[idx + 1]);
-      const hdrCells = aligns ? splitGfmRow(line) : null;
-      if (aligns && hdrCells && hdrCells.length === aligns.length && hdrCells.length >= 1) {
-        flushLists();
-        const colCount = hdrCells.length;
-        idx += 2;
-        const bodyRows = [];
-        while (idx < lines.length) {
-          const bRaw = lines[idx];
-          const bStrip = bRaw.trim();
-          if (!bStrip || bStrip.startsWith('```') || !bStrip.includes('|')) break;
-          if (!bStrip.startsWith('|') && /^(#{1,3}\s+|>\s*|[-*+]\s+|\d+\.\s+)/.test(bStrip)) break;
-          const rCells = splitGfmRow(bRaw);
-          if (!rCells) break;
-          const norm = rCells.length < colCount
-            ? [...rCells, ...Array(colCount - rCells.length).fill('')]
-            : rCells.slice(0, colCount);
-          bodyRows.push(norm);
-          idx++;
-        }
-        idx--;
-        const thHtml = hdrCells
-          .map((val, cIdx) => {
-            const al = aligns[cIdx];
-            return `<th${al ? ` align="${al}"` : ''}>${inlineFormat(val)}</th>`;
-          })
-          .join('');
-        const tbHtml = bodyRows
-          .map((row) => {
-            const tds = row
-              .map((val, cIdx) => {
-                const al = aligns[cIdx];
-                return `<td${al ? ` align="${al}"` : ''}>${inlineFormat(val)}</td>`;
-              })
-              .join('');
-            return `<tr>${tds}</tr>`;
-          })
-          .join('');
-        out.push(`<table><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table>`);
-        continue;
-      }
+    const gfmTable = tryParseGfmTableAt(lines, idx, inlineFormat);
+    if (gfmTable) {
+      flushLists();
+      out.push(gfmTable.html);
+      idx = gfmTable.nextIdx;
+      continue;
     }
 
     const todoMatch = line.match(/^\s*-\s+\[([ xX])\]\s+(.*)$/);
@@ -499,40 +429,8 @@ function domToMarkdown(rootEl, embeds = []) {
         lines.push(prefix + serializeInline(li).trim());
       }
     } else if (tag === 'table') {
-      const trs = [...child.querySelectorAll('tr')];
-      const rows = [];
-      const aligns = [];
-      for (const tr of trs) {
-        const cells = [...tr.querySelectorAll(':scope > th, :scope > td')];
-        if (!cells.length) continue;
-        rows.push(
-          cells.map((cell) =>
-            serializeInline(cell)
-              .replace(/\r?\n+/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim()
-              .replace(/\|/g, '\\|')
-          )
-        );
-        aligns.push(cells.map((cell) => (cell.getAttribute('align') || '').trim().toLowerCase() || null));
-      }
-      if (rows.length) {
-        const colCount = Math.max(...rows.map((r) => r.length));
-        if (colCount > 0) {
-          const pad = (arr, fill = '') =>
-            arr.length < colCount ? [...arr, ...Array(colCount - arr.length).fill(fill)] : arr.slice(0, colCount);
-          const hdr = pad(rows[0], '');
-          const hdrAl = pad(aligns[0] || [], null);
-          const delims = hdrAl.map((al) =>
-            al === 'left' ? ':---' : al === 'center' ? ':---:' : al === 'right' ? '---:' : '---'
-          );
-          const tblLines = [`| ${hdr.join(' | ')} |`, `| ${delims.join(' | ')} |`];
-          for (let r = 1; r < rows.length; r++) {
-            tblLines.push(`| ${pad(rows[r], '').join(' | ')} |`);
-          }
-          lines.push(tblLines.join('\n'));
-        }
-      }
+      const tblMd = serializeTableToMarkdown(child, serializeInline);
+      if (tblMd) lines.push(tblMd);
     } else if (child.classList.contains('rn-voice-block') && child.dataset.voiceId) {
       lines.push(`![语音](voice://${child.dataset.voiceId})`);
     } else if (child.classList.contains('rn-doc-block') && child.dataset.docId) {
@@ -1149,7 +1047,7 @@ export function createEditor(container, note, ctx) {
     hoveredFigure = fig;
     const isGif = String(fig.querySelector('img')?.getAttribute('src') || '').startsWith('data:image/gif');
     imgActionsPill.querySelector('[data-img-act="crop"]')?.classList.toggle('hidden', isGif);
-    mediaTableCtrl?.syncWrapButtons?.(fig);
+    imageLayoutCtrl?.syncWrapButtons?.(fig);
     const rect = fig.getBoundingClientRect();
     imgActionsPill.classList.remove('hidden');
     const pw = imgActionsPill.offsetWidth || 260;
@@ -1293,6 +1191,9 @@ export function createEditor(container, note, ctx) {
     decorateFigureControls(editable);
     hydrateVoiceBlocks();
     hydrateDocBlocks();
+    for (const blk of inlineBlockRegistry.listAll()) {
+      if (!blk.builtin && blk.hydrate) blk.hydrate(editable, ctx);
+    }
     const imgs = editable.querySelectorAll('img[data-asset-id]');
     for (const img of imgs) {
       const assetId = img.dataset.assetId;
@@ -1734,7 +1635,7 @@ export function createEditor(container, note, ctx) {
         document.execCommand('insertHTML', false, '<pre><code>// 在此输入代码\n</code></pre><p><br></p>');
         break;
       case 'table':
-        mediaTableCtrl.insertTableAtCursor(3, 3);
+        tableToolsCtrl.insertTableAtCursor(3, 3);
         return;
       case 'insert-image':
         captureEditableRange();
@@ -2016,47 +1917,6 @@ export function createEditor(container, note, ctx) {
     sel?.addRange(range);
   }
 
-  function readFileAsDataUrl(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-  }
-
-  function transcodeFileToPngDataUrl(file) {
-    return new Promise((resolve) => {
-      const objUrl = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const w = img.naturalWidth || img.width;
-          const h = img.naturalHeight || img.height;
-          if (!w || !h) {
-            URL.revokeObjectURL(objUrl);
-            resolve('');
-            return;
-          }
-          const c = document.createElement('canvas');
-          c.width = w;
-          c.height = h;
-          c.getContext('2d').drawImage(img, 0, 0);
-          URL.revokeObjectURL(objUrl);
-          resolve(c.toDataURL('image/png'));
-        } catch {
-          URL.revokeObjectURL(objUrl);
-          resolve('');
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(objUrl);
-        resolve('');
-      };
-      img.src = objUrl;
-    });
-  }
-
   async function insertImageFile(file) {
     if (!file || destroyed) return;
     if (isVideoFile(file)) {
@@ -2130,9 +1990,15 @@ export function createEditor(container, note, ctx) {
     captureEditableRange();
   });
 
-  const mediaTableCtrl = bindMediaAndTableController({
+  const tableToolsCtrl = bindTableToolsController({
     wrap,
-    scrollArea,
+    editable,
+    emitChange,
+    restoreEditableRange,
+    captureEditableRange,
+  });
+
+  const imageLayoutCtrl = bindImageLayoutController({
     editable,
     imgActionsPill,
     getHoveredFigure: () => hoveredFigure,
@@ -2140,8 +2006,6 @@ export function createEditor(container, note, ctx) {
       hoveredFigure = null;
     },
     emitChange,
-    restoreEditableRange,
-    captureEditableRange,
   });
 
   function runOcrOnImageDataUrl(activeDataUrl, anchorRect, origDataUrl = activeDataUrl, preferredFmt = 'text') {
@@ -2349,10 +2213,10 @@ export function createEditor(container, note, ctx) {
       return;
     }
     const img = e.target.closest('.text-image-wrap img');
-    if (img && !mediaTableCtrl.shouldSuppressImageClick()) {
+    if (img && !imageLayoutCtrl.shouldSuppressImageClick()) {
       openLightbox(img.getAttribute('src'));
     }
-    mediaTableCtrl.updateTableBar();
+    tableToolsCtrl.updateTableBar();
   };
 
   const onEditableMouseOver = (e) => {
@@ -2387,7 +2251,7 @@ export function createEditor(container, note, ctx) {
   const onSelectionChange = () => {
     captureEditableRange();
     updateSelectionPill();
-    mediaTableCtrl.updateTableBar();
+    tableToolsCtrl.updateTableBar();
   };
   const onForceCloseOverlays = () => {
     closeVoicePop();
@@ -2412,7 +2276,7 @@ export function createEditor(container, note, ctx) {
   scrollArea.addEventListener('scroll', () => {
     hideSelectionPill();
     imgActionsPill.classList.add('hidden');
-    mediaTableCtrl.hideTableBar();
+    tableToolsCtrl.hideTableBar();
   });
 
   function restoreSnapshot(snapStr) {
@@ -2568,7 +2432,8 @@ export function createEditor(container, note, ctx) {
         } catch {}
       }
       docBlockControllers.clear();
-      mediaTableCtrl.destroy();
+      tableToolsCtrl.destroy();
+      imageLayoutCtrl.destroy();
       document.removeEventListener('selectionchange', onSelectionChange);
       window.removeEventListener('keydown', onDocKeyDown, true);
       window.removeEventListener('runnote:close-modals', onForceCloseOverlays);
