@@ -1146,6 +1146,9 @@ def share_note_on_engine(engine: Any, note_id: str, device_id: str = "", mode: s
             "deviceId": dev_id,
             "peerLabel": send_res.get("peerLabel") or ks_label or "已配对设备",
             "latencyMs": int(ping_res.get("latencyMs") or 0),
+            "uploadedAssetCount": int(send_res.get("uploadedAssetCount") or 0),
+            "reusedAssetCount": int(send_res.get("reusedAssetCount") or 0),
+            "incremental": bool(send_res.get("incremental", False)),
             "summary": send_res.get("summary"),
         }
 
@@ -1191,19 +1194,29 @@ def push_note_on_engine(engine: Any, note_id: str, device_id: str = "") -> dict[
         return {"ok": False, "error": "该笔记尚未关联设备"}
 
     pushed = 0
+    uploaded_total = 0
+    reused_total = 0
     last_err = ""
     latest_summary = None
     for pid, plabel, pplat in targets:
         res = engine.send_note(pid, note_id, peer_label=plabel, peer_platform=pplat)
         if res.get("ok"):
             pushed += 1
+            uploaded_total += int(res.get("uploadedAssetCount") or 0)
+            reused_total += int(res.get("reusedAssetCount") or 0)
             if res.get("summary"):
                 latest_summary = res["summary"]
         else:
             last_err = str(res.get("error") or "发送失败")
     if pushed == 0:
         return {"ok": False, "error": last_err or "同步失败"}
-    return {"ok": True, "pushedCount": pushed, "summary": latest_summary}
+    return {
+        "ok": True,
+        "pushedCount": pushed,
+        "uploadedAssetCount": uploaded_total,
+        "reusedAssetCount": reused_total,
+        "summary": latest_summary,
+    }
 
 
 def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
@@ -1462,100 +1475,23 @@ def stage_parcel_files_for_send(
     vault: Any,
     note_id: str,
     *,
-    asset_ids: list[str],
-    mime_to_ext: dict[str, str],
+    asset_ids: list[str] | None = None,
+    mime_to_ext: dict[str, str] | None = None,
     origin_device_id: str = "",
     origin_platform: str = "windows",
+    known_asset_ids: set[str] | list[str] | None = None,
 ) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
-    import base64
-    import tempfile
-    from .vault_codec import compute_note_content_hash, html_to_markdown
+    from .domains.incremental_sync import stage_parcel_files_for_send_impl
 
-    note = vault.get_note(note_id)
-    export_note = json.loads(json.dumps(note, ensure_ascii=False))
-    export_note["schemaVersion"] = 2
-
-    if export_note.get("type") == "text":
-        content = export_note.get("content") if isinstance(export_note.get("content"), dict) else {}
-        if content.get("html") and not content.get("markdown"):
-            content["markdown"] = html_to_markdown(str(content.get("html") or ""))
-        export_note["content"] = content
-
-    stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_send_{os.getpid()}_"))
-    try:
-        os.chmod(stage_dir, 0o700)
-    except OSError:
-        pass
-
-    note_file = stage_dir / "note.json"
-    note_file.write_text(json.dumps(export_note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-
-    file_specs: list[tuple[Path, str]] = [(note_file, "note")]
-    asset_metas: list[dict[str, str]] = []
-
-    for idx, aid in enumerate(asset_ids):
-        try:
-            if hasattr(vault, "get_asset_bytes"):
-                raw_bytes, mime = vault.get_asset_bytes(aid)
-            else:
-                data_url, mime = vault.get_asset(aid)
-                b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
-                raw_bytes = base64.b64decode(b64_part)
-        except Exception:
-            continue
-        clean_mime = (mime or "").split(";")[0].strip().lower()
-        ext = mime_to_ext.get(clean_mime, ".bin")
-        fname = f"asset_{idx}_{aid[:12]}{ext}"
-        apath = stage_dir / fname
-        apath.write_bytes(raw_bytes)
-        file_specs.append((apath, "asset"))
-        asset_metas.append(
-            {
-                "assetId": aid,
-                "sha256": aid,
-                "mime": clean_mime or "application/octet-stream",
-                "fileName": fname,
-            }
-        )
-
-    ocr_text = ""
-    if hasattr(vault, "get_note_ocr_text"):
-        try:
-            ocr_text = str(vault.get_note_ocr_text(note_id) or "")
-        except Exception:
-            ocr_text = ""
-    elif hasattr(vault, "_index") and isinstance(vault._index, dict):
-        ocr_text = str((vault._index.get(note_id) or {}).get("ocrText") or "")
-
-    sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-    local_hash = compute_note_content_hash(note)
-    content_hash = compute_note_content_hash(export_note)
-    rev = max(1, int(sync_meta.get("rev") or 1))
-    base_hash = str(sync_meta.get("baseHash") or "")
-    ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
-
-    inline_meta = {
-        "schemaVersion": 2,
-        "format": 2,
-        "noteId": str(note.get("id") or ""),
-        "title": str(note.get("title") or "未命名笔记")[:120],
-        "noteType": str(note.get("type") or "text"),
-        "rev": rev,
-        "contentHash": content_hash,
-        "localContentHash": local_hash,
-        "baseHash": base_hash,
-        "sortOrder": float(note.get("sortOrder", 0.0)),
-        "originDeviceId": origin_device_id,
-        "originPlatform": origin_platform,
-        "updatedAt": str(note.get("updatedAt") or ""),
-        "assetCount": len(asset_metas),
-        "assets": asset_metas,
-        "ocrText": ocr_text[:4000],
-        "ocrAssetIds": ocr_asset_ids,
-    }
-    meta_file = stage_dir / "meta.json"
-    meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return stage_dir, meta_file, file_specs, inline_meta
+    return stage_parcel_files_for_send_impl(
+        vault,
+        note_id,
+        asset_ids=asset_ids,
+        mime_to_ext=mime_to_ext,
+        origin_device_id=origin_device_id,
+        origin_platform=origin_platform,
+        known_asset_ids=known_asset_ids,
+    )
 
 
 def import_pulled_parcel_into_vault(
@@ -1565,107 +1501,6 @@ def import_pulled_parcel_into_vault(
     *,
     ext_to_mime: dict[str, str],
 ) -> list[dict[str, Any]]:
-    import base64
-    import html
+    from .domains.incremental_sync import import_pulled_parcel_impl
 
-    if not isinstance(manifest, dict):
-        return []
-    inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
-    blobs_meta = manifest.get("blobs") if isinstance(manifest.get("blobs"), list) else []
-    sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
-
-    mime_by_name: dict[str, str] = {}
-    for am in inline.get("assets") or []:
-        if isinstance(am, dict) and am.get("fileName"):
-            mime_by_name[str(am["fileName"])] = str(am.get("mime") or "application/octet-stream")
-    for bm in blobs_meta:
-        if isinstance(bm, dict) and bm.get("name") and bm.get("mime"):
-            mime_by_name.setdefault(str(bm["name"]), str(bm["mime"]))
-
-    note_payload: dict[str, Any] | None = None
-    asset_files: list[Path] = []
-
-    for fstr in files or []:
-        fpath = Path(fstr)
-        if not fpath.is_file():
-            continue
-        fname = fpath.name
-        if note_payload is None and (fname == "note.json" or (fname.startswith("note_") and fname.endswith(".json"))):
-            try:
-                parsed = json.loads(fpath.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and ("content" in parsed or "title" in parsed):
-                    note_payload = parsed
-                    continue
-            except Exception:
-                pass
-        asset_files.append(fpath)
-
-    for af in asset_files:
-        raw = af.read_bytes()
-        raw_m = mime_by_name.get(af.name) or ext_to_mime.get(af.suffix.lower(), "application/octet-stream")
-        mime = raw_m.split(";")[0].strip().lower() or "application/octet-stream"
-        if hasattr(vault, "save_asset_bytes"):
-            vault.save_asset_bytes(raw, mime=mime)
-        else:
-            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-            vault.save_asset(data_url, mime=mime)
-
-    if note_payload is None:
-        if isinstance(inline.get("note"), dict):
-            note_payload = inline["note"]
-        elif isinstance(inline.get("text"), str):
-            text_body = inline["text"]
-            first_line = next((ln.strip() for ln in text_body.splitlines() if ln.strip()), "")
-            title = str(inline.get("title") or first_line[:36] or "同步笔记")
-            escaped_body = html.escape(text_body).replace("\r\n", "\n").replace("\n", "<br>")
-            note_payload = {
-                "type": "text",
-                "title": title,
-                "content": {"html": f"<p>{escaped_body}</p>", "markdown": text_body, "embeds": []},
-            }
-        else:
-            return []
-
-    sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
-    sender_label = str(sender.get("label") or "已配对设备").strip()
-    sender_platform = str(sender.get("platform") or inline.get("originPlatform") or "").strip()
-
-    if hasattr(vault, "apply_incoming_sync_note"):
-        merge_res = vault.apply_incoming_sync_note(
-            note_payload,
-            sender_id=sender_id,
-            sender_label=sender_label,
-            sender_platform=sender_platform,
-            incoming_meta=inline,
-            snapshot_cb=getattr(vault, "create_note_snapshot", None),
-        )
-        summary = merge_res["summary"]
-        item: dict[str, Any] = {
-            "id": summary["id"],
-            "title": summary["title"],
-            "type": summary["type"],
-            "action": merge_res.get("action", "updated"),
-            "summary": summary,
-        }
-        if merge_res.get("conflictCopy"):
-            item["conflictCopy"] = merge_res["conflictCopy"]
-        return [item]
-
-    note_id = str(note_payload.get("id") or "").strip()
-    if note_id:
-        try:
-            vault.get_note(note_id)
-            if hasattr(vault, "create_note_snapshot"):
-                vault.create_note_snapshot(note_id, label="同步前")
-        except Exception:
-            pass
-        _, summary = vault.save_note(note_payload)
-    else:
-        _, summary = vault.create_note(note_payload)
-    imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
-    if imported_ocr and hasattr(vault, "update_note_ocr_text"):
-        try:
-            vault.update_note_ocr_text(summary["id"], imported_ocr, append=False)
-        except Exception:
-            pass
-    return [{"id": summary["id"], "title": summary["title"], "type": summary["type"], "action": "updated"}]
+    return import_pulled_parcel_impl(vault, manifest, files, ext_to_mime=ext_to_mime)
