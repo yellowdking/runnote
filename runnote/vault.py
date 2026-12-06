@@ -27,6 +27,7 @@ from .crypto import (
     encrypt_json, generate_dek, generate_salt, unwrap_dek, wrap_dek, zero_bytearray,
 )
 from .domains.fts_search import DOC_TEXT_CACHE_FILENAME, FtsSearchIndex
+from .domains.note_lock_api import normalize_note_lock
 from .domains.registry import note_type_registry
 from .templates import DEFAULT_NOTEBOOKS, default_content_for_type, get_seed_templates, get_template_by_id
 from .vault_codec import (
@@ -96,6 +97,7 @@ class VaultManager:
         self._config: dict[str, Any] = default_config()
         self._index: dict[str, dict[str, Any]] = {}
         self._fts = FtsSearchIndex()
+        self._unlocked_note_ids: set[str] = set()
         self._last_snapshot_meta: dict[str, tuple[float, str]] = {}
         self._last_trash_purge_mono: float = 0.0
 
@@ -223,6 +225,10 @@ class VaultManager:
             if "autoPush" not in entry:
                 entry["autoPush"] = False
                 changed = True
+            if "noteLocked" not in entry:
+                entry["noteLocked"] = False
+                entry["noteLockBiometric"] = False
+                changed = True
         return changed
 
     def _next_top_sort_order(self, pinned: bool = False) -> float:
@@ -307,21 +313,13 @@ class VaultManager:
         self._config = default_config()
         self._index = {}
         self._fts.clear()
+        self._unlocked_note_ids.clear()
         self._last_snapshot_meta = {}
 
         first_note_id = None
         for idx, tpl in enumerate(get_seed_templates()):
             created = self._create_note_internal(
-                {
-                    "type": tpl["type"],
-                    "title": tpl["name"],
-                    "notebookId": tpl.get("notebookId"),
-                    "tags": tpl.get("tags", []),
-                    "pinned": tpl.get("pinned", False),
-                    "favorite": tpl.get("favorite", False),
-                    "sortOrder": float(idx) * SORT_STEP,
-                    "content": tpl["content"],
-                },
+                {"type": tpl["type"], "title": tpl["name"], "notebookId": tpl.get("notebookId"), "tags": tpl.get("tags", []), "pinned": tpl.get("pinned", False), "favorite": tpl.get("favorite", False), "sortOrder": float(idx) * SORT_STEP, "content": tpl["content"]},
                 persist_index=False,
             )
             if first_note_id is None:
@@ -330,11 +328,7 @@ class VaultManager:
         self._config["lastNoteId"] = first_note_id
         self._persist_config()
         self._persist_index()
-        return {
-            "status": self.status(),
-            "config": self.get_public_config(),
-            "notes": self.list_notes(),
-        }
+        return {"status": self.status(), "config": self.get_public_config(), "notes": self.list_notes()}
 
     @_synchronized
     def unlock(self, password: str = "") -> dict[str, Any]:
@@ -372,17 +366,13 @@ class VaultManager:
             zero_bytearray(kek_buf)
             zero_bytearray(dek_buf)
         self._last_snapshot_meta = {}
+        self._unlocked_note_ids.clear()
         dek = self._dek
 
         cfg_migrated = False
         if self.config_path.is_file():
             try:
-                loaded_cfg = decrypt_json(
-                    self.config_path.read_bytes(),
-                    dek,
-                    expected_kind=KIND_CONFIG,
-                    file_id="config",
-                )
+                loaded_cfg = decrypt_json(self.config_path.read_bytes(), dek, expected_kind=KIND_CONFIG, file_id="config")
                 merged = default_config()
                 if isinstance(loaded_cfg, dict):
                     loaded_ocr = loaded_cfg.get("ocr")
@@ -403,12 +393,7 @@ class VaultManager:
         rebuilt = False
         if self.index_path.is_file():
             try:
-                loaded_index = decrypt_json(
-                    self.index_path.read_bytes(),
-                    dek,
-                    expected_kind=KIND_INDEX,
-                    file_id="index",
-                )
+                loaded_index = decrypt_json(self.index_path.read_bytes(), dek, expected_kind=KIND_INDEX, file_id="index")
                 if isinstance(loaded_index, dict) and isinstance(loaded_index.get("notes"), dict):
                     self._index = loaded_index["notes"]
                 else:
@@ -427,11 +412,7 @@ class VaultManager:
         self._fts.load_doc_cache(self.data_dir, dek)
         self._fts.rebuild(self, self._index)
 
-        return {
-            "status": self.status(),
-            "config": self.get_public_config(),
-            "notes": self.list_notes(),
-        }
+        return {"status": self.status(), "config": self.get_public_config(), "notes": self.list_notes()}
 
     def _rebuild_index_from_notes(self) -> None:
         dek = self._require_unlocked()
@@ -441,12 +422,7 @@ class VaultManager:
             for p in sorted(self.notes_dir.glob("*.rn")):
                 note_id = p.stem
                 try:
-                    note = decrypt_json(
-                        p.read_bytes(),
-                        dek,
-                        expected_kind=KIND_NOTE,
-                        file_id=note_id,
-                    )
+                    note = decrypt_json(p.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=note_id)
                     if isinstance(note, dict) and note.get("id"):
                         loaded_notes.append(note)
                 except VaultCorruptionError:
@@ -467,6 +443,7 @@ class VaultManager:
         self._dek = None
         self._index = {}
         self._fts.clear()
+        self._unlocked_note_ids.clear()
         self._config = default_config()
         self._last_snapshot_meta = {}
         self._last_trash_purge_mono = 0.0
@@ -479,6 +456,7 @@ class VaultManager:
         self._dek = None
         self._index = {}
         self._fts.clear()
+        self._unlocked_note_ids.clear()
         self._config = default_config()
         self._manifest = None
         self._last_snapshot_meta = {}
@@ -719,17 +697,7 @@ class VaultManager:
         self._require_unlocked()
         if not isinstance(cfg, dict):
             raise ValueError("配置格式无效")
-        allowed_keys = {
-            "theme",
-            "idleLockMin",
-            "sidebarCollapsed",
-            "notebooks",
-            "lastNoteId",
-            "minimizeToTray",
-            "quickCaptureHotkey",
-            "windowWidth",
-            "windowHeight",
-        }
+        allowed_keys = {"theme", "idleLockMin", "sidebarCollapsed", "notebooks", "lastNoteId", "minimizeToTray", "quickCaptureHotkey", "windowWidth", "windowHeight"}
         for k, v in cfg.items():
             if k in allowed_keys:
                 self._config[k] = v
@@ -856,6 +824,8 @@ class VaultManager:
             note["trashedAt"] = str(payload.get("trashedAt") or now)
         if payload.get("conflictOf"):
             note["conflictOf"] = str(payload["conflictOf"])
+        if (norm_lock := normalize_note_lock(payload.get("noteLock"))) is not None:
+            note["noteLock"] = norm_lock
         note["syncMeta"] = _normalize_sync_meta(payload.get("syncMeta"), note)
 
         blob = encrypt_json(note, dek, kind=KIND_NOTE, file_id=note_id)
@@ -875,6 +845,47 @@ class VaultManager:
     @_synchronized
     def has_note(self, note_id: str) -> bool:
         return bool(self._dek is not None and str(note_id or "") in self._index)
+
+    @_synchronized
+    def is_note_locked_effective(self, note_id: str) -> bool:
+        if self._dek is None:
+            return True
+        nid = str(note_id or "")
+        entry = self._index.get(nid)
+        if entry is None:
+            return False
+        return bool(entry.get("noteLocked", False)) and nid not in self._unlocked_note_ids
+
+    @_synchronized
+    def get_note_summary(self, note_id: str) -> dict[str, Any]:
+        self._require_unlocked()
+        entry = self._index.get(str(note_id or ""))
+        if entry is None:
+            raise FileNotFoundError("找不到该笔记")
+        return public_summary(entry)
+
+    @_synchronized
+    def mark_note_session_unlocked(self, note_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        self._require_unlocked()
+        nid = str(note_id or "")
+        note = self.get_note(nid)
+        self._unlocked_note_ids.add(nid)
+        entry = self._index.get(nid)
+        if entry is not None:
+            self._fts.upsert_note(entry, note=note, vault=self)
+            return note, public_summary(entry)
+        return note, {}
+
+    @_synchronized
+    def relock_note_session(self, note_id: str) -> dict[str, Any]:
+        self._require_unlocked()
+        nid = str(note_id or "")
+        entry = self._index.get(nid)
+        if entry is None:
+            raise FileNotFoundError("找不到该笔记")
+        self._unlocked_note_ids.discard(nid)
+        self._fts.upsert_note(entry, vault=self)
+        return public_summary(entry)
 
     @_synchronized
     def get_note_type(self, note_id: str, default: str = "text") -> str:
@@ -916,13 +927,7 @@ class VaultManager:
             nbs = self._config.get("notebooks") or []
             default_nb = nbs[0]["id"] if nbs else None
         return self.create_note(
-            {
-                "type": "text",
-                "title": clean_title,
-                "notebookId": default_nb,
-                "tags": [],
-                "content": {"html": rendered_html, "markdown": md, "embeds": []},
-            }
+            {"type": "text", "title": clean_title, "notebookId": default_nb, "tags": [], "content": {"html": rendered_html, "markdown": md, "embeds": []}}
         )
 
     @_synchronized
@@ -931,13 +936,7 @@ class VaultManager:
         if tpl is None:
             raise FileNotFoundError("找不到指定的模板")
         return self.create_note(
-            {
-                "type": tpl["type"],
-                "title": tpl["name"],
-                "notebookId": notebook_id if notebook_id is not None else tpl.get("notebookId"),
-                "tags": tpl.get("tags", []),
-                "content": tpl["content"],
-            }
+            {"type": tpl["type"], "title": tpl["name"], "notebookId": notebook_id if notebook_id is not None else tpl.get("notebookId"), "tags": tpl.get("tags", []), "content": tpl["content"]}
         )
 
     def _rebalance_group_orders(self, pinned_flag: bool) -> None:
@@ -1146,6 +1145,9 @@ class VaultManager:
             )
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
+        raw_nl = note["noteLock"] if "noteLock" in note else (existing_disk or {}).get("noteLock")
+        if (norm_nl := normalize_note_lock(raw_nl)) is not None:
+            clean_note["noteLock"] = norm_nl
 
         prev_ocr = str(existing_meta.get("ocrText") or "")
         if existing_disk is not None:
@@ -1386,6 +1388,7 @@ class VaultManager:
                 shutil.rmtree(hdir, ignore_errors=True)
             self._last_snapshot_meta.pop(note_id, None)
             self._index.pop(note_id, None)
+            self._unlocked_note_ids.discard(note_id)
             self._fts.remove_note(note_id)
             self._persist_index()
             self.prune_orphan_assets(min_age_sec=300.0)
@@ -1450,13 +1453,7 @@ class VaultManager:
     def duplicate_note(self, note_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         src = self.get_note(note_id)
         return self.create_note(
-            {
-                "type": src["type"],
-                "title": f"{src.get('title', '未命名笔记')} (副本)",
-                "notebookId": src.get("notebookId"),
-                "tags": list(src.get("tags") or []),
-                "content": copy.deepcopy(src.get("content")),
-            }
+            {"type": src["type"], "title": f"{src.get('title', '未命名笔记')} (副本)", "notebookId": src.get("notebookId"), "tags": list(src.get("tags") or []), "content": copy.deepcopy(src.get("content"))}
         )
 
     @_synchronized
@@ -1484,12 +1481,7 @@ class VaultManager:
         if not self.sync_state_path.is_file():
             return None
         try:
-            return decrypt_envelope(
-                self.sync_state_path.read_bytes(),
-                dek,
-                expected_kind=KIND_SYNC_STATE,
-                file_id="sync_state",
-            )
+            return decrypt_envelope(self.sync_state_path.read_bytes(), dek, expected_kind=KIND_SYNC_STATE, file_id="sync_state")
         except VaultCorruptionError:
             return None
 
@@ -1507,13 +1499,7 @@ class VaultManager:
 
     @_synchronized
     def replace_note_asset(
-        self,
-        note_id: str,
-        old_asset_id: str,
-        data_url: str,
-        mime: str = "image/jpeg",
-        *,
-        mark_ocr_indexed: bool = True,
+        self, note_id: str, old_asset_id: str, data_url: str, mime: str = "image/jpeg", *, mark_ocr_indexed: bool = True
     ) -> dict[str, Any]:
         """Save rectified image as a new immutable SHA-256 asset and atomically update `note_id`."""
         dek = self._require_unlocked()
@@ -1527,16 +1513,12 @@ class VaultManager:
             for str_key in ("html", "markdown", "body", "bodyHtml"):
                 val = content.get(str_key)
                 if isinstance(val, str) and old_aid in val:
-                    content[str_key] = val.replace(old_aid, new_aid)
-                    changed = True
-            embeds = content.get("embeds")
-            if isinstance(embeds, list):
-                for emb in embeds:
-                    if isinstance(emb, dict):
-                        for ekey in ("snapshotAssetId", "assetId"):
-                            if str(emb.get(ekey) or "").lower() == old_aid:
-                                emb[ekey] = new_aid
-                                changed = True
+                    content[str_key], changed = val.replace(old_aid, new_aid), True
+            for emb in (content.get("embeds") if isinstance(content.get("embeds"), list) else []):
+                if isinstance(emb, dict):
+                    for ekey in ("snapshotAssetId", "assetId"):
+                        if str(emb.get(ekey) or "").lower() == old_aid:
+                            emb[ekey], changed = new_aid, True
         note["content"] = content
         if changed:
             self._write_history_snapshot(pre_snapshot_note, label="替换原图前", auto=False)
@@ -1546,13 +1528,7 @@ class VaultManager:
             summary = public_summary(prev_entry) if prev_entry else {}
         if mark_ocr_indexed:
             self.record_note_ocr_asset(note_id, new_aid)
-        return {
-            "newAssetId": new_aid,
-            "oldAssetId": old_aid,
-            "mime": detected_mime,
-            "note": self.get_note(note_id),
-            "summary": summary,
-        }
+        return {"newAssetId": new_aid, "oldAssetId": old_aid, "mime": detected_mime, "note": self.get_note(note_id), "summary": summary}
 
     @_synchronized
     def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
