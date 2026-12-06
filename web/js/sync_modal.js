@@ -16,6 +16,7 @@ const SHORT_TYPE_LABELS = {
   sketch: '涂鸦',
   mindmap: '导图',
   topology: '拓扑',
+  voice: '语音',
 };
 
 function formatSasDisplay(raw = '') {
@@ -376,7 +377,7 @@ async function openSyncModal(initialTab = '') {
       const deviceOptions = devices.length
         ? devices.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || d.id)}</option>`).join('')
         : `<option value="">暂无已配对设备</option>`;
-      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次配对码</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
+      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${state.activeNote?.type === 'voice' ? '语音' : MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次配对码</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
     }
 
     if (activeTab === 'recv') {
@@ -846,14 +847,20 @@ window.__runnoteLock = () => {
   triggerLock();
 };
 
-window.__runnoteFlushSave = () => {
-  if (!state) return Promise.resolve(true);
+window.__runnoteFlushSave = async () => {
+  if (!state) return true;
   if (state.saveTimer) {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
-  if (!state.pendingSave && !state.saveInFlight) return Promise.resolve(true);
-  return flushPendingSave().then((ok) => ok !== false).catch(() => false);
+  await state.activeEditor?.flushBeforeSave?.();
+  if (!state.pendingSave && !state.saveInFlight) return true;
+  try {
+    const ok = await flushPendingSave();
+    return ok !== false;
+  } catch {
+    return false;
+  }
 };
 
 function updateInboxBadge(count) {
