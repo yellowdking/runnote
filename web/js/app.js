@@ -25,7 +25,9 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
+import { mountGraphView } from './graph_view.js';
 import { mountTodoBoard } from './todo_board.js';
+import { mountNodeLinksCompanion } from './editors/node-links-companion.js';
 import { VOICE_ICON_SVG, normalizeVoiceConfig } from './editors/voice-editor.js';
 import {
   RELAY_DEPLOY_CMD,
@@ -82,6 +84,7 @@ const state = {
   filterView: 'all', // 'all' | 'favorite' | 'trash' | 'notebook'
   filterNotebookId: null,
   returnContext: null, // { fromNoteId, fromTitle }
+  returnStack: [],
   saveTimer: null,
   pendingSave: false,
   saveInFlight: null,
@@ -107,6 +110,9 @@ const state = {
   todoBoardCtrl: null,
   todoPendingCount: 0,
   todoAlertInterval: null,
+  graphViewOpen: false,
+  graphViewCtrl: null,
+  linksCompanionCtrl: null,
 };
 
 /* ---------- DOM 引用 ---------- */
@@ -151,6 +157,7 @@ const els = {
   btnNoteFav: $('btn-note-fav'),
   btnNoteDup: $('btn-note-dup'),
   btnNoteTrash: $('btn-note-trash'),
+  editorStage: document.querySelector('.editor-stage'),
   editorMount: $('editor-mount'),
   historyDrawer: $('history-drawer'),
   shareDock: $('share-dock'),
@@ -195,6 +202,16 @@ export function notify(message, kind = 'info') {
   }, 2400);
 }
 
+function mergePreservedNodeLinks(nextContent, prevContent) {
+  if (!nextContent || typeof nextContent !== 'object') return nextContent;
+  if (nextContent.nodeLinks !== undefined) return nextContent;
+  const prevLinks = prevContent?.nodeLinks;
+  if (!prevLinks || typeof prevLinks !== 'object' || !Object.keys(prevLinks).length) {
+    return nextContent;
+  }
+  return { ...nextContent, nodeLinks: structuredClone(prevLinks) };
+}
+
 /* ---------- 主题与 Win11 DWM 同步 ---------- */
 function applyTheme(theme, persist = false) {
   const next = theme === 'dark' ? 'dark' : 'light';
@@ -206,6 +223,7 @@ function applyTheme(theme, persist = false) {
   if (state.activeEditor?.setTheme) {
     state.activeEditor.setTheme(next);
   }
+  state.graphViewCtrl?.setTheme?.(next);
   if (persist && state.status?.unlocked) {
     api.save_config({ theme: next });
   }
@@ -336,14 +354,15 @@ function renderNavSection() {
       ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>`
       : '';
   const chips = [
-    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
-    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
     `<button class="nav-chip${state.todoBoardOpen ? ' active' : ''}" data-action="open-todos">${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}</button>`,
+    `<button class="nav-chip${state.graphViewOpen ? ' active' : ''}" data-action="open-graph">${icons.ui('topology', 12)}<span>图谱</span></button>`,
     ...notebooks.map(
       (nb) =>
-        `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
+        `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
     ),
-    `<button class="nav-chip${!state.todoBoardOpen && state.filterView === 'trash' ? ' active' : ''}" data-view="trash">${icons.ui('trash', 12)}<span>回收站</span></button>`,
+    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'trash' ? ' active' : ''}" data-view="trash">${icons.ui('trash', 12)}<span>回收站</span></button>`,
     `<button class="nav-chip" data-action="add-notebook" title="新建笔记本">${icons.ui('plus', 12)}</button>`,
   ];
   els.navSection.innerHTML = chips.join('');
@@ -443,7 +462,7 @@ async function flushPendingSave() {
   const targetId = targetNote.id;
   state.pendingSave = false;
   if (state.activeEditor?.getContent) {
-    targetNote.content = state.activeEditor.getContent();
+    targetNote.content = mergePreservedNodeLinks(state.activeEditor.getContent(), targetNote.content);
   }
   setSaveStatus('saving');
   const task = (async () => {
@@ -466,6 +485,7 @@ async function flushPendingSave() {
       }
       if (state.activeNote?.id === targetId) {
         renderNoteMetaBar();
+        state.linksCompanionCtrl?.syncCanvasNodes?.();
       }
       if (state.historyOpen && state.activeNote?.id === targetId) {
         renderHistoryDrawer();
@@ -553,6 +573,7 @@ async function closeActiveNote({ skipFlush = false } = {}) {
   }
   closePopovers();
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  state.returnStack = [];
   state.returnContext = null;
   updateReturnPill();
   if (state.config.lastNoteId !== null) {
@@ -581,15 +602,30 @@ async function openNoteById(noteId, jumpMeta = null) {
     return false;
   }
 
-  // 管理跨图示跳转返回胶囊
+  // 管理跨笔记与跨图示跳转返回栈
   if (jumpMeta && jumpMeta.fromNoteId && jumpMeta.fromNoteId !== noteId) {
+    if (
+      state.returnContext?.fromNoteId &&
+      state.returnContext.fromNoteId !== jumpMeta.fromNoteId &&
+      state.returnContext.fromNoteId !== noteId
+    ) {
+      state.returnStack.push(state.returnContext);
+      if (state.returnStack.length > 24) state.returnStack.shift();
+    }
     state.returnContext = jumpMeta;
   } else if (!jumpMeta) {
-    state.returnContext = null;
+    if (state.returnContext?.fromNoteId === noteId) {
+      state.returnContext = state.returnStack.pop() || null;
+    } else {
+      state.returnStack = [];
+      state.returnContext = null;
+    }
   }
 
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountLinksCompanion();
   unmountTodoBoard();
+  unmountGraphView();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
@@ -632,6 +668,34 @@ async function openNoteById(noteId, jumpMeta = null) {
       return false;
     }
     state.activeEditor = inst;
+    if (els.editorStage) {
+      state.linksCompanionCtrl = mountNodeLinksCompanion(els.editorStage, {
+        api,
+        icons,
+        escapeHtml,
+        notify,
+        getNote: () => state.activeNote,
+        getLiveContent: () =>
+          state.activeEditor?.getContent
+            ? mergePreservedNodeLinks(state.activeEditor.getContent(), state.activeNote?.content)
+            : state.activeNote?.content,
+        onFlushSave: () => flushPendingSave(),
+        onNodeLinksUpdated: (nextNodeLinks, updatedAt, syncMeta, summary) => {
+          if (!state.activeNote || state.activeNote.id !== res.note.id) return;
+          state.activeNote.content = { ...(state.activeNote.content || {}), nodeLinks: structuredClone(nextNodeLinks) };
+          if (updatedAt) state.activeNote.updatedAt = updatedAt;
+          if (syncMeta) state.activeNote.syncMeta = syncMeta;
+          const sIdx = state.notes.findIndex((x) => x.id === res.note.id);
+          if (sIdx >= 0 && summary) {
+            state.notes[sIdx] = { ...state.notes[sIdx], ...summary };
+            renderNoteList();
+          }
+          renderNoteMetaBar();
+        },
+        onNotesChanged: () => refreshNoteList(),
+        onOpenNote: (tid, jMeta) => openNoteById(tid, jMeta),
+      });
+    }
     setSaveStatus('saved');
     if (state.historyOpen) {
       renderHistoryDrawer();
@@ -657,11 +721,14 @@ function buildEditorContext(noteId) {
     icons,
     onChange(newContent) {
       if (!state.activeNote || state.activeNote.id !== noteId) return;
-      state.activeNote.content = newContent;
+      state.activeNote.content = mergePreservedNodeLinks(newContent, state.activeNote.content);
       scheduleSave();
     },
     async onFlushSave() {
       await flushPendingSave();
+    },
+    async onNotesChanged() {
+      await refreshNoteList();
     },
     onNotify: notify,
     onOpenNote(targetId, jumpMeta) {
@@ -817,6 +884,64 @@ function renderNoteMetaBar() {
   }
 }
 
+function unmountLinksCompanion() {
+  if (state.linksCompanionCtrl) {
+    try {
+      state.linksCompanionCtrl.destroy();
+    } catch {}
+    state.linksCompanionCtrl = null;
+  }
+}
+
+function unmountGraphView() {
+  if (state.graphViewCtrl) {
+    try {
+      state.graphViewCtrl.destroy();
+    } catch {}
+    state.graphViewCtrl = null;
+  }
+  if (state.graphViewOpen) {
+    state.graphViewOpen = false;
+    renderNavSection();
+  }
+}
+
+async function openGraphView() {
+  const mySeq = ++state.openSeq;
+  if (!(await flushPendingSave()) || mySeq !== state.openSeq) return false;
+  if (state.historyOpen) {
+    state.historyOpen = false;
+    els.btnToggleHistory.classList.remove('active');
+    els.historyDrawer.classList.add('hidden');
+  }
+  closePopovers();
+  window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountLinksCompanion();
+  const prevEditor = state.activeEditor;
+  state.activeEditor = null;
+  state.activeNote = null;
+  if (prevEditor?.destroy) {
+    try {
+      prevEditor.destroy();
+    } catch {}
+  }
+  unmountTodoBoard();
+  unmountGraphView();
+  state.graphViewOpen = true;
+  syncNoteChromeVisibility(false);
+  renderNavSection();
+  renderNoteList();
+  state.graphViewCtrl = mountGraphView(els.editorMount, {
+    api,
+    icons,
+    escapeHtml,
+    notify,
+    theme: state.config.theme || 'light',
+    onOpenNote: (nid) => openNoteById(nid),
+  });
+  return true;
+}
+
 function unmountTodoBoard() {
   if (state.todoBoardCtrl) {
     try {
@@ -849,6 +974,7 @@ async function openTodoBoardView() {
   }
   closePopovers();
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountLinksCompanion();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
@@ -858,6 +984,7 @@ async function openTodoBoardView() {
     } catch {}
   }
   unmountTodoBoard();
+  unmountGraphView();
   state.todoBoardOpen = true;
   syncNoteChromeVisibility(false);
   renderNavSection();
@@ -911,7 +1038,9 @@ function renderEmptyStage() {
     els.historyDrawer.classList.add('hidden');
   }
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  unmountLinksCompanion();
   unmountTodoBoard();
+  unmountGraphView();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
   state.activeNote = null;
@@ -1035,6 +1164,7 @@ async function triggerLock() {
   state.pendingSave = false;
   state.openSeq++;
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
+  state.returnStack = [];
   state.returnContext = null;
   toggleHistoryDrawer(false);
   hideShareDock();
@@ -1047,7 +1177,9 @@ async function triggerLock() {
     state.todoAlertInterval = null;
   }
   state.todoPendingCount = 0;
+  unmountLinksCompanion();
   unmountTodoBoard();
+  unmountGraphView();
   updateInboxBadge(0);
   state.pairedDevices = [];
   state.status = res.status || { ...state.status, unlocked: false };
@@ -1227,8 +1359,13 @@ function initStaticUI() {
       openTodoBoardView();
       return;
     }
-    if (state.todoBoardOpen) {
+    if (chip.dataset.action === 'open-graph') {
+      openGraphView();
+      return;
+    }
+    if (state.todoBoardOpen || state.graphViewOpen) {
       unmountTodoBoard();
+      unmountGraphView();
       renderEmptyStage();
     }
     state.filterView = chip.dataset.view;
@@ -1512,7 +1649,10 @@ function initStaticUI() {
 
   window.addEventListener('beforeunload', () => {
     if (state.pendingSave && state.activeNote && state.activeEditor?.getContent) {
-      state.activeNote.content = state.activeEditor.getContent();
+      state.activeNote.content = mergePreservedNodeLinks(
+        state.activeEditor.getContent(),
+        state.activeNote.content
+      );
       api.save_note(state.activeNote);
     }
   });
