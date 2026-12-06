@@ -15,8 +15,16 @@ import {
 let $ = (id) => document.getElementById(id);
 let state = null;
 let els = null;
-let IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+let IS_MAC =
+  /Mac|iPod|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ||
+  (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'macos');
 let DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+let lastImeEndTs = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
+  }, true);
+}
 let escapeHtml = (s = '') => String(s);
 let formatTime = (iso) => String(iso || '');
 let notify = () => {};
@@ -346,6 +354,7 @@ export function openSearchModal() {
     }, 60);
   });
   input.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
     if (searchDebounce) {
       clearTimeout(searchDebounce);
       searchDebounce = null;
@@ -365,6 +374,7 @@ export function openSearchModal() {
       selectedIdx = Math.max(0, selectedIdx - 1);
       renderResults();
     } else if (e.key === 'Enter' && items[selectedIdx]) {
+      if (Date.now() - lastImeEndTs < 35) return;
       e.preventDefault();
       const picked = items[selectedIdx];
       closeModals();
@@ -769,20 +779,16 @@ export function openQuickCaptureModal() {
   $('qc-close').addEventListener('click', closeModals);
   $('qc-cancel').addEventListener('click', closeModals);
   $('qc-save').addEventListener('click', submitCapture);
-  textEl.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+  const onQcKeyDown = (e) => {
+    if (e.isComposing || e.keyCode === 229 || Date.now() - lastImeEndTs < 35) return;
+    const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+    if (mod && e.key === 'Enter') {
       e.preventDefault();
       submitCapture();
     }
-  });
-  tagsEl.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      submitCapture();
-    }
-  });
+  };
+  textEl.addEventListener('keydown', onQcKeyDown);
+  tagsEl.addEventListener('keydown', onQcKeyDown);
   let lastPastedImg = null;
   const cropBtn = $('qc-crop-btn');
   cropBtn?.addEventListener('click', () => {

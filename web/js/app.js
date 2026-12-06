@@ -31,8 +31,16 @@ import {
   updateInboxBadge,
 } from './sync_modal.js';
 
-const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+const IS_MAC =
+  /Mac|iPod|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ||
+  (typeof document !== 'undefined' && document.documentElement?.dataset?.platform === 'macos');
 const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
+let lastImeEndTs = 0;
+if (typeof window !== 'undefined') {
+  window.addEventListener('compositionend', () => {
+    lastImeEndTs = Date.now();
+  }, true);
+}
 
 const EDITOR_MODULES = {
   text: './editors/text-editor.js',
@@ -396,6 +404,11 @@ async function flushPendingSave() {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
   }
+  if (state.activeNote && state.activeEditor?.flushBeforeSave) {
+    try {
+      await state.activeEditor.flushBeforeSave();
+    } catch {}
+  }
   if (state.saveInFlight) {
     const prevOk = await state.saveInFlight;
     if (!prevOk || !state.pendingSave || !state.activeNote) return prevOk;
@@ -454,10 +467,14 @@ async function flushPendingSave() {
 }
 
 function scheduleSave() {
-  if (state.restoringBackup || state.lockingInProgress || !state.status?.unlocked) return;
+  if (state.restoringBackup || !state.status?.unlocked) return;
   state.pendingSave = true;
   setSaveStatus('saving');
-  if (state.saveTimer) clearTimeout(state.saveTimer);
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  if (state.lockingInProgress) return;
   state.saveTimer = setTimeout(() => {
     flushPendingSave();
   }, 600);
@@ -1219,7 +1236,7 @@ function initStaticUI() {
   });
 
   els.tagInput.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229 || Date.now() - lastImeEndTs < 35) return;
     if (e.key !== 'Enter') return;
     e.preventDefault();
     const val = els.tagInput.value.trim().replace(/^#/, '');
@@ -1314,22 +1331,23 @@ function initStaticUI() {
       closeModals();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    const mod = IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+    if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (state.status?.unlocked) openSearchModal();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+    if (mod && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       if (state.status?.unlocked) triggerLock();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       openQuickCaptureModal();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       if (state.status?.unlocked) {
         const mode = state.activeNote?.type && state.filterView !== 'trash' ? state.activeNote.type : 'text';
@@ -1337,12 +1355,12 @@ function initStaticUI() {
       }
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+    if (mod && e.key === ',') {
       e.preventDefault();
       if (state.status?.unlocked) openSettingsModal(false);
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (state.status?.unlocked && state.activeNote) {
         state.pendingSave = true;
