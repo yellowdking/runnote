@@ -26,6 +26,11 @@ WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+WM_WTSSESSION_CHANGE = 0x02B1
+WTS_SESSION_LOCK = 0x0007
+NOTIFY_FOR_THIS_SESSION = 0
 WM_APP = 0x8000
 
 WM_TRAYICON = WM_APP + 1
@@ -450,6 +455,17 @@ if sys.platform == "win32":
     _shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     _shell32.Shell_NotifyIconW.restype = wt.BOOL
 
+    try:
+        _wtsapi32: Any = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        _wtsapi32.WTSRegisterSessionNotification.argtypes = [wt.HWND, wt.DWORD]
+        _wtsapi32.WTSRegisterSessionNotification.restype = wt.BOOL
+        _wtsapi32.WTSUnRegisterSessionNotification.argtypes = [wt.HWND]
+        _wtsapi32.WTSUnRegisterSessionNotification.restype = wt.BOOL
+    except Exception:
+        _wtsapi32 = None
+else:
+    _wtsapi32 = None
+
 
 # Cached PyObjC menu action target class & Carbon bindings for macOS
 _MACOS_MENU_TARGET_CLS: Any = None
@@ -578,12 +594,15 @@ class RunNoteTray:
         on_quit: Callable[[], None] | None = None,
         hotkey: str = "Ctrl+Alt+N",
         auto_start: bool = True,
+        *,
+        on_session_lock: Callable[[], None] | None = None,
     ) -> None:
         self._icon_path = Path(icon_path) if icon_path else None
         self._on_show = on_show
         self._on_quick_capture = on_quick_capture
         self._on_lock = on_lock
         self._on_quit = on_quit
+        self._on_session_lock = on_session_lock
         self._hotkey = hotkey or "Ctrl+Alt+N"
 
         self._lock = threading.RLock()
@@ -599,6 +618,7 @@ class RunNoteTray:
         self._owns_hicon = False
         self._tray_added = False
         self._hotkey_registered = False
+        self._wts_registered = False
         self._taskbar_created_msg = 0
         self._class_name = f"RunNoteTrayWnd_{id(self)}_{int(time.time() * 1000)}"
         self._wndproc_ref: Any = None
@@ -1024,6 +1044,16 @@ class RunNoteTray:
             self._dispatch_callback(self._on_quick_capture)
             return 0
 
+        if msg == WM_WTSSESSION_CHANGE:
+            if int(wparam) == WTS_SESSION_LOCK and self._on_session_lock is not None:
+                self._dispatch_callback(self._on_session_lock)
+            return 0
+
+        if msg == WM_POWERBROADCAST:
+            if int(wparam) == PBT_APMSUSPEND and self._on_session_lock is not None:
+                self._dispatch_callback(self._on_session_lock)
+            return 1
+
         if msg == WM_TRAYICON:
             evt = int(lparam) & 0xFFFF
             if evt in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
@@ -1043,6 +1073,12 @@ class RunNoteTray:
             return 0
 
         if msg in (WM_APP_STOP, WM_CLOSE):
+            if self._wts_registered and _wtsapi32 is not None:
+                try:
+                    _wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+                except Exception:
+                    pass
+                self._wts_registered = False
             if self._hotkey_registered:
                 try:
                     _user32.UnregisterHotKey(hwnd, HOTKEY_ID)
@@ -1054,6 +1090,12 @@ class RunNoteTray:
             return 0
 
         if msg == WM_DESTROY:
+            if self._wts_registered and _wtsapi32 is not None:
+                try:
+                    _wtsapi32.WTSUnRegisterSessionNotification(hwnd)
+                except Exception:
+                    pass
+                self._wts_registered = False
             if self._hotkey_registered:
                 try:
                     _user32.UnregisterHotKey(hwnd, HOTKEY_ID)
@@ -1120,6 +1162,11 @@ class RunNoteTray:
 
         self._hwnd = int(hwnd)
         self._add_tray_icon(self._hwnd)
+        if _wtsapi32 is not None:
+            try:
+                self._wts_registered = bool(_wtsapi32.WTSRegisterSessionNotification(self._hwnd, NOTIFY_FOR_THIS_SESSION))
+            except Exception:
+                self._wts_registered = False
         if self._hotkey:
             self._apply_hotkey_on_thread(self._hwnd, self._hotkey)
 
@@ -1132,6 +1179,12 @@ class RunNoteTray:
                 _user32.TranslateMessage(ctypes.byref(msg))
                 _user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            if self._wts_registered and _wtsapi32 is not None and self._hwnd:
+                try:
+                    _wtsapi32.WTSUnRegisterSessionNotification(self._hwnd)
+                except Exception:
+                    pass
+                self._wts_registered = False
             if self._hotkey_registered and self._hwnd:
                 try:
                     _user32.UnregisterHotKey(self._hwnd, HOTKEY_ID)

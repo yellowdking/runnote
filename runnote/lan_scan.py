@@ -597,14 +597,16 @@ def _win32_get_arp_table() -> dict[str, str]:
         iphlpapi.GetIpNetTable(None, ctypes.byref(size), False)
         if size.value <= 4:
             return entries
-        buf = (ctypes.c_ubyte * size.value)()
+        alloc_size = int(size.value) + 4096
+        size.value = alloc_size
+        buf = (ctypes.c_ubyte * alloc_size)()
         if iphlpapi.GetIpNetTable(ctypes.byref(buf), ctypes.byref(size), False) != 0:
             return entries
         num_entries = ctypes.c_uint32.from_buffer(buf, 0).value
         row_size = ctypes.sizeof(MIB_IPNETROW)
         offset = 4
         for _ in range(num_entries):
-            if offset + row_size > size.value:
+            if offset + row_size > len(buf):
                 break
             row = MIB_IPNETROW.from_buffer(buf, offset)
             offset += row_size
@@ -618,7 +620,7 @@ def _win32_get_arp_table() -> dict[str, str]:
                 ip_obj = ipaddress.IPv4Address(ip_str)
             except ValueError:
                 continue
-            if ip_obj.is_multicast or ip_obj.is_loopback or ip_obj.is_unspecified or ip_str == "255.255.255.255":
+            if _is_ignored_virtual_ip(ip_obj) or ip_str == "255.255.255.255":
                 continue
             mac_raw = ":".join(f"{row.bPhysAddr[i]:02X}" for i in range(6))
             norm = normalize_mac(mac_raw)
@@ -1008,7 +1010,7 @@ def _score_interface(
         ip_obj = ipaddress.IPv4Address(ip_str)
     except ValueError:
         return -10000
-    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+    if _is_ignored_virtual_ip(ip_obj):
         return -10000
 
     score = 0
@@ -1065,7 +1067,7 @@ def detect_local_network() -> dict[str, Any]:
                 iface = ipaddress.IPv4Interface(f"{ip_str}/{mask_str}")
             except ValueError:
                 continue
-            if iface.ip.is_loopback or iface.ip.is_link_local or iface.ip.is_unspecified:
+            if _is_ignored_virtual_ip(iface.ip):
                 continue
             if_info = if_table.get(idx, {})
             gw_ip = gateways[idx][0] if idx in gateways else ""
