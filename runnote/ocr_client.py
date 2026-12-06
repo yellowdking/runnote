@@ -57,10 +57,13 @@ __all__ = [
     "parse_image_dimensions",
     "parse_ocr_endpoint",
     "redact_builtin_ocr",
+    "verify_cn_relay_passcode",
     "get_ocr_public_config_dict",
     "migrate_ocr_config_dict",
     "normalize_ocr_config_for_save",
 ]
+
+from .qr_codec import verify_cn_relay_passcode
 
 DEFAULT_OCR_PORT = 18620
 MAX_OCR_UPLOAD_BYTES = 15 * 1024 * 1024
