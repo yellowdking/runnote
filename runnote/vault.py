@@ -732,7 +732,7 @@ class VaultManager:
             self.save_voice_config(
                 host=v_in.get("host", v_cur["host"]),
                 port=v_in.get("port", v_cur["port"]),
-                mode=v_in.get("mode", ""),
+                mode=v_in.get("mode", "" if "host" in v_in else v_cur["mode"]),
                 scheme=v_in.get("scheme", ""),
             )
             persisted = True
