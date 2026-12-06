@@ -89,7 +89,7 @@ def _populate_dummy_models(base_dir: Path) -> Path:
 class V360OfflineAiTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         unload_offline_models()
 
     def tearDown(self) -> None:
@@ -125,21 +125,21 @@ class V360OfflineAiTests(unittest.TestCase):
             # 4) ROOT / "vendor" / "offline_models"
             vendor_dir = fake_root / "vendor" / "offline_models"
             vendor_dir.mkdir(parents=True)
-            self.assertEqual(resolve_offline_models_dir(), vendor_dir)
+            self.assertEqual(resolve_offline_models_dir().resolve(), vendor_dir.resolve())
 
             # 3) <exe_dir>/../Resources/models (macOS .app bundle) beats vendor
             mac_res_models = (fake_exe_dir.parent / "Resources" / "models")
             mac_res_models.mkdir(parents=True)
-            self.assertEqual(resolve_offline_models_dir(), mac_res_models.resolve())
+            self.assertEqual(resolve_offline_models_dir().resolve(), mac_res_models.resolve())
 
             # 2) <exe_dir>/models (Windows portable zip) beats ../Resources/models
             win_models = fake_exe_dir / "models"
             win_models.mkdir(parents=True)
-            self.assertEqual(resolve_offline_models_dir(), win_models)
+            self.assertEqual(resolve_offline_models_dir().resolve(), win_models.resolve())
 
             # 1) RUNNOTE_MODELS_DIR env var beats everything
             os.environ["RUNNOTE_MODELS_DIR"] = str(env_override)
-            self.assertEqual(resolve_offline_models_dir(), env_override)
+            self.assertEqual(resolve_offline_models_dir().resolve(), env_override.resolve())
 
         # Verify ensure_offline_models unpacks paraformer tar.bz2 + silero_vad + 4 NLLB files
         tar_buf = io.BytesIO()
