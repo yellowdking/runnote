@@ -1279,21 +1279,18 @@ class RunNoteApi:
     # ---- Voice ASR & Multilingual Translation (`voice-hub`, lock-free network I/O) ----
 
     def _resolve_voice_target(
-        self,
-        host_override: str = "",
-        port_override: int | str = 0,
-        mode_override: str = "",
-        scheme_override: str = "",
+        self, host_override: str = "", port_override: int | str = 0, mode_override: str = "", scheme_override: str = ""
     ) -> tuple[str, int, str]:
         from .voice_client import DEFAULT_VOICE_PORT, _unseal_builtin_voice_endpoint, parse_voice_endpoint
 
         eff_mode = (mode_override or "").strip().lower()
         req_scheme = (scheme_override or "").strip().lower()
         raw_port = port_override if port_override not in (None, "", 0, "0") else None
+        raw_host_ov = str(host_override or "").strip()
         saved_scheme = "http"
         saved_host = ""
         saved_port: int | None = None
-        if not eff_mode or not str(host_override or "").strip():
+        if not eff_mode or not raw_host_ov:
             with self._lock:
                 if self._vault.is_unlocked:
                     vcfg = self._vault.get_voice_public_config()
@@ -1301,25 +1298,27 @@ class RunNoteApi:
                     saved_host = str(vcfg.get("host") or "").strip()
                     saved_port = int(vcfg.get("port") or DEFAULT_VOICE_PORT)
                     if not eff_mode:
-                        eff_mode = str(vcfg.get("mode") or "builtin")
+                        eff_mode = str(vcfg.get("mode") or "builtin").strip().lower()
                 elif not eff_mode:
                     raise VaultLockedError("请先解锁")
 
-        host_val = str(host_override or "").strip() or (saved_host if eff_mode == "custom" else "")
-
-        if eff_mode == "builtin":
+        if eff_mode == "builtin" and not raw_host_ov:
+            return "", DEFAULT_VOICE_PORT, "builtin"
+        if eff_mode == "builtin_cn" and not raw_host_ov:
             b_host, b_port = _unseal_builtin_voice_endpoint()
-            return b_host, b_port, "builtin"
+            return b_host, b_port, "builtin_cn"
+
+        host_val = raw_host_ov or (saved_host if eff_mode == "custom" else "")
         if not host_val:
             return "", int(raw_port if raw_port is not None else (saved_port or DEFAULT_VOICE_PORT)), "custom"
         def_sch = req_scheme if req_scheme in ("http", "https") else (
-            saved_scheme if (not host_override or host_val == saved_host) else "http"
+            saved_scheme if (not raw_host_ov or host_val == saved_host) else "http"
         )
         ep_in = host_val
         if "://" not in ep_in and def_sch == "https":
             fmt_h = f"[{ep_in}]" if (":" in ep_in and not ep_in.startswith("[")) else ep_in
             ep_in = f"https://{fmt_h}"
-        eff_port_in = raw_port if raw_port is not None else (None if "://" in str(host_override or "") else saved_port)
+        eff_port_in = raw_port if raw_port is not None else (None if "://" in raw_host_ov else saved_port)
         ep = parse_voice_endpoint(ep_in, eff_port_in)
         if ep.scheme == "https":
             fmt_h = f"[{ep.host}]" if (":" in ep.host and not ep.host.startswith("[")) else ep.host
@@ -1330,25 +1329,30 @@ class RunNoteApi:
         return self._safe_call(lambda: {"ok": True, **self._vault.get_voice_public_config()})
 
     def voice_save_config(
-        self,
-        host: str = "",
-        port: int | str = 0,
-        mode: str = "",
-        scheme: str = "",
+        self, host: str = "", port: int | str = 0, mode: str = "", scheme: str = ""
     ) -> dict[str, Any]:
         def _run():
             from .voice_client import clear_voice_session_cache
 
             clear_voice_session_cache()
-            return {
-                "ok": True,
-                **self._vault.save_voice_config(
-                    host=host,
-                    port=port if port not in (None, "", 0, "0") else None,
-                    mode=mode,
-                    scheme=scheme,
-                ),
-            }
+            p_in = port if port not in (None, "", 0, "0") else None
+            return {"ok": True, **self._vault.save_voice_config(host=host, port=p_in, mode=mode, scheme=scheme)}
+
+        return self._safe_call(_run)
+
+    def voice_use_cn_relay(self, passcode: str = "") -> dict[str, Any]:
+        from .qr_codec import verify_cn_relay_passcode
+
+        if not verify_cn_relay_passcode(passcode):
+            return _err("口令错误")
+
+        def _run():
+            from .voice_client import clear_voice_session_cache
+
+            clear_voice_session_cache()
+            c = self._vault.get_voice_public_config()
+            saved = self._vault.save_voice_config(c.get("host", ""), c.get("port"), "builtin_cn", c.get("scheme", ""))
+            return {"ok": True, **saved}
 
         return self._safe_call(_run)
 
@@ -1361,16 +1365,14 @@ class RunNoteApi:
             return _err("请先解锁", code="VAULT_LOCKED")
         except ValueError as exc:
             return _err(str(exc), code="BAD_REQUEST")
+        if t_mode == "builtin":
+            return _err("连接失败", code="VOICE_DISABLED")
         if t_mode == "custom" and not t_host:
             return _err("请输入服务地址", code="NOT_CONFIGURED")
         return _vping(t_host, t_port, mode=t_mode)
 
     def voice_transcribe_asset(
-        self,
-        asset_id: str,
-        note_id: str | None = None,
-        offset_ms: int = 0,
-        lang: str = "zh",
+        self, asset_id: str, note_id: str | None = None, offset_ms: int = 0, lang: str = "zh"
     ) -> dict[str, Any]:
         from .vault_codec import read_encrypted_asset_file
         from .voice_client import voice_transcribe_bytes
@@ -1380,14 +1382,18 @@ class RunNoteApi:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
             try:
-                dek = self._vault._require_unlocked()
-                raw_bytes, _mime = read_encrypted_asset_file(self._vault.assets_dir, dek, aid)
                 t_host, t_port, t_mode = self._resolve_voice_target()
             except Exception as exc:
+                return _err(str(exc) or "读取配置失败", code="VOICE_ERROR")
+            if t_mode == "builtin":
+                return _err("连接失败", code="VOICE_DISABLED")
+            if t_mode == "custom" and not t_host:
+                return _err("未配置语音中继", code="NOT_CONFIGURED")
+            try:
+                dek = self._vault._require_unlocked()
+                raw_bytes, _mime = read_encrypted_asset_file(self._vault.assets_dir, dek, aid)
+            except Exception as exc:
                 return _err(str(exc) or "读取音频资源失败", code="ASSET_ERROR")
-
-        if t_mode == "custom" and not t_host:
-            return _err("未配置语音中继", code="NOT_CONFIGURED")
 
         res = voice_transcribe_bytes(raw_bytes, host=t_host, port=t_port, mode=t_mode, lang=lang or "zh")
         if not res.get("ok"):
@@ -1395,11 +1401,7 @@ class RunNoteApi:
 
         base_off = max(0, int(offset_ms or 0))
         shifted = [
-            {
-                "startMs": int(s["startMs"]) + base_off,
-                "endMs": int(s["endMs"]) + base_off,
-                "text": s["text"],
-            }
+            {"startMs": int(s["startMs"]) + base_off, "endMs": int(s["endMs"]) + base_off, "text": s["text"]}
             for s in (res.get("segments") or [])
         ]
         txt = str(res.get("text") or "").strip()
@@ -1424,6 +1426,8 @@ class RunNoteApi:
             return _err("请先解锁", code="VAULT_LOCKED")
         except ValueError as exc:
             return _err(str(exc), code="BAD_REQUEST")
+        if t_mode == "builtin":
+            return _err("连接失败", code="VOICE_DISABLED")
         if t_mode == "custom" and not t_host:
             return _err("未配置翻译中继", code="NOT_CONFIGURED")
         return voice_translate_text(

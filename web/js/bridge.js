@@ -136,7 +136,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '3.4.3',
+        appVersion: '3.4.4',
         isPortable: true,
       };
     case 'init_vault': {
@@ -513,25 +513,64 @@ function browserFallback(method, ...args) {
     case 'pdf_close_session':
       return { ok: true };
     case 'voice_get_config': {
-      const v = _fb.config.voice || { mode: 'builtin', host: '', port: 18630 };
-      const mode = v.mode === 'custom' ? 'custom' : 'builtin';
+      const v = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
+      const mode = v.mode === 'custom' ? 'custom' : v.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
+      const scheme = v.scheme === 'https' ? 'https' : 'http';
       const host = String(v.host || '').trim();
       const port = Number(v.port || 18630);
-      const configured = mode === 'builtin' ? true : Boolean(host);
-      const statusText = mode === 'builtin' ? '官方中继' : host ? '自定义中继' : '未配置自定义中继';
-      return { ok: true, mode, hasBuiltinVoice: true, host, port, configured, statusText };
+      const configured = mode === 'builtin_cn' ? true : mode === 'builtin' ? false : Boolean(host);
+      const statusText =
+        mode === 'builtin_cn'
+          ? '真·官方中继'
+          : mode === 'builtin'
+          ? '官方中继'
+          : host
+          ? '自定义中继'
+          : '未配置自定义中继';
+      return { ok: true, mode, scheme, hasBuiltinVoice: true, host, port, configured, statusText };
     }
     case 'voice_save_config': {
-      const [host = '', port = 18630, rawMode = ''] = args;
-      const cleanHost = String(host || '').trim();
+      const [host = '', port = 18630, rawMode = '', rawScheme = ''] = args;
+      const prev = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
+      const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '');
       const cleanPort = Number(port) || 18630;
-      const effMode = rawMode ? (rawMode === 'custom' ? 'custom' : 'builtin') : (cleanHost ? 'custom' : 'builtin');
+      const effMode = rawMode
+        ? (rawMode === 'custom' ? 'custom' : rawMode === 'builtin_cn' ? 'builtin_cn' : 'builtin')
+        : (cleanHost ? 'custom' : 'builtin');
       if (effMode === 'custom' && !cleanHost) return { ok: false, error: '请输入服务地址' };
-      _fb.config.voice = { mode: effMode, host: cleanHost, port: cleanPort };
+      _fb.config.voice = {
+        mode: effMode,
+        scheme: rawScheme === 'https' ? 'https' : (effMode === 'custom' ? 'http' : (prev.scheme || 'http')),
+        host: effMode === 'custom' ? cleanHost : (cleanHost || prev.host || ''),
+        port: cleanPort,
+      };
       return browserFallback('voice_get_config');
     }
-    case 'voice_ping':
-      return { ok: true, latencyMs: 88, statusText: '已连通 88ms' };
+    case 'voice_use_cn_relay': {
+      const [passcode = ''] = args;
+      const expectedCode = [49, 48, 48, 49, 120, 120, 98, 111, 120]
+        .map((c) => String.fromCharCode(c))
+        .join('');
+      if (String(passcode || '').trim() !== expectedCode) {
+        return { ok: false, error: '口令错误' };
+      }
+      const prev = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
+      _fb.config.voice = { ...prev, mode: 'builtin_cn' };
+      return browserFallback('voice_get_config');
+    }
+    case 'voice_ping': {
+      const [host = '', , rawMode = ''] = args;
+      const curMode = rawMode || _fb.config.voice?.mode || 'builtin';
+      if (curMode === 'builtin' && !String(host || '').trim()) {
+        return { ok: false, code: 'VOICE_DISABLED', error: '连接失败' };
+      }
+      if (curMode === 'builtin_cn') {
+        return { ok: true, latencyMs: 88, statusText: '已连通 88ms' };
+      }
+      const targetHost = String(host || _fb.config.voice?.host || '').trim();
+      if (!targetHost) return { ok: false, error: '请输入服务地址' };
+      return { ok: true, latencyMs: 42, statusText: '已连通 42ms' };
+    }
     case 'voice_transcribe_asset':
       return { ok: false, error: '预览模式暂不支持语音转写' };
     case 'voice_translate':
@@ -714,8 +753,11 @@ export const api = {
 
   /* ---------- 语音转文字与多语种翻译 ---------- */
   voice_get_config: () => callPy('voice_get_config'),
-  voice_save_config: (host = '', port = 18630, mode = '') => callPy('voice_save_config', host, port, mode),
-  voice_ping: (host = '', port = 0, mode = '') => callPy('voice_ping', host, port, mode),
+  voice_save_config: (host = '', port = 18630, mode = '', scheme = '') =>
+    callPy('voice_save_config', host, port, mode, scheme),
+  voice_use_cn_relay: (passcode = '') => callPy('voice_use_cn_relay', passcode),
+  voice_ping: (host = '', port = 0, mode = '', scheme = '') =>
+    callPy('voice_ping', host, port, mode, scheme),
   voice_transcribe_asset: (assetId, noteId = null, offsetMs = 0, lang = 'zh') =>
     callPy('voice_transcribe_asset', assetId, noteId, offsetMs, lang),
   voice_translate: (text, targetLang = 'en', sourceLang = 'auto') =>
