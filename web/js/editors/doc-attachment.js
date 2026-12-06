@@ -5,6 +5,13 @@
 export const DOC_ICON_SVG =
   '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
 
+import {
+  countPdfAnnotationStrokes,
+  openInlinePdfViewerModal,
+  parsePdfAnnotationsAttr,
+  serializePdfAnnotationsAttr,
+} from './text/pdf-viewer.js';
+
 const EXT_INFO = {
   '.docx': { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', kind: 'doc' },
   '.doc': { mime: 'application/msword', kind: 'doc' },
@@ -71,7 +78,7 @@ function kindBadgeIcon(kind = 'doc') {
     return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>';
   }
   if (kind === 'pdf') {
-    return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15h6"/></svg>';
+    return '';
   }
   return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>';
 }
@@ -151,26 +158,46 @@ export function openInsertDocPopover(anchorBtn, { onImportFile, onCreateBlank })
 }
 
 export function mountDocBlockController({ hostEl, docData, ctx, readOnly = false, onMutate, onDeleteDoc }) {
+  const initAnns = parsePdfAnnotationsAttr(
+    hostEl?.getAttribute?.('data-pdf-annotations') || '',
+    docData.pdfAnnotations
+  );
   let state = {
     id: docData.id,
     assetId: docData.assetId || '',
     fileName: docData.fileName || '未命名文档.docx',
     mime: docData.mime || EXT_INFO['.docx'].mime,
-    docKind: docData.docKind || inferDocMeta(docData.fileName, docData.mime).docKind,
-    sizeBytes: Number(docData.sizeBytes) || 0,
+    docKind: docData.docKind || docData.kind || inferDocMeta(docData.fileName, docData.mime).docKind,
+    sizeBytes: Number(docData.sizeBytes || docData.fileSize) || 0,
+    pageCount: Number(docData.pageCount) || 0,
+    previewText: String(docData.previewText || ''),
+    pdfAnnotations: initAnns,
     updatedAt: docData.updatedAt || new Date().toISOString(),
   };
+
+  function syncAnnotationsAttr() {
+    if (state.docKind !== 'pdf') return;
+    const raw = serializePdfAnnotationsAttr(state.pdfAnnotations);
+    if (raw) hostEl.setAttribute('data-pdf-annotations', raw);
+    else hostEl.removeAttribute('data-pdf-annotations');
+  }
 
   function render() {
     const kind = state.docKind || 'doc';
     const sizeTxt = formatDocSize(state.sizeBytes);
+    const metaParts = [];
+    if (kind === 'pdf' && state.pageCount > 0) metaParts.push(`${state.pageCount} 页`);
+    if (sizeTxt) metaParts.push(sizeTxt);
+    if (kind === 'pdf' && countPdfAnnotationStrokes(state.pdfAnnotations) > 0) metaParts.push('已批注');
+    const subTxt = metaParts.join(' · ');
+    syncAnnotationsAttr();
     hostEl.innerHTML = `
       <div class="rn-doc-card-inner" role="button" tabindex="0">
         <div class="rn-doc-card-left">
           <span class="doc-kind-badge is-${esc(kind)}">${kindBadgeIcon(kind)}<span>${esc(kindBadgeLabel(kind))}</span></span>
           <div class="rn-doc-card-meta">
             <div class="rn-doc-card-name">${esc(state.fileName)}</div>
-            ${sizeTxt ? `<div class="rn-doc-card-sub">${esc(sizeTxt)}</div>` : ''}
+            ${subTxt ? `<div class="rn-doc-card-sub">${esc(subTxt)}</div>` : ''}
           </div>
         </div>
         <div class="rn-doc-card-actions">
@@ -198,6 +225,28 @@ export function mountDocBlockController({ hostEl, docData, ctx, readOnly = false
   }
 
   function openModal(startInEditMode = false) {
+    if (state.docKind === 'pdf') {
+      openInlinePdfViewerModal({
+        hostEl,
+        docData: state,
+        ctx,
+        readOnly,
+        onSaveAnnotations:
+          !readOnly && onMutate
+            ? (nextAnnotations, resolvedPages) => {
+                state = {
+                  ...state,
+                  pdfAnnotations: nextAnnotations,
+                  pageCount: Number(resolvedPages) || state.pageCount,
+                  updatedAt: new Date().toISOString(),
+                };
+                render();
+                onMutate(state);
+              }
+            : null,
+      });
+      return;
+    }
     openDocPreviewAndEditModal({
       docData: state,
       ctx,

@@ -64,8 +64,8 @@
 }
 
 .doc-kind-badge.is-pdf {
-  background: rgba(217, 75, 75, 0.14);
-  color: #c93d3d;
+  background: #d94b4b;
+  color: #ffffff;
 }
 
 [data-theme="dark"] .doc-kind-badge.is-doc {
@@ -79,8 +79,8 @@
 }
 
 [data-theme="dark"] .doc-kind-badge.is-pdf {
-  background: rgba(235, 98, 98, 0.2);
-  color: #f28b8b;
+  background: #d94b4b;
+  color: #ffffff;
 }
 
 .rn-doc-card-meta {
@@ -467,7 +467,109 @@
   outline: none;
 }
 
-/* PDF 预览 */
+/* PDF 预览与内嵌手写批注阅读器 */
+.doc-modal-shell.is-pdf-viewer {
+  width: min(1120px, 96vw);
+  height: min(860px, 94vh);
+}
+
+.rn-pdf-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-surface);
+  flex-wrap: wrap;
+}
+
+.rn-pdf-tool-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rn-pdf-page-indicator,
+.rn-pdf-zoom-label {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  min-width: 48px;
+  text-align: center;
+}
+
+.rn-pdf-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+}
+
+.rn-pdf-color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.rn-pdf-color-dot.active {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--accent);
+}
+
+.rn-pdf-viewport {
+  flex: 1;
+  overflow: auto;
+  padding: 20px;
+  background: var(--bg-app, var(--bg-window));
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.rn-pdf-page-frame {
+  position: relative;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow-sm);
+  background: #ffffff;
+  overflow: hidden;
+  flex-shrink: 0;
+  min-width: 320px;
+  min-height: 420px;
+}
+
+.rn-pdf-page-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.rn-pdf-ink-canvas {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+
+.rn-pdf-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+}
+
 .doc-pdf-stage {
   display: flex;
   flex-direction: column;

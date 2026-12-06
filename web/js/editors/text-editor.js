@@ -18,6 +18,11 @@ import {
 } from './text/image-layout.js';
 import { lockPreviewStageReadOnly, mountPreviewInkController } from './text/preview-ink.js';
 import {
+  parsePdfAnnotationsAttr,
+  renderTextNoteLongCanvas,
+  serializePdfAnnotationsAttr,
+} from './text/pdf-viewer.js';
+import {
   bindTableToolsController,
   serializeTableToMarkdown,
   tryParseGfmTableAt,
@@ -293,6 +298,7 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('data-todo');
         allowedAttrs.add('data-voice-id');
         allowedAttrs.add('data-doc-id');
+        allowedAttrs.add('data-pdf-annotations');
         allowedAttrs.add('contenteditable');
       } else if (tag === 'li') {
         allowedAttrs.add('data-checked');
@@ -323,6 +329,10 @@ function sanitizeHtml(html = '') {
           if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
             node.removeAttribute(name);
           }
+        } else if (name === 'data-pdf-annotations') {
+          const cleanAnns = serializePdfAnnotationsAttr(val);
+          if (cleanAnns) node.setAttribute('data-pdf-annotations', cleanAnns);
+          else node.removeAttribute('data-pdf-annotations');
         } else if (name === 'data-width') {
           const w = Number(val);
           if (!Number.isFinite(w) || w < 10 || w > 100) {
@@ -582,7 +592,7 @@ export function createEditor(container, note, ctx) {
 
   const docFileInput = document.createElement('input');
   docFileInput.type = 'file';
-  docFileInput.accept = '.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.ppt,.pdf,.txt,.md,.rtf';
+  docFileInput.accept = '.pdf,.docx,.doc,.xlsx,.xls,.csv,.tsv,.pptx,.ppt,.txt,.md,.rtf';
   docFileInput.multiple = true;
   docFileInput.style.display = 'none';
   wrap.appendChild(docFileInput);
@@ -1128,10 +1138,19 @@ export function createEditor(container, note, ctx) {
   }
 
   function getActiveDocAttachments() {
-    const activeIds = new Set(
-      [...editable.querySelectorAll('.rn-doc-block[data-doc-id]')].map((el) => el.dataset.docId)
-    );
-    return docAttachments.filter((d) => d && activeIds.has(d.id));
+    const activeMap = new Map();
+    for (const el of editable.querySelectorAll('.rn-doc-block[data-doc-id]')) {
+      activeMap.set(el.dataset.docId, el.getAttribute('data-pdf-annotations') || '');
+    }
+    return docAttachments
+      .filter((d) => d && activeMap.has(d.id))
+      .map((d) => {
+        if ((d.docKind || d.kind) === 'pdf') {
+          const anns = parsePdfAnnotationsAttr(activeMap.get(d.id), d.pdfAnnotations);
+          return { ...d, pdfAnnotations: anns };
+        }
+        return d;
+      });
   }
 
   function getContent() {
@@ -1324,13 +1343,17 @@ export function createEditor(container, note, ctx) {
     restoreEditableRange();
     const did = meta.id || 'doc-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const inferred = inferDocMeta(meta.fileName, meta.mime);
+    const resolvedKind = meta.docKind || meta.kind || inferred.docKind;
     const entry = {
       id: did,
       assetId: meta.assetId,
       fileName: meta.fileName || `未命名文档${inferred.ext}`,
       mime: meta.mime || inferred.mime,
-      docKind: meta.docKind || inferred.docKind,
-      sizeBytes: Number(meta.sizeBytes) || 0,
+      docKind: resolvedKind,
+      sizeBytes: Number(meta.sizeBytes || meta.fileSize) || 0,
+      pageCount: Number(meta.pageCount) || 0,
+      previewText: String(meta.previewText || ''),
+      pdfAnnotations: resolvedKind === 'pdf' ? parsePdfAnnotationsAttr('', meta.pdfAnnotations) : undefined,
       updatedAt: new Date().toISOString(),
     };
     docAttachments.push(entry);
@@ -1345,6 +1368,16 @@ export function createEditor(container, note, ctx) {
     if (!file || destroyed) return;
     const dataUrl = await readFileAsDataUrl(file);
     if (destroyed) return;
+    if (ctx.api?.isDesktop?.() && ctx.api?.office_import_attachment) {
+      const imp = await ctx.api.office_import_attachment(dataUrl, file.name || '', note.id);
+      if (destroyed || !imp?.ok || !imp?.assetId) {
+        ctx.onNotify?.(imp?.error || '保存文档失败', 'error');
+        return;
+      }
+      insertDocAttachmentBlock(imp, false);
+      ctx.onNotify?.('已插入文档', 'info');
+      return;
+    }
     const inferred = inferDocMeta(file.name, file.type);
     const assetRes = await ctx.onSaveAsset(dataUrl, inferred.mime);
     if (destroyed || assetRes?.ok === false || !assetRes?.assetId) {
@@ -1648,8 +1681,10 @@ export function createEditor(container, note, ctx) {
         if (!dBtn) return;
         openInsertDocPopover(dBtn, {
           onImportFile: async () => {
-            if (ctx.api?.isDesktop?.() && ctx.api?.office_pick_file) {
-              const pick = await ctx.api.office_pick_file();
+            if (ctx.api?.isDesktop?.() && (ctx.api?.office_import_attachment || ctx.api?.office_pick_file)) {
+              const pick = ctx.api.office_import_attachment
+                ? await ctx.api.office_import_attachment('', '', note.id)
+                : await ctx.api.office_pick_file(note.id);
               if (!pick?.ok) {
                 if (!pick?.cancelled) ctx.onNotify?.(pick?.error || '导入失败', 'error');
                 return;
@@ -2402,6 +2437,7 @@ export function createEditor(container, note, ctx) {
       theme = nextTheme;
     },
     exportPNG: renderNoteCardCanvas,
+    exportLongPNG: () => renderTextNoteLongCanvas({ editable, embeds, note, theme, getAssetUrl: ctx.getAssetUrl }),
     exportSVG,
     exportMarkdown,
     captureSnapshot: renderNoteCardCanvas,
