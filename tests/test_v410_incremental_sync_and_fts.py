@@ -531,7 +531,7 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         after_names = {p.name for p in self.vm.backups_dir.glob("snap_*.rnbak")}
         self.assertTrue(after_names - before_names, "Expected unlock_vault to auto-create fresh snapshot after >=24h")
 
-    def test_05_invariants_vendored_hashes_caps_lf_and_minimalist_ui_copy(self) -> None:
+    def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
         self.assertEqual(runnote.__version__, "4.2.0")
         self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.2.0")
         self.assertTrue(issubclass(RunNoteApi, SnapshotsApiMixin))
