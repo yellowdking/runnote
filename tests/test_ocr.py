@@ -374,24 +374,39 @@ class TestOhpOcrClient(unittest.TestCase):
 
     def test_builtin_mode_routing_and_optional_live_ping(self) -> None:
         from unittest import mock
+        from runnote.ocr_client import ocr_capabilities, ocr_recognize_zones_bytes
 
         b_host, _ = _unseal_builtin_ocr_endpoint()
+
+        # Default mode="builtin" MUST be disabled (默认不通，测试也不通) with zero unseal/network calls
+        with mock.patch("runnote.ocr_client._unseal_builtin_ocr_endpoint") as m_unseal:
+            p_dis = ocr_ping(mode="builtin", timeout=5.0)
+            self.assertEqual(p_dis, {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
+            r_dis = ocr_recognize_bytes(make_tiny_png(8, 8), mode="builtin", timeout=5.0)
+            self.assertEqual(r_dis, {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
+            z_dis = ocr_recognize_zones_bytes(b"%PDF-1.4", mode="builtin", timeout=5.0)
+            self.assertEqual(z_dis, {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
+            self.assertEqual(ocr_capabilities(mode="builtin", timeout=5.0), set())
+            m_unseal.assert_not_called()
+        self.assertEqual(_MockOhpOcrHandler.handshake_count, 0)
+
+        # Unlocked mode="builtin_cn" unseals and connects cleanly
         with mock.patch(
             "runnote.ocr_client._unseal_builtin_ocr_endpoint",
             return_value=("127.0.0.1", self.port),
         ):
-            ping_res = ocr_ping(mode="builtin", timeout=5.0)
-            self.assertTrue(ping_res.get("ok"), f"Mocked builtin OCR ping failed: {ping_res}")
+            ping_res = ocr_ping(mode="builtin_cn", timeout=5.0)
+            self.assertTrue(ping_res.get("ok"), f"Mocked builtin_cn OCR ping failed: {ping_res}")
             self.assertGreaterEqual(int(ping_res.get("latencyMs", 0)), 1)
             self.assertTrue(str(ping_res.get("statusText", "")).startswith("已连通 "))
 
-            rec_res = ocr_recognize_bytes(make_tiny_png(8, 8), mode="builtin", timeout=5.0)
-            self.assertTrue(rec_res.get("ok"), f"Mocked builtin OCR recognize failed: {rec_res}")
+            rec_res = ocr_recognize_bytes(make_tiny_png(8, 8), mode="builtin_cn", timeout=5.0)
+            self.assertTrue(rec_res.get("ok"), f"Mocked builtin_cn OCR recognize failed: {rec_res}")
             self.assertIn("免密识别成功", rec_res["text"])
 
         if os.environ.get("RUNNOTE_LIVE_OCR", "").strip() == "1":
-            live_res = ocr_ping(mode="builtin", timeout=10.0)
-            self.assertTrue(live_res.get("ok"), f"Live builtin OCR ping failed: {live_res}")
+            live_res = ocr_ping(mode="builtin_cn", timeout=10.0)
+            self.assertTrue(live_res.get("ok"), f"Live builtin_cn OCR ping failed: {live_res}")
             self.assertNotIn(b_host, json.dumps(live_res, ensure_ascii=False))
 
     def test_optional_live_vps_if_env_set(self) -> None:
