@@ -22,10 +22,13 @@ from .mac_window import (
     activate_macos_window,
     apply_macos_window_theme,
     call_on_main_thread,
+    clamp_macos_window_size,
+    enable_macos_wkwebview_microphone,
     ensure_macos_edit_menu,
     install_macos_dock_reopen_handler,
     install_macos_quit_handler,
     install_macos_sleep_wake_observer,
+    patch_pywebview_cocoa,
     stop_macos_event_loop,
 )
 from .vault import VaultManager, resolve_app_dir
@@ -41,7 +44,25 @@ STALE_TEMP_PREFIXES: tuple[str, ...] = (
     "RunNote_prof_",
     "RunNote_burn_",
     "RunNote_pdf_",
+    "RunNote_doc_",
 )
+WEBVIEW_LOCALIZATION: dict[str, str] = {
+    "global.quitConfirmation": "确定要退出润记吗？",
+    "global.ok": "确定",
+    "global.quit": "退出",
+    "global.cancel": "取消",
+    "global.saveFile": "保存文件",
+    "cocoa.menu.about": "关于润记",
+    "cocoa.menu.services": "服务",
+    "cocoa.menu.view": "视图",
+    "cocoa.menu.edit": "编辑",
+    "cocoa.menu.window": "窗口",
+    "cocoa.menu.help": "帮助",
+    "cocoa.menu.hide": "隐藏润记",
+    "cocoa.menu.hideOthers": "隐藏其他",
+    "cocoa.menu.showAll": "全部显示",
+    "cocoa.menu.quit": "退出润记",
+}
 _ZERO_WIPE_CHUNK = b"\x00" * 65536
 _MAX_WIPE_FILE_BYTES = 64 * 1024 * 1024
 
@@ -106,22 +127,44 @@ def _raise_posix_nofile_limit(target_soft: int = 4096) -> int | None:
         return None
 
 
+_WIN32_KERNEL32 = None
+
+
+def _get_win32_kernel32():
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        k32.GetExitCodeProcess.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        _WIN32_KERNEL32 = k32
+    return _WIN32_KERNEL32
+
+
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
+        import ctypes.wintypes as wt
+
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        SYNCHRONIZE = 0x00100000
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+        k32 = _get_win32_kernel32()
+        ctypes.set_last_error(0)
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
-            return False
+            return ctypes.get_last_error() == 5
         try:
-            exit_code = ctypes.c_ulong()
-            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            exit_code = wt.DWORD(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return exit_code.value == 259
             return True
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -256,7 +299,17 @@ def run_self_test() -> int:
     import pypdfium2 as pdfium  # noqa: F401
     import webview  # noqa: F401
 
-    from . import lan_scan, ocr_client, pdf_tools, qr_codec, tray  # noqa: F401
+    from . import (  # noqa: F401
+        lan_scan,
+        ocr_client,
+        office_codec,
+        office_legacy,
+        pdf_tools,
+        qr_codec,
+        sync_room_bridge,
+        tray,
+        voice_client,
+    )
     from .sync_engine import SyncEngine
 
     if sys.platform == "darwin":
@@ -363,9 +416,8 @@ def main(argv: list[str] | None = None) -> int:
     prev_signals: dict[int, object] = {}
     if threading.current_thread() is threading.main_thread():
         def _on_signal(signum, _frame):
-            with close_lock:
-                tray_state["quitting"] = True
-                tray_state["closing_flushed"] = True
+            tray_state["quitting"] = True
+            tray_state["closing_flushed"] = True
             _cleanup()
             if sys.platform == "darwin":
                 stop_macos_event_loop()
@@ -387,6 +439,9 @@ def main(argv: list[str] | None = None) -> int:
         raise FileNotFoundError(f"找不到前端入口文件: {index_html}")
 
     import webview
+
+    if sys.platform == "darwin":
+        patch_pywebview_cocoa()
 
     window = webview.create_window(
         title=__app_name__,
@@ -428,9 +483,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def _capture_and_persist_window_size() -> None:
         try:
-            w = getattr(window, "width", None) or tray_state["last_size"][0]
-            h = getattr(window, "height", None) or tray_state["last_size"][1]
-            if w and h and w >= 960 and h >= 640:
+            if sys.platform == "darwin":
+                w, h = tray_state["last_size"]
+            else:
+                w = getattr(window, "width", None) or tray_state["last_size"][0]
+                h = getattr(window, "height", None) or tray_state["last_size"][1]
+            if w and h and int(w) >= 960 and int(h) >= 640:
                 tray_state["last_size"] = (int(w), int(h))
                 api.persist_window_size(int(w), int(h))
         except Exception:
@@ -439,6 +497,11 @@ def main(argv: list[str] | None = None) -> int:
     def _finish_close_async() -> None:
         _flush_frontend_save(timeout=1.5)
         _capture_and_persist_window_size()
+        if sys.platform == "darwin":
+            try:
+                window.clear_cookies()
+            except Exception:
+                pass
         tray = tray_state.get("tray")
         if tray is not None:
             try:
@@ -471,11 +534,16 @@ def main(argv: list[str] | None = None) -> int:
                 has_password = False
 
             if vault.is_unlocked and has_password:
-                _flush_frontend_save(timeout=0.4)
+                _flush_frontend_save(timeout=1.5)
                 try:
                     api.lock_vault()
                 except Exception:
                     pass
+                if sys.platform == "darwin":
+                    try:
+                        window.clear_cookies()
+                    except Exception:
+                        pass
                 try:
                     window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
                 except Exception:
@@ -508,6 +576,21 @@ def main(argv: list[str] | None = None) -> int:
             return
         if event_kind == "screen_locked" or (event_kind == "wake" and elapsed_sec >= idle_min * 60.0):
             threading.Thread(target=_lock_vault_safely, daemon=True).start()
+
+    def _on_win32_session_lock() -> None:
+        if not vault.is_unlocked:
+            return
+        try:
+            st = vault.status()
+            if not (st.get("authMode") == "password" or bool(st.get("hasPassword"))):
+                return
+            cfg = vault.get_config()
+            idle_min = int(cfg.get("idleLockMin") or 0)
+        except Exception:
+            return
+        if idle_min <= 0:
+            return
+        threading.Thread(target=_lock_vault_safely, daemon=True).start()
 
     def _mark_macos_quitting() -> None:
         with close_lock:
@@ -592,7 +675,9 @@ def main(argv: list[str] | None = None) -> int:
 
             enable_windows_webview2_microphone(window)
         elif sys.platform == "darwin":
+            patch_pywebview_cocoa()
             apply_macos_window_theme(window, api._current_theme)
+            enable_macos_wkwebview_microphone(window)
             ensure_macos_edit_menu()
             install_macos_dock_reopen_handler(lambda: _bring_window_to_front(window))
             install_macos_quit_handler(_mark_macos_quitting)
@@ -605,8 +690,11 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = vault.get_config()
                 sw = int(cfg.get("windowWidth") or 1280)
                 sh = int(cfg.get("windowHeight") or 820)
-                if 960 <= sw <= 2560 and 640 <= sh <= 1600 and (sw != 1280 or sh != 820):
-                    _ui_call(lambda: window.resize(sw, sh))
+                if 960 <= sw <= 2560 and 640 <= sh <= 1600:
+                    cw, ch = clamp_macos_window_size(sw, sh)
+                    if cw != 1280 or ch != 820:
+                        tray_state["last_size"] = (cw, ch)
+                        _ui_call(lambda: window.resize(cw, ch))
             except Exception:
                 pass
 
@@ -623,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
                 on_quick_capture=_on_tray_quick_capture,
                 on_lock=_on_tray_lock,
                 on_quit=_on_tray_quit,
+                on_session_lock=_on_win32_session_lock,
                 hotkey="Ctrl+Alt+N",
                 auto_start=True,
             )
@@ -638,6 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             debug=args.debug,
             private_mode=True,
             storage_path=str(ephemeral_dir),
+            localization=WEBVIEW_LOCALIZATION,
         )
     finally:
         for sig_num, prev_handler in prev_signals.items():

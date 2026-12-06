@@ -57,6 +57,9 @@ __all__ = [
     "parse_image_dimensions",
     "parse_ocr_endpoint",
     "redact_builtin_ocr",
+    "get_ocr_public_config_dict",
+    "migrate_ocr_config_dict",
+    "normalize_ocr_config_for_save",
 ]
 
 DEFAULT_OCR_PORT = 18620
@@ -1510,4 +1513,137 @@ def ocr_recognize_zones_bytes(
         "lines": payload.get("lines", []),
         "meta": payload.get("meta", {}),
         "elapsedMs": elapsed_ms,
+    }
+
+
+def migrate_ocr_config_dict(loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
+    defaults = {"mode": "builtin", "scheme": "http", "host": "", "port": DEFAULT_OCR_PORT, "autoIndex": True}
+    if not isinstance(loaded_ocr, dict):
+        return defaults, False
+    changed = False
+    auto_index = bool(loaded_ocr.get("autoIndex", True))
+    host = str(loaded_ocr.get("host") or "").strip()
+    port = loaded_ocr.get("port", None)
+    def_sch = "https" if str(loaded_ocr.get("scheme") or "").strip().lower() == "https" else "http"
+    if "apiKey" in loaded_ocr or "endpoint" in loaded_ocr:
+        changed = True
+    src = str(loaded_ocr["endpoint"]) if (not host and loaded_ocr.get("endpoint")) else host
+    try:
+        eff_in = src
+        if eff_in and "://" not in eff_in and def_sch == "https":
+            fmt_h = f"[{eff_in}]" if (":" in eff_in and not eff_in.startswith("[")) else eff_in
+            eff_in = f"https://{fmt_h}"
+        ep = parse_ocr_endpoint(eff_in, port)
+        host, port, scheme = ep.host, ep.port, (ep.scheme if eff_in else def_sch)
+    except ValueError:
+        host, port, scheme = "", DEFAULT_OCR_PORT, "http"
+    if host and is_builtin_ocr_host(host):
+        host, scheme, changed = "", "http", True
+    raw_mode = str(loaded_ocr.get("mode") or "").strip().lower()
+    if raw_mode not in ("builtin", "custom"):
+        mode, changed = ("custom" if host else "builtin"), True
+    else:
+        mode = raw_mode
+    return {"mode": mode, "scheme": scheme, "host": host, "port": int(port), "autoIndex": auto_index}, changed
+
+
+def get_ocr_public_config_dict(raw_ocr: Any) -> dict[str, Any]:
+    ocr_cfg = raw_ocr if isinstance(raw_ocr, dict) else {}
+    host = str(ocr_cfg.get("host") or "").strip()
+    if host and is_builtin_ocr_host(host):
+        host = ""
+    port = int(ocr_cfg.get("port") or DEFAULT_OCR_PORT)
+    scheme = "https" if str(ocr_cfg.get("scheme") or "").strip().lower() == "https" else "http"
+    auto_index = bool(ocr_cfg.get("autoIndex", True))
+    raw_mode = str(ocr_cfg.get("mode") or "").strip().lower()
+    mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
+    has_builtin = has_builtin_ocr()
+    if mode == "builtin":
+        configured = bool(has_builtin)
+        status_text = "官方中继"
+    else:
+        configured = bool(host)
+        status_text = "自定义中继" if host else "未配置自定义中继"
+    return {
+        "mode": mode,
+        "scheme": scheme,
+        "hasBuiltinOcr": has_builtin,
+        "host": host,
+        "port": port,
+        "autoIndex": auto_index,
+        "configured": configured,
+        "statusText": status_text,
+    }
+
+
+def normalize_ocr_config_for_save(
+    cur_ocr_in: Any,
+    *,
+    host: str = "",
+    port: int | str | None = None,
+    auto_index: bool = True,
+    mode: str = "",
+    scheme: str = "",
+) -> dict[str, Any]:
+    cur_ocr = cur_ocr_in if isinstance(cur_ocr_in, dict) else {}
+    cur_host = str(cur_ocr.get("host") or "").strip()
+    if cur_host and is_builtin_ocr_host(cur_host):
+        cur_host = ""
+    cur_port = int(cur_ocr.get("port") or DEFAULT_OCR_PORT)
+    cur_scheme = "https" if str(cur_ocr.get("scheme") or "").strip().lower() == "https" else "http"
+    raw_host = str(host or "").strip()
+    raw_mode = str(mode or "").strip().lower()
+    req_scheme = str(scheme or "").strip().lower()
+    if raw_mode == "":
+        eff_mode = "custom" if raw_host else "builtin"
+    elif raw_mode in ("builtin", "custom"):
+        eff_mode = raw_mode
+    else:
+        raise ValueError("无效的中继模式")
+
+    def _to_ep(h_str: str, p_val: Any, def_sch: str) -> ParsedOcrEndpoint:
+        s_in = h_str
+        if s_in and "://" not in s_in and def_sch == "https":
+            fmt_h = f"[{s_in}]" if (":" in s_in and not s_in.startswith("[")) else s_in
+            s_in = f"https://{fmt_h}"
+        return parse_ocr_endpoint(s_in, p_val)
+
+    if eff_mode == "builtin":
+        if raw_host:
+            try:
+                ep = _to_ep(raw_host, port, req_scheme if req_scheme in ("http", "https") else "http")
+                if is_builtin_ocr_host(ep.host):
+                    saved_host, saved_port, saved_scheme = "", ep.port, "http"
+                else:
+                    saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
+            except ValueError:
+                saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
+        elif raw_mode == "builtin":
+            saved_host, saved_scheme = cur_host, cur_scheme
+            if port in (None, "", 0, "0"):
+                saved_port = cur_port
+            else:
+                try:
+                    saved_port = _parse_port_value(port, DEFAULT_OCR_PORT)
+                except ValueError:
+                    saved_port = cur_port
+        else:
+            saved_host, saved_scheme = "", "http"
+            saved_port = _parse_port_value(port, DEFAULT_OCR_PORT)
+    else:
+        if not raw_host:
+            raise ValueError("请输入服务地址")
+        def_sch = req_scheme if req_scheme in ("http", "https") else (cur_scheme if raw_host == cur_host else "http")
+        ep = _to_ep(raw_host, port, def_sch)
+        if is_builtin_ocr_host(ep.host):
+            saved_host, saved_port, saved_scheme, eff_mode = "", ep.port, "http", "builtin"
+        else:
+            saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
+
+    return {
+        "mode": eff_mode,
+        "scheme": saved_scheme,
+        "host": saved_host,
+        "port": int(saved_port),
+        "autoIndex": bool(auto_index),
     }
