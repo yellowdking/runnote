@@ -53,30 +53,33 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def parse_iso_to_epoch(iso_str: Any) -> int | None:
+def _parse_iso_float(iso_str: Any) -> float | None:
     s = str(iso_str or "").strip()
     if not s:
         return None
     try:
-        if s.endswith("Z") or s.endswith("z"):
+        if s[-1] in ("Z", "z"):
             s = s[:-1] + "+00:00"
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp())
+        return dt.timestamp()
     except (ValueError, TypeError, OSError):
         return None
 
 
+def parse_iso_to_epoch(iso_str: Any) -> int | None:
+    val = _parse_iso_float(iso_str)
+    return int(val) if val is not None else None
+
+
 def resolve_app_dir() -> Path:
-    """Return the portable program directory (beside exe when frozen, else project root)."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 
 def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
-    """Resolve portable RunNoteConfig (Windows/Linux) or ~/Library/Application Support/RunNote (macOS)."""
     if custom_dir:
         return Path(custom_dir).resolve()
     env_dir = os.environ.get("RUNNOTE_DATA_DIR")
@@ -88,53 +91,65 @@ def resolve_data_dir(custom_dir: str | Path | None = None) -> Path:
 
 
 def _parse_host_port_fallback(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
-    """Normalize host + port (also accepts 'ip:port' or 'http://ip:port/v1/ocr')."""
+    h, p, _ = normalize_ocr_endpoint(host_or_url, port)
+    return h, p
+
+
+def normalize_ocr_endpoint(
+    host_or_url: str,
+    port: int | str | None = None,
+    default_scheme: str = "http",
+) -> tuple[str, int, str]:
     raw = str(host_or_url or "").strip()
-    parsed_port = DEFAULT_OCR_PORT
-    if port not in (None, "", 0, "0"):
-        try:
-            parsed_port = int(port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("端口无效") from exc
-        if not (1 <= parsed_port <= 65535):
-            raise ValueError("端口无效")
-
+    def_sch = "https" if str(default_scheme or "").strip().lower() == "https" else "http"
     if not raw:
-        return "", parsed_port
+        parsed_port = DEFAULT_OCR_PORT
+        if port not in (None, "", 0, "0"):
+            try:
+                parsed_port = int(port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("端口无效") from exc
+            if not (1 <= parsed_port <= 65535):
+                raise ValueError("端口无效")
+        return "", parsed_port, def_sch
+    eff_in = raw
+    if "://" not in eff_in and def_sch == "https":
+        fmt_h = f"[{eff_in}]" if (":" in eff_in and not eff_in.startswith("[")) else eff_in
+        eff_in = f"https://{fmt_h}"
+    try:
+        from . import ocr_client
 
-    candidate = raw if "://" in raw else f"http://{raw}"
+        if hasattr(ocr_client, "parse_ocr_endpoint"):
+            parsed = ocr_client.parse_ocr_endpoint(eff_in, port)
+            return str(parsed.host), int(parsed.port), str(parsed.scheme)
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    candidate = eff_in if "://" in eff_in else f"http://{eff_in}"
     split = urllib.parse.urlsplit(candidate)
     hostname = (split.hostname or "").strip()
     if not hostname:
         raise ValueError("服务地址无效")
+    sch = "https" if split.scheme.lower() == "https" else "http"
     try:
         url_port = split.port
     except ValueError as exc:
         raise ValueError("端口无效") from exc
     if url_port is not None:
         parsed_port = url_port
-    elif split.scheme.lower() == "https" and port in (None, "", 0, "0"):
-        parsed_port = 443
-    return hostname, parsed_port
+    elif port not in (None, "", 0, "0"):
+        parsed_port = int(port)
+    else:
+        parsed_port = 443 if sch == "https" else DEFAULT_OCR_PORT
+    if not (1 <= parsed_port <= 65535):
+        raise ValueError("端口无效")
+    return hostname, parsed_port, sch
 
 
-def normalize_ocr_host_port(host_or_url: str, port: int | str | None = DEFAULT_OCR_PORT) -> tuple[str, int]:
-    """Delegate to runnote.ocr_client.parse_ocr_endpoint when available, else fallback."""
-    raw = str(host_or_url or "").strip()
-    if not raw:
-        _, clean_port = _parse_host_port_fallback("", port)
-        return "", clean_port
-    try:
-        from . import ocr_client
-
-        if hasattr(ocr_client, "parse_ocr_endpoint"):
-            parsed = ocr_client.parse_ocr_endpoint(raw, port if port not in (None, "", 0, "0") else DEFAULT_OCR_PORT)
-            return str(parsed.host), int(parsed.port)
-    except ValueError:
-        raise
-    except Exception:
-        pass
-    return _parse_host_port_fallback(raw, port)
+def normalize_ocr_host_port(host_or_url: str, port: int | str | None = None) -> tuple[str, int]:
+    h, p, _ = normalize_ocr_endpoint(host_or_url, port)
+    return h, p
 
 
 def _strip_html(markup: str) -> str:
@@ -192,6 +207,7 @@ def default_sync_meta(note: dict[str, Any]) -> dict[str, Any]:
         "baseHash": "",
         "lastModifiedBy": "",
         "ocrAssetIds": [],
+        "ocrText": str(note.get("ocrText") or "")[:4000],
         "peers": {},
     }
 
@@ -219,13 +235,13 @@ def _normalize_sync_meta(raw_meta: Any, note: dict[str, Any]) -> dict[str, Any]:
         for a in (raw_meta.get("ocrAssetIds") or [])
         if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())
     ]
-    dedup_aids = list(dict.fromkeys(ocr_aids))
     return {
         "rev": max(1, int(raw_meta.get("rev") or 1)),
         "contentHash": str(raw_meta.get("contentHash") or chash),
         "baseHash": str(raw_meta.get("baseHash") or ""),
         "lastModifiedBy": str(raw_meta.get("lastModifiedBy") or ""),
-        "ocrAssetIds": dedup_aids,
+        "ocrAssetIds": list(dict.fromkeys(ocr_aids)),
+        "ocrText": str(raw_meta.get("ocrText") or note.get("ocrText") or "")[:4000],
         "peers": clean_peers,
     }
 
@@ -668,10 +684,11 @@ def html_to_markdown(html_text: str) -> str:
 
 def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> None:
     if isinstance(obj, str):
-        if len(obj) == 64 and obj in known_ids:
-            found.add(obj)
-        elif len(obj) >= 64:
-            for m in ASSET_HEX_RE.findall(obj):
+        low = obj.lower()
+        if len(low) == 64 and low in known_ids:
+            found.add(low)
+        elif len(low) >= 64:
+            for m in ASSET_HEX_RE.findall(low):
                 if m in known_ids:
                     found.add(m)
     elif isinstance(obj, dict):
@@ -683,7 +700,6 @@ def _collect_asset_hashes(obj: Any, known_ids: set[str], found: set[str]) -> Non
 
 
 def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
-    """Extract normalized plaintext for encrypted index search + concise card excerpt."""
     ntype = note.get("type", "text")
     content = note.get("content") or {}
     parts: list[str] = []
@@ -693,20 +709,22 @@ def extract_search_and_excerpt(note: dict[str, Any]) -> tuple[str, str]:
         sanitized = sanitize_text_note_embeds_and_body(content if isinstance(content, dict) else {}, markdown_to_html)
         raw_plain = _strip_html(sanitized.get("html", "")) or str(sanitized.get("markdown") or "").strip()
         plain = WS_RE.sub(" ", _MD_INLINE_ASSET_RE.sub(" ", raw_plain)).strip()
-        if plain:
-            parts.append(plain)
+        meta_parts: list[str] = []
         diagrams = sanitized.get("embeds") or []
         for emb in diagrams:
             if isinstance(emb, dict) and emb.get("title"):
-                parts.append(str(emb["title"]))
+                meta_parts.append(str(emb["title"]))
         from .voice_client import extract_text_voice_clips_search
 
         v_parts, v_cnt = extract_text_voice_clips_search(sanitized)
-        parts.extend(v_parts)
+        meta_parts.extend(v_parts)
         doc_atts = [d for d in (sanitized.get("docAttachments") or []) if isinstance(d, dict)]
         for d in doc_atts:
             if d.get("fileName"):
-                parts.append(str(d["fileName"]))
+                meta_parts.append(str(d["fileName"]))
+        if plain:
+            parts.append(plain[:3000] if meta_parts else plain)
+        parts.extend(meta_parts)
         combined_refs = f"{sanitized.get('html', '')}\n{sanitized.get('markdown', '')}"
         img_assets = set(ASSET_HEX_RE.findall(combined_refs.lower()))
         if plain:
@@ -801,7 +819,7 @@ def make_index_entry(
         "autoPush": auto_push,
         "excerpt": excerpt,
         "searchText": search_text,
-        "ocrText": (prev_ocr_text or "")[:4000],
+        "ocrText": (prev_ocr_text or sync_meta.get("ocrText") or note.get("ocrText") or "")[:4000],
     }
 
 
@@ -843,12 +861,14 @@ def default_config() -> dict[str, Any]:
         "windowHeight": 820,
         "ocr": {
             "mode": "builtin",
+            "scheme": "http",
             "host": "",
             "port": DEFAULT_OCR_PORT,
             "autoIndex": True,
         },
         "voice": {
             "mode": "builtin",
+            "scheme": "http",
             "host": "",
             "port": 18630,
         },
@@ -1027,6 +1047,26 @@ def validate_and_stage_restore_archive(data_dir: Path, src_path: str | Path) -> 
     return staged_files
 
 
+def save_encrypted_asset_bytes(
+    assets_dir: Path,
+    dek: bytes,
+    raw_bytes: bytes,
+    mime: str = "image/png",
+) -> tuple[str, str]:
+    if not raw_bytes:
+        raise ValueError("图片数据为空")
+    clean_mime = (mime or "image/png").split(";")[0].strip() or "image/png"
+    asset_id = hashlib.sha256(raw_bytes).hexdigest()
+    asset_path = assets_dir / f"{asset_id}.rna"
+    if not asset_path.is_file():
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        meta_prefix = json.dumps({"mime": clean_mime}, separators=(",", ":")).encode("utf-8")
+        payload = len(meta_prefix).to_bytes(4, "big") + meta_prefix + raw_bytes
+        blob = encrypt_envelope(payload, dek, kind=KIND_ASSET, file_id=asset_id, compress=False)
+        atomic_write_bytes(asset_path, blob)
+    return asset_id, clean_mime
+
+
 def save_encrypted_asset_file(
     assets_dir: Path,
     dek: bytes,
@@ -1047,16 +1087,7 @@ def save_encrypted_asset_file(
         raw_bytes = base64.b64decode(b64_part, validate=False)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("图片数据格式无效") from exc
-    if not raw_bytes:
-        raise ValueError("图片数据为空")
-    asset_id = hashlib.sha256(raw_bytes).hexdigest()
-    asset_path = assets_dir / f"{asset_id}.rna"
-    if not asset_path.is_file():
-        meta_prefix = json.dumps({"mime": detected_mime}, separators=(",", ":")).encode("utf-8")
-        payload = len(meta_prefix).to_bytes(4, "big") + meta_prefix + raw_bytes
-        blob = encrypt_envelope(payload, dek, kind=KIND_ASSET, file_id=asset_id, compress=False)
-        atomic_write_bytes(asset_path, blob)
-    return asset_id, detected_mime
+    return save_encrypted_asset_bytes(assets_dir, dek, raw_bytes, mime=detected_mime)
 
 
 def read_encrypted_asset_file(assets_dir: Path, dek: bytes, asset_id: str) -> tuple[bytes, str]:
@@ -1087,14 +1118,18 @@ def prune_orphan_asset_files(
     notes_dir: Path,
     history_dir: Path,
     dek: bytes,
+    *,
+    min_age_sec: float = 0.0,
+    now_sec: float | None = None,
 ) -> int:
     if not assets_dir.is_dir():
         return 0
-    asset_files = {
-        p.stem: p
-        for p in assets_dir.glob("*.rna")
-        if re.match(r"^[a-f0-9]{64}$", p.stem)
-    }
+    asset_files: dict[str, Path] = {}
+    for p in assets_dir.iterdir():
+        if p.is_file() and p.suffix.lower() == ".rna":
+            stem_low = p.stem.lower()
+            if re.match(r"^[a-f0-9]{64}$", stem_low):
+                asset_files[stem_low] = p
     if not asset_files:
         return 0
 
@@ -1125,10 +1160,16 @@ def prune_orphan_asset_files(
                     return 0
                 _collect_asset_hashes(rec, known_ids, referenced)
 
+    import time as _time
+
+    cur_ts = float(_time.time() if now_sec is None else now_sec)
+    min_age = max(0.0, float(min_age_sec or 0.0))
     removed = 0
     for aid, path in asset_files.items():
         if aid not in referenced:
             try:
+                if min_age > 0.0 and (cur_ts - path.stat().st_mtime) < min_age:
+                    continue
                 path.unlink(missing_ok=True)
                 removed += 1
             except OSError:
@@ -1219,204 +1260,7 @@ def read_note_history_file(path: Path, dek: bytes, note_id: str, version_id: str
     }
 
 
-def stage_parcel_files_for_send(
-    vault: Any,
-    note_id: str,
-    *,
-    asset_ids: list[str],
-    mime_to_ext: dict[str, str],
-    origin_device_id: str = "",
-    origin_platform: str = "windows",
-) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
-    import tempfile
-
-    note = vault.get_note(note_id)
-    export_note = json.loads(json.dumps(note, ensure_ascii=False))
-    export_note["schemaVersion"] = 2
-
-    if export_note.get("type") == "text":
-        content = export_note.get("content") if isinstance(export_note.get("content"), dict) else {}
-        if content.get("html") and not content.get("markdown"):
-            content["markdown"] = html_to_markdown(str(content.get("html") or ""))
-        export_note["content"] = content
-
-    stage_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_send_{os.getpid()}_"))
-    try:
-        os.chmod(stage_dir, 0o700)
-    except OSError:
-        pass
-
-    note_file = stage_dir / "note.json"
-    note_file.write_text(json.dumps(export_note, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-
-    file_specs: list[tuple[Path, str]] = [(note_file, "note")]
-    asset_metas: list[dict[str, str]] = []
-
-    for idx, aid in enumerate(asset_ids):
-        try:
-            data_url, mime = vault.get_asset(aid)
-        except Exception:
-            continue
-        b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
-        raw_bytes = base64.b64decode(b64_part)
-        ext = mime_to_ext.get((mime or "").lower(), ".bin")
-        fname = f"asset_{idx}_{aid[:12]}{ext}"
-        apath = stage_dir / fname
-        apath.write_bytes(raw_bytes)
-        file_specs.append((apath, "asset"))
-        asset_metas.append(
-            {
-                "assetId": aid,
-                "sha256": aid,
-                "mime": mime or "application/octet-stream",
-                "fileName": fname,
-            }
-        )
-
-    ocr_text = ""
-    if hasattr(vault, "get_note_ocr_text"):
-        try:
-            ocr_text = str(vault.get_note_ocr_text(note_id) or "")
-        except Exception:
-            ocr_text = ""
-    elif hasattr(vault, "_index") and isinstance(vault._index, dict):
-        ocr_text = str((vault._index.get(note_id) or {}).get("ocrText") or "")
-
-    sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-    local_hash = compute_note_content_hash(note)
-    content_hash = compute_note_content_hash(export_note)
-    rev = max(1, int(sync_meta.get("rev") or 1))
-    base_hash = str(sync_meta.get("baseHash") or "")
-    ocr_asset_ids = list(sync_meta.get("ocrAssetIds") or [])
-
-    inline_meta = {
-        "schemaVersion": 2,
-        "format": 2,
-        "noteId": str(note.get("id") or ""),
-        "title": str(note.get("title") or "未命名笔记")[:120],
-        "noteType": str(note.get("type") or "text"),
-        "rev": rev,
-        "contentHash": content_hash,
-        "localContentHash": local_hash,
-        "baseHash": base_hash,
-        "sortOrder": float(note.get("sortOrder", 0.0)),
-        "originDeviceId": origin_device_id,
-        "originPlatform": origin_platform,
-        "updatedAt": str(note.get("updatedAt") or ""),
-        "assetCount": len(asset_metas),
-        "assets": asset_metas,
-        "ocrText": ocr_text[:4000],
-        "ocrAssetIds": ocr_asset_ids,
-    }
-    meta_file = stage_dir / "meta.json"
-    meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return stage_dir, meta_file, file_specs, inline_meta
-
-
-def import_pulled_parcel_into_vault(
-    vault: Any,
-    manifest: Any,
-    files: list[str],
-    *,
-    ext_to_mime: dict[str, str],
-) -> list[dict[str, Any]]:
-    if not isinstance(manifest, dict):
-        return []
-    inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
-    blobs_meta = manifest.get("blobs") if isinstance(manifest.get("blobs"), list) else []
-    sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
-
-    mime_by_name: dict[str, str] = {}
-    for am in inline.get("assets") or []:
-        if isinstance(am, dict) and am.get("fileName"):
-            mime_by_name[str(am["fileName"])] = str(am.get("mime") or "application/octet-stream")
-    for bm in blobs_meta:
-        if isinstance(bm, dict) and bm.get("name") and bm.get("mime"):
-            mime_by_name.setdefault(str(bm["name"]), str(bm["mime"]))
-
-    note_payload: dict[str, Any] | None = None
-    asset_files: list[Path] = []
-
-    for fstr in files or []:
-        fpath = Path(fstr)
-        if not fpath.is_file():
-            continue
-        fname = fpath.name
-        if note_payload is None and (fname == "note.json" or (fname.startswith("note_") and fname.endswith(".json"))):
-            try:
-                parsed = json.loads(fpath.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and ("content" in parsed or "title" in parsed):
-                    note_payload = parsed
-                    continue
-            except Exception:
-                pass
-        asset_files.append(fpath)
-
-    for af in asset_files:
-        raw = af.read_bytes()
-        mime = mime_by_name.get(af.name) or ext_to_mime.get(af.suffix.lower(), "application/octet-stream")
-        data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        vault.save_asset(data_url, mime=mime)
-
-    if note_payload is None:
-        if isinstance(inline.get("note"), dict):
-            note_payload = inline["note"]
-        elif isinstance(inline.get("text"), str):
-            text_body = inline["text"]
-            first_line = next((ln.strip() for ln in text_body.splitlines() if ln.strip()), "")
-            title = str(inline.get("title") or first_line[:36] or "同步笔记")
-            escaped_body = html.escape(text_body).replace("\r\n", "\n").replace("\n", "<br>")
-            note_payload = {
-                "type": "text",
-                "title": title,
-                "content": {"html": f"<p>{escaped_body}</p>", "markdown": text_body, "embeds": []},
-            }
-        else:
-            return []
-
-    sender_id = str(sender.get("device_id") or inline.get("originDeviceId") or "").strip()
-    sender_label = str(sender.get("label") or "已配对设备").strip()
-    sender_platform = str(sender.get("platform") or inline.get("originPlatform") or "").strip()
-
-    if hasattr(vault, "apply_incoming_sync_note"):
-        merge_res = vault.apply_incoming_sync_note(
-            note_payload,
-            sender_id=sender_id,
-            sender_label=sender_label,
-            sender_platform=sender_platform,
-            incoming_meta=inline,
-            snapshot_cb=getattr(vault, "create_note_snapshot", None),
-        )
-        summary = merge_res["summary"]
-        item: dict[str, Any] = {
-            "id": summary["id"],
-            "title": summary["title"],
-            "type": summary["type"],
-            "action": merge_res.get("action", "updated"),
-            "summary": summary,
-        }
-        if merge_res.get("conflictCopy"):
-            item["conflictCopy"] = merge_res["conflictCopy"]
-        return [item]
-
-    note_id = str(note_payload.get("id") or "").strip()
-    if note_id:
-        try:
-            vault.get_note(note_id)
-            if hasattr(vault, "create_note_snapshot"):
-                vault.create_note_snapshot(note_id, label="同步前")
-        except Exception:
-            pass
-        _, summary = vault.save_note(note_payload)
-    else:
-        _, summary = vault.create_note(note_payload)
-    imported_ocr = str(inline.get("ocrText") or note_payload.get("ocrText") or "").strip()
-    if imported_ocr and hasattr(vault, "update_note_ocr_text"):
-        try:
-            vault.update_note_ocr_text(summary["id"], imported_ocr, append=False)
-        except Exception:
-            pass
-    return [{"id": summary["id"], "title": summary["title"], "type": summary["type"], "action": "updated"}]
+from .qr_codec import import_pulled_parcel_into_vault, stage_parcel_files_for_send
 
 
 def purge_expired_trash_in_vault(
@@ -1604,6 +1448,7 @@ def apply_incoming_sync_note_in_vault(
             "baseHash": saved_hash,
             "lastModifiedBy": peer_key,
             "ocrAssetIds": list(dict.fromkeys(inc_ocr_aids)),
+            "ocrText": inc_ocr_text[:4000],
             "peers": {peer_key: peer_record},
         }
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(created, dek, kind=KIND_NOTE, file_id=note_id))
@@ -1663,12 +1508,14 @@ def apply_incoming_sync_note_in_vault(
         merged_sync["contentHash"] = saved_hash
         merged_sync["baseHash"] = saved_hash
         merged_sync["lastModifiedBy"] = peer_key
+        prev_ocr = str((vault._index.get(note_id) or {}).get("ocrText") or local_sync.get("ocrText") or "")
+        eff_ocr = (inc_ocr_text or prev_ocr)[:4000]
         merged_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
+        merged_sync["ocrText"] = eff_ocr
         merged_note["syncMeta"] = merged_sync
 
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(merged_note, dek, kind=KIND_NOTE, file_id=note_id))
-        prev_ocr = str((vault._index.get(note_id) or {}).get("ocrText", ""))
-        vault._index[note_id] = make_index_entry(merged_note, prev_ocr_text=inc_ocr_text or prev_ocr)
+        vault._index[note_id] = make_index_entry(merged_note, prev_ocr_text=eff_ocr)
         vault._persist_index()
         summary = vault.record_note_synced(
             note_id, peer_key, sender_label, sender_platform,
@@ -1682,7 +1529,11 @@ def apply_incoming_sync_note_in_vault(
         vault._write_history_snapshot(local_note, label="冲突前", auto=True)
     local_ts = str(local_note.get("updatedAt") or "")
     inc_ts = str(inc.get("updatedAt") or "")
-    if inc_ts >= local_ts:
+    inc_ep = _parse_iso_float(inc_ts)
+    loc_ep = _parse_iso_float(local_ts)
+    inc_wins = (inc_ep >= loc_ep) if (inc_ep is not None and loc_ep is not None) else (inc_ts >= local_ts)
+    prev_ocr = str((vault._index.get(note_id) or {}).get("ocrText") or local_sync.get("ocrText") or "")
+    if inc_wins:
         copy_payload = {
             "type": local_note["type"],
             "title": f"{local_note.get('title', '未命名笔记')}（冲突副本）",
@@ -1692,7 +1543,7 @@ def apply_incoming_sync_note_in_vault(
             "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
             "content": copy.deepcopy(local_note.get("content")),
             "conflictOf": note_id,
-            "ocrText": str((vault._index.get(note_id) or {}).get("ocrText", "")),
+            "ocrText": prev_ocr,
         }
         _, conflict_summary = vault.create_note(copy_payload)
         main_note = copy.deepcopy(local_note)
@@ -1707,9 +1558,10 @@ def apply_incoming_sync_note_in_vault(
         main_sync["baseHash"] = saved_hash
         main_sync["lastModifiedBy"] = peer_key
         main_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
+        main_sync["ocrText"] = (inc_ocr_text or prev_ocr)[:4000]
         main_note["syncMeta"] = main_sync
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(main_note, dek, kind=KIND_NOTE, file_id=note_id))
-        vault._index[note_id] = make_index_entry(main_note, prev_ocr_text=inc_ocr_text)
+        vault._index[note_id] = make_index_entry(main_note, prev_ocr_text=inc_ocr_text or prev_ocr)
         vault._persist_index()
         main_summary = vault.record_note_synced(
             note_id, peer_key, sender_label, sender_platform,
@@ -1731,6 +1583,6 @@ def apply_incoming_sync_note_in_vault(
     _, conflict_summary = vault.create_note(copy_payload)
     main_summary = vault.record_note_synced(
         note_id, peer_key, sender_label, sender_platform,
-        synced_hash=inc_hash, peer_last_hash=inc_hash, synced_rev=inc_rev,
+        synced_hash=inc_hash, peer_last_hash=inc_hash, synced_rev=max(local_sync["rev"], inc_rev),
     )
     return {"action": "conflict", "note": vault.get_note(note_id), "summary": main_summary, "conflictCopy": conflict_summary}
