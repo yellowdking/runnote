@@ -1194,8 +1194,12 @@ def ocr_ping(
 
     Returns `{"ok": True, "latencyMs": int, "statusText": "已连通 118ms"}` or minimalist error.
     """
+    clean_mode = str(mode or "").strip().lower()
+    raw_host = str(host or "").strip()
+    if clean_mode == "builtin" and not raw_host:
+        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
     eff_host, eff_port = host, port
-    if str(mode or "").strip().lower() == "builtin":
+    if clean_mode == "builtin_cn" and not raw_host:
         eff_host, eff_port = _unseal_builtin_ocr_endpoint()
 
     try:
@@ -1251,8 +1255,12 @@ def ocr_recognize_bytes(
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Recognize text from image/PDF bytes using `(host, port)` or `mode='builtin'`."""
+    clean_mode = str(mode or "").strip().lower()
+    raw_host = str(host or "").strip()
+    if clean_mode == "builtin" and not raw_host:
+        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
     eff_host, eff_port = host, port
-    if str(mode or "").strip().lower() == "builtin":
+    if clean_mode == "builtin_cn" and not raw_host:
         eff_host, eff_port = _unseal_builtin_ocr_endpoint()
 
     try:
@@ -1366,8 +1374,12 @@ def ocr_capabilities(
     mode: str = "",
 ) -> set[str]:
     """Query `/v1/models` `capabilities` list (e.g. `{'zones_v1', 'pages_v1', 'dual_markdown'}`)."""
+    clean_mode = str(mode or "").strip().lower()
+    raw_host = str(host or "").strip()
+    if clean_mode == "builtin" and not raw_host:
+        return set()
     eff_host, eff_port = host, port
-    if str(mode or "").strip().lower() == "builtin":
+    if clean_mode == "builtin_cn" and not raw_host:
         eff_host, eff_port = _unseal_builtin_ocr_endpoint()
 
     try:
@@ -1428,8 +1440,12 @@ def ocr_recognize_zones_bytes(
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Call `ocr-hub v0.7.0` multi-zone `/v1/ocr` using strictly RFC-3986 unreserved query parameters."""
+    clean_mode = str(mode or "").strip().lower()
+    raw_host = str(host or "").strip()
+    if clean_mode == "builtin" and not raw_host:
+        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
     eff_host, eff_port = host, port
-    if str(mode or "").strip().lower() == "builtin":
+    if clean_mode == "builtin_cn" and not raw_host:
         eff_host, eff_port = _unseal_builtin_ocr_endpoint()
 
     try:
@@ -1540,7 +1556,7 @@ def migrate_ocr_config_dict(loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
     if host and is_builtin_ocr_host(host):
         host, scheme, changed = "", "http", True
     raw_mode = str(loaded_ocr.get("mode") or "").strip().lower()
-    if raw_mode not in ("builtin", "custom"):
+    if raw_mode not in ("builtin", "builtin_cn", "custom"):
         mode, changed = ("custom" if host else "builtin"), True
     else:
         mode = raw_mode
@@ -1556,9 +1572,12 @@ def get_ocr_public_config_dict(raw_ocr: Any) -> dict[str, Any]:
     scheme = "https" if str(ocr_cfg.get("scheme") or "").strip().lower() == "https" else "http"
     auto_index = bool(ocr_cfg.get("autoIndex", True))
     raw_mode = str(ocr_cfg.get("mode") or "").strip().lower()
-    mode = raw_mode if raw_mode in ("builtin", "custom") else ("custom" if host else "builtin")
+    mode = raw_mode if raw_mode in ("builtin", "builtin_cn", "custom") else ("custom" if host else "builtin")
     has_builtin = has_builtin_ocr()
-    if mode == "builtin":
+    if mode == "builtin_cn":
+        configured = bool(has_builtin)
+        status_text = "真·官方中继"
+    elif mode == "builtin":
         configured = bool(has_builtin)
         status_text = "官方中继"
     else:
@@ -1596,7 +1615,7 @@ def normalize_ocr_config_for_save(
     req_scheme = str(scheme or "").strip().lower()
     if raw_mode == "":
         eff_mode = "custom" if raw_host else "builtin"
-    elif raw_mode in ("builtin", "custom"):
+    elif raw_mode in ("builtin", "builtin_cn", "custom"):
         eff_mode = raw_mode
     else:
         raise ValueError("无效的中继模式")
@@ -1608,7 +1627,7 @@ def normalize_ocr_config_for_save(
             s_in = f"https://{fmt_h}"
         return parse_ocr_endpoint(s_in, p_val)
 
-    if eff_mode == "builtin":
+    if eff_mode in ("builtin", "builtin_cn"):
         if raw_host:
             try:
                 ep = _to_ep(raw_host, port, req_scheme if req_scheme in ("http", "https") else "http")
@@ -1618,7 +1637,7 @@ def normalize_ocr_config_for_save(
                     saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
             except ValueError:
                 saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
-        elif raw_mode == "builtin":
+        elif raw_mode in ("builtin", "builtin_cn"):
             saved_host, saved_scheme = cur_host, cur_scheme
             if port in (None, "", 0, "0"):
                 saved_port = cur_port

@@ -89,8 +89,6 @@ def _decode_data_url(data_url: str) -> tuple[bytes, str]:
 
 
 class RunNoteApi:
-    """Thread-safe bridge between WebView2 UI and the encrypted local vault & v1.2 engines."""
-
     def __init__(
         self,
         vault: VaultManager,
@@ -275,7 +273,6 @@ class RunNoteApi:
                 pass
 
     def persist_window_size(self, width: int, height: int) -> None:
-        """Persist sane desktop window bounds into encrypted config.enc when unlocked."""
         try:
             w = max(960, min(2560, int(width)))
             h = max(640, min(1600, int(height)))
@@ -362,21 +359,11 @@ class RunNoteApi:
 
     def set_or_change_password(self, current_password: str = "", new_password: str = "") -> dict[str, Any]:
         return self._safe_call(
-            lambda: {
-                "ok": True,
-                "status": self._vault.set_or_change_password(current_password or "", new_password or ""),
-            }
+            lambda: {"ok": True, "status": self._vault.set_or_change_password(current_password or "", new_password or "")}
         )
 
     def remove_password(self, current_password: str = "") -> dict[str, Any]:
-        return self._safe_call(
-            lambda: {
-                "ok": True,
-                **self._vault.remove_password(current_password or ""),
-            }
-        )
-
-    # ---- Config ----
+        return self._safe_call(lambda: {"ok": True, **self._vault.remove_password(current_password or "")})
 
     def get_config(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, "config": self._vault.get_public_config()})
@@ -504,33 +491,34 @@ class RunNoteApi:
 
         return self._safe_call(_run)
 
-    # ---- OCR Service (Built-in Official Relay + Custom Relay, lock-free network I/O) ----
-
     def ocr_get_config(self) -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.get_ocr_public_config()})
 
     def ocr_save_config(
-        self,
-        host: str = "",
-        port: int | str = 0,
-        auto_index: bool = True,
-        mode: str = "",
-        scheme: str = "",
+        self, host: str = "", port: int | str = 0, auto_index: bool = True, mode: str = "", scheme: str = ""
     ) -> dict[str, Any]:
         def _run():
             from . import ocr_client
 
             ocr_client.clear_session_cache()
-            return {
-                "ok": True,
-                **self._vault.save_ocr_config(
-                    host=host or "",
-                    port=port if port not in (None, "", 0, "0") else None,
-                    auto_index=bool(auto_index),
-                    mode=mode or "",
-                    scheme=scheme or "",
-                ),
-            }
+            p_in = port if port not in (None, "", 0, "0") else None
+            return {"ok": True, **self._vault.save_ocr_config(host or "", p_in, bool(auto_index), mode or "", scheme or "")}
+
+        return self._safe_call(_run)
+
+    def ocr_use_cn_relay(self, passcode: str = "") -> dict[str, Any]:
+        from .qr_codec import verify_cn_relay_passcode
+
+        if not verify_cn_relay_passcode(passcode):
+            return _err("口令错误")
+
+        def _run():
+            from . import ocr_client
+
+            ocr_client.clear_session_cache()
+            c = self._vault.get_ocr_public_config()
+            saved = self._vault.save_ocr_config(c.get("host", ""), c.get("port"), bool(c.get("autoIndex", True)), "builtin_cn", c.get("scheme", ""))
+            return {"ok": True, **saved}
 
         return self._safe_call(_run)
 
@@ -542,11 +530,7 @@ class RunNoteApi:
         return target_host
 
     def _resolve_ocr_target(
-        self,
-        host: str = "",
-        port: int | str = 0,
-        mode: str = "",
-        scheme: str = "",
+        self, host: str = "", port: int | str = 0, mode: str = "", scheme: str = ""
     ) -> tuple[str, int, str, str]:
         with self._lock:
             saved = (
@@ -561,14 +545,16 @@ class RunNoteApi:
         saved_scheme = "https" if str(saved.get("scheme") or "").strip().lower() == "https" else "http"
 
         if req_mode == "builtin":
+            return "", DEFAULT_OCR_PORT, "builtin", "http"
+        if req_mode == "builtin_cn":
             from .ocr_client import _unseal_builtin_ocr_endpoint
 
             b_host, b_port = _unseal_builtin_ocr_endpoint()
-            return b_host, b_port, "builtin", "http"
+            return b_host, b_port, "builtin_cn", "http"
 
         from .vault_codec import normalize_ocr_endpoint
 
-        if req_mode == "custom":
+        if req_mode == "custom" or raw_host:
             cand_host = raw_host or str(saved.get("host") or "").strip()
             def_sch = req_scheme if req_scheme in ("http", "https") else (
                 saved_scheme if (not raw_host or raw_host == saved.get("host")) else "http"
@@ -579,36 +565,33 @@ class RunNoteApi:
             clean_host, clean_port, clean_sch = normalize_ocr_endpoint(cand_host, eff_port_in, def_sch)
             return str(clean_host), int(clean_port), "custom", clean_sch
 
-        if raw_host:
-            def_sch = req_scheme if req_scheme in ("http", "https") else (
-                saved_scheme if raw_host == saved.get("host") else "http"
-            )
-            eff_port_in = raw_port if raw_port is not None else (None if "://" in raw_host else saved["port"])
-            clean_host, clean_port, clean_sch = normalize_ocr_endpoint(raw_host, eff_port_in, def_sch)
-            return str(clean_host), int(clean_port), "custom", clean_sch
-
-        saved_mode = str(saved.get("mode") or "builtin")
+        saved_mode = str(saved.get("mode") or "builtin").strip().lower()
         if saved_mode == "builtin":
+            return "", DEFAULT_OCR_PORT, "builtin", "http"
+        if saved_mode == "builtin_cn":
             from .ocr_client import _unseal_builtin_ocr_endpoint
 
             b_host, b_port = _unseal_builtin_ocr_endpoint()
-            return b_host, b_port, "builtin", "http"
+            return b_host, b_port, "builtin_cn", "http"
 
         saved_host = str(saved.get("host") or "").strip()
         def_sch = req_scheme if req_scheme in ("http", "https") else saved_scheme
         if not saved_host:
             return "", int(raw_port if raw_port is not None else saved["port"]), "custom", def_sch
-        eff_port_in = raw_port if raw_port is not None else saved["port"]
-        clean_host, clean_port, clean_sch = normalize_ocr_endpoint(saved_host, eff_port_in, def_sch)
+        clean_host, clean_port, clean_sch = normalize_ocr_endpoint(
+            saved_host, raw_port if raw_port is not None else saved["port"], def_sch
+        )
         return str(clean_host), int(clean_port), "custom", clean_sch
 
     def ocr_ping(self, host: str = "", port: int | str = 0, mode: str = "", scheme: str = "") -> dict[str, Any]:
         try:
-            target_host, target_port, _, eff_scheme = self._resolve_ocr_target(host, port, mode, scheme)
+            target_host, target_port, eff_mode, eff_scheme = self._resolve_ocr_target(host, port, mode, scheme)
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
             return _err("读取配置失败", code="OCR_CONFIG_ERROR")
+        if eff_mode == "builtin":
+            return _err("连接失败", code="OCR_DISABLED")
         if not target_host:
             return _err("请输入服务地址", code="OCR_NOT_CONFIGURED")
 
@@ -642,11 +625,13 @@ class RunNoteApi:
             return _err("文件体积过大", code="PAYLOAD_TOO_LARGE")
 
         try:
-            target_host, target_port, _, eff_scheme = self._resolve_ocr_target()
+            target_host, target_port, eff_mode, eff_scheme = self._resolve_ocr_target()
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
             return _err("读取配置失败", code="OCR_CONFIG_ERROR")
+        if eff_mode == "builtin":
+            return _err("连接失败", code="OCR_DISABLED")
         if not target_host:
             return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
@@ -705,7 +690,7 @@ class RunNoteApi:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
             ocr_pub = self._vault.get_ocr_public_config()
-            if not (ocr_pub.get("autoIndex") and ocr_pub.get("configured")):
+            if not (ocr_pub.get("autoIndex") and ocr_pub.get("configured") and ocr_pub.get("mode") != "builtin"):
                 return {"ok": True, "queued": False}
             item = (self._auto_ocr_epoch, aid, nid)
             if item in self._auto_ocr_inflight:
@@ -839,11 +824,13 @@ class RunNoteApi:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
         try:
-            target_host, target_port, _, eff_scheme = self._resolve_ocr_target()
+            target_host, target_port, eff_mode, eff_scheme = self._resolve_ocr_target()
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ENDPOINT")
         except Exception:
             return _err("读取配置失败", code="OCR_CONFIG_ERROR")
+        if eff_mode == "builtin":
+            return _err("连接失败", code="OCR_DISABLED")
         if not target_host:
             return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
@@ -902,18 +889,13 @@ class RunNoteApi:
         self._pdf_sessions.close_session(session_id)
         return {"ok": True}
 
-    # ---- LAN Discovery (lock-free network I/O) ----
-
     def scan_lan_topology(self, cidr: str | None = None) -> dict[str, Any]:
         try:
             from .lan_scan import scan_lan_topology as _scan_lan
 
-            clean_cidr = (cidr or "").strip() or None
-            return _scan_lan(cidr=clean_cidr)
+            return _scan_lan(cidr=(cidr or "").strip() or None)
         except Exception as exc:
             return _err(f"扫描失败：{exc}", code="SCAN_ERROR")
-
-    # ---- Multi-Device Encrypted Sync (synctool, lock-free I/O) ----
 
     def _run_sync(self, fn):
         with self._lock:
@@ -1058,12 +1040,7 @@ class RunNoteApi:
                 res = self._on_tray_settings(clean_min, clean_hk)
                 if isinstance(res, dict) and not res.get("ok", True):
                     return _err(res.get("error") or "快捷键设置失败", code="HOTKEY_ERROR")
-            saved = self._vault.save_config(
-                {
-                    "minimizeToTray": clean_min,
-                    "quickCaptureHotkey": clean_hk,
-                }
-            )
+            saved = self._vault.save_config({"minimizeToTray": clean_min, "quickCaptureHotkey": clean_hk})
             return {
                 "ok": True,
                 "minimizeToTray": bool(saved.get("minimizeToTray", clean_min)),
@@ -1071,8 +1048,6 @@ class RunNoteApi:
             }
 
         return self._safe_call(_run)
-
-    # ---- Templates ----
 
     def get_templates(self) -> dict[str, Any]:
         return {"ok": True, "templates": get_template_list()}
@@ -1099,7 +1074,9 @@ class RunNoteApi:
             asset_id, detected_mime = self._vault.save_asset(data_url, mime=mime or "image/png")
             if note_id and detected_mime.lower().startswith("image/"):
                 ocr_pub = self._vault.get_ocr_public_config()
-                should_auto_ocr = bool(ocr_pub.get("autoIndex") and ocr_pub.get("configured"))
+                should_auto_ocr = bool(
+                    ocr_pub.get("autoIndex") and ocr_pub.get("configured") and ocr_pub.get("mode") != "builtin"
+                )
             return {"ok": True, "assetId": asset_id, "mime": detected_mime}
 
         res = self._safe_call(_run)
