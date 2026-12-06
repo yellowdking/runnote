@@ -22,6 +22,7 @@ from .domains.sync_lan_api import (
     SyncLanApiMixin,
     _normalize_sync_state,
 )
+from .domains.todo_api import TodoApiMixin, TodoReminderScheduler
 from .pdf_tools import PdfSessionManager
 from .vault import VaultLockedError, VaultManager
 
@@ -34,6 +35,8 @@ __all__ = [
     "RunNoteApi",
     "SAFE_EXTERNAL_DOC_EXTS",
     "SYNC_STATE_MAP",
+    "TodoApiMixin",
+    "TodoReminderScheduler",
     "_decode_data_url",
     "_err",
     "_normalize_sync_state",
@@ -42,6 +45,7 @@ __all__ = [
 
 class RunNoteApi(
     NotesApiMixin,
+    TodoApiMixin,
     QuickCaptureApiMixin,
     MediaOfficeApiMixin,
     PdfExportApiMixin,
@@ -73,14 +77,24 @@ class RunNoteApi(
         self._window_size_restored: bool = False
         self._pdf_sessions = PdfSessionManager()
         self._staged_doc_dirs: set[Path] = set()
+        self._tray: Any = None
+        self._reminder_notify_cb: Callable[[str, str], Any] | None = None
+        self._todo_scheduler = TodoReminderScheduler(self, auto_start=True)
 
     def attach_window(self, window: Any) -> None:
         self._window = window
+
+    def attach_tray(self, tray: Any) -> None:
+        self._tray = tray
+
+    def set_reminder_notify_callback(self, cb: Callable[[str, str], Any] | None) -> None:
+        self._reminder_notify_cb = cb
 
     def set_tray_callback(self, cb: Callable[[bool, str], dict[str, Any] | None] | None) -> None:
         self._on_tray_settings = cb
 
     def shutdown(self) -> None:
+        self._todo_scheduler.stop()
         self.quick_capture_destroy()
         self._cancel_all_autopush_timers()
         self._clear_auto_ocr_queue(stop_worker=True)
