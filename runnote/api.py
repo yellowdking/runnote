@@ -16,6 +16,7 @@ from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixi
 from .domains.notes_api import NotesApiMixin
 from .domains.pdf_export_api import PdfExportApiMixin
 from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
+from .domains.snapshots_api import SnapshotsApiMixin
 from .domains.sync_lan_api import (
     AUTOPUSH_DEBOUNCE_SEC,
     DEFAULT_SYNC_LABEL,
@@ -37,6 +38,7 @@ __all__ = [
     "RunNoteApi",
     "SAFE_EXTERNAL_DOC_EXTS",
     "SYNC_STATE_MAP",
+    "SnapshotsApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
     "_decode_data_url",
@@ -54,6 +56,7 @@ class RunNoteApi(
     PdfExportApiMixin,
     AiServicesApiMixin,
     SyncLanApiMixin,
+    SnapshotsApiMixin,
 ):
     """Unified pywebview JS API composed from domain-focused mixins."""
 
@@ -111,6 +114,10 @@ class RunNoteApi(
                 self._sync_engine.close()
             except Exception:
                 pass
+        try:
+            self._vault.force_clear_memory()
+        except Exception:
+            pass
 
     @staticmethod
     def _map_exception(exc: Exception) -> dict[str, Any]:
