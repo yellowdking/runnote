@@ -1,6 +1,8 @@
 /**
- * 润记 (RunNote) — 图文图片布局模块 (线性比例缩放 / 拖拽移动 / 左·右·块环绕 / 点击全屏灯箱)
+ * 润记 (RunNote) — 图文图片布局模块 (左键直拖线性缩放 / 拖拽移动 / 左·右·块环绕 / 双击与胶囊预览灯箱)
  */
+
+export const IMAGE_DRAG_DEADZONE_PX = 3;
 
 export function parseImageAltMeta(rawAlt = '') {
   const s = String(rawAlt || '').trim();
@@ -47,6 +49,23 @@ export function computeLinearImageResizePct(startPct, dxPx, hostWidthPx, dir = 1
   return Math.max(20, Math.min(100, basePct + deltaPct));
 }
 
+export function computeInitialImageWidthPct(naturalWidth, hostWidthPx = 716) {
+  const natW = Number(naturalWidth) || 0;
+  const safeHost = Math.max(240, Number(hostWidthPx) || 716);
+  if (natW > 0 && natW < safeHost * 0.95) {
+    return Math.max(25, Math.min(100, Math.round((natW / safeHost) * 100)));
+  }
+  return 100;
+}
+
+export function computeLightboxWheelScale(currentScale, deltaY, deltaMode = 0) {
+  const base = Number.isFinite(Number(currentScale)) ? Number(currentScale) : 1;
+  const dy = Number(deltaY) || 0;
+  const rawDy = deltaMode === 1 ? dy * 18 : deltaMode === 2 ? dy * 120 : dy;
+  const clampedDy = Math.max(-64, Math.min(64, rawDy));
+  return Math.max(0.25, Math.min(5, base * (1 - clampedDy * 0.0022)));
+}
+
 export function decorateFigureControls(editable) {
   if (!editable) return;
   editable.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
@@ -59,6 +78,10 @@ export function decorateFigureControls(editable) {
     const w = Number.isFinite(rawW) && rawW >= 20 && rawW <= 100 ? Math.round(rawW) : wrap !== 'none' ? 45 : 100;
     fig.dataset.width = String(w);
     fig.style.width = `${w}%`;
+    fig.querySelectorAll('img').forEach((img) => {
+      img.draggable = false;
+      img.setAttribute('draggable', 'false');
+    });
 
     if (!fig.querySelector('.text-img-move-handle')) {
       const mh = document.createElement('span');
@@ -82,7 +105,7 @@ export function stripTransientMediaDom(cloneRoot) {
     .querySelectorAll('.text-img-move-handle, .text-img-resize-handle, .text-img-size-badge')
     .forEach((el) => el.remove());
   cloneRoot.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
-    fig.classList.remove('is-resizing', 'is-moving-source');
+    fig.classList.remove('is-resizing', 'is-moving-source', 'is-selected');
     fig.removeAttribute('style');
   });
   cloneRoot.querySelectorAll('.rn-voice-block, .rn-doc-block, .rn-video-block').forEach((vb) => {
@@ -96,6 +119,19 @@ export function readFileAsDataUrl(file) {
     reader.onload = () => resolve(reader.result);
     reader.onerror = reject;
     reader.readAsDataURL(file);
+  });
+}
+
+export function probeImageNaturalWidth(src) {
+  return new Promise((resolve) => {
+    if (!src) {
+      resolve(0);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => resolve(Number(img.naturalWidth || img.width) || 0);
+    img.onerror = () => resolve(0);
+    img.src = src;
   });
 }
 
@@ -177,7 +213,9 @@ export function openZoomLightbox(src, icons) {
     'wheel',
     (e) => {
       e.preventDefault();
-      setScale(scale * Math.exp(-e.deltaY * 0.0018));
+      const rawDy = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
+      const clampedDy = Math.max(-64, Math.min(64, rawDy));
+      setScale(scale * (1 - clampedDy * 0.0022));
     },
     { passive: false }
   );
@@ -263,11 +301,53 @@ export function bindImageLayoutController({
   imgActionsPill,
   getHoveredFigure,
   clearHoveredFigure,
+  onSelectFigure,
   emitChange,
 }) {
   let suppressImgClickUntil = 0;
   let resizeSession = null;
   let moveSession = null;
+
+  const clearSelectedFigures = (exceptFig = null) => {
+    editable.querySelectorAll('figure.text-image-wrap.is-selected').forEach((el) => {
+      if (el !== exceptFig) el.classList.remove('is-selected');
+    });
+  };
+
+  const selectFigure = (fig) => {
+    clearSelectedFigures(fig);
+    if (fig) fig.classList.add('is-selected');
+  };
+
+  const ensureResizeBadge = (fig, pct) => {
+    let badge = fig.querySelector('.text-img-size-badge');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'text-img-size-badge';
+      fig.appendChild(badge);
+    }
+    badge.textContent = `${pct}%`;
+    return badge;
+  };
+
+  const measureFigureResizeContext = (fig) => {
+    const containerEl = fig.parentElement && editable.contains(fig.parentElement) ? fig.parentElement : editable;
+    const cs = window.getComputedStyle(containerEl);
+    const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const cRect = containerEl.getBoundingClientRect();
+    const rawHostW = (cRect.width > 0 ? cRect.width : containerEl.clientWidth) - padH;
+    const contentWidth = Math.max(240, rawHostW || 716);
+    const figRect = fig.getBoundingClientRect();
+    const dataPct = Number(fig.dataset.width);
+    const measuredPct =
+      figRect.width > 16 && rawHostW > 40
+        ? (figRect.width / contentWidth) * 100
+        : Number.isFinite(dataPct) && dataPct >= 20 && dataPct <= 100
+          ? dataPct
+          : 100;
+    const startPct = Math.max(20, Math.min(100, measuredPct));
+    return { contentWidth, startPct, initW: Math.round(startPct) };
+  };
 
   const syncWrapButtons = (fig) => {
     if (!fig) return;
@@ -307,55 +387,22 @@ export function bindImageLayoutController({
     }
   });
 
-  const onPointerDown = (e) => {
-    const rh = e.target.closest('.text-img-resize-handle');
-    if (rh && e.button === 0) {
-      const fig = rh.closest('figure.text-image-wrap');
-      if (!fig) return;
-      e.preventDefault();
-      e.stopPropagation();
-      try {
-        rh.setPointerCapture?.(e.pointerId);
-      } catch (_) {}
-      const containerEl = fig.parentElement && editable.contains(fig.parentElement) ? fig.parentElement : editable;
-      const cs = window.getComputedStyle(containerEl);
-      const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-      const contentWidth = Math.max(
-        240,
-        containerEl.clientWidth ? containerEl.clientWidth - padH : containerEl.getBoundingClientRect().width - padH
-      );
-      const figRect = fig.getBoundingClientRect();
-      let badge = fig.querySelector('.text-img-size-badge');
-      if (!badge) {
-        badge = document.createElement('span');
-        badge.className = 'text-img-size-badge';
-        fig.appendChild(badge);
-      }
-      const startPct = Math.max(20, Math.min(100, (figRect.width / contentWidth) * 100));
-      const initW = Math.round(startPct);
-      badge.textContent = `${initW}%`;
-      fig.classList.add('is-resizing');
-      resizeSession = {
-        fig,
-        handle: rh,
-        pointerId: e.pointerId,
-        badge,
-        startX: e.clientX,
-        startPct,
-        lastPct: initW,
-        hostWidth: contentWidth,
-        dir: fig.dataset.wrap === 'right' ? -1 : 1,
-      };
-      imgActionsPill.classList.add('hidden');
-      return;
+  const onDocPointerDown = (e) => {
+    if (!e.target.closest?.('figure.text-image-wrap') && !imgActionsPill.contains(e.target)) {
+      clearSelectedFigures(null);
     }
+  };
+
+  const onPointerDown = (e) => {
+    if (e.button !== 0) return;
 
     const mh = e.target.closest('.text-img-move-handle');
-    if (mh && e.button === 0) {
+    if (mh) {
       const fig = mh.closest('figure.text-image-wrap');
       if (!fig) return;
       e.preventDefault();
       e.stopPropagation();
+      selectFigure(fig);
       const dropLine = document.createElement('div');
       dropLine.className = 'note-drop-line';
       document.body.appendChild(dropLine);
@@ -369,15 +416,87 @@ export function bindImageLayoutController({
         startY: e.clientY,
       };
       imgActionsPill.classList.add('hidden');
+      return;
+    }
+
+    const rh = e.target.closest('.text-img-resize-handle');
+    if (rh) {
+      const fig = rh.closest('figure.text-image-wrap');
+      if (!fig) return;
+      e.preventDefault();
+      e.stopPropagation();
+      selectFigure(fig);
+      try {
+        rh.setPointerCapture?.(e.pointerId);
+      } catch (_) {}
+      const { contentWidth, startPct, initW } = measureFigureResizeContext(fig);
+      const badge = ensureResizeBadge(fig, initW);
+      fig.classList.add('is-resizing');
+      resizeSession = {
+        fig,
+        handle: rh,
+        pointerId: e.pointerId,
+        badge,
+        downX: e.clientX,
+        downY: e.clientY,
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        started: true,
+        startPct,
+        lastPct: initW,
+        hostWidth: contentWidth,
+        dir: fig.dataset.wrap === 'right' ? -1 : 1,
+      };
+      imgActionsPill.classList.add('hidden');
+      return;
+    }
+
+    const fig = e.target.closest('figure.text-image-wrap');
+    if (fig && editable.contains(fig)) {
+      e.preventDefault();
+      selectFigure(fig);
+      const { contentWidth, startPct, initW } = measureFigureResizeContext(fig);
+      resizeSession = {
+        fig,
+        handle: fig,
+        pointerId: e.pointerId,
+        badge: null,
+        downX: e.clientX,
+        downY: e.clientY,
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        started: false,
+        startPct,
+        lastPct: initW,
+        hostWidth: contentWidth,
+        dir: fig.dataset.wrap === 'right' ? -1 : 1,
+      };
     }
   };
 
   const onPointerMove = (e) => {
     if (resizeSession) {
+      if (e.pointerId !== undefined && resizeSession.pointerId !== undefined && e.pointerId !== resizeSession.pointerId) {
+        return;
+      }
+      if (!resizeSession.started) {
+        const dist = Math.hypot(e.clientX - resizeSession.downX, e.clientY - resizeSession.downY);
+        if (dist < IMAGE_DRAG_DEADZONE_PX) return;
+        resizeSession.started = true;
+        resizeSession.anchorX = e.clientX;
+        resizeSession.anchorY = e.clientY;
+        try {
+          resizeSession.handle?.setPointerCapture?.(resizeSession.pointerId);
+        } catch (_) {}
+        resizeSession.badge = ensureResizeBadge(resizeSession.fig, resizeSession.lastPct);
+        resizeSession.fig.classList.add('is-resizing');
+        imgActionsPill.classList.add('hidden');
+      }
       e.preventDefault();
+      const dx = e.clientX - resizeSession.anchorX;
       const rawPct = computeLinearImageResizePct(
         resizeSession.startPct,
-        e.clientX - resizeSession.startX,
+        dx,
         resizeSession.hostWidth,
         resizeSession.dir
       );
@@ -422,26 +541,35 @@ export function bindImageLayoutController({
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (e) => {
     if (resizeSession) {
-      if (Number.isFinite(resizeSession.lastPct)) {
-        resizeSession.fig.style.width = `${resizeSession.lastPct}%`;
+      if (e && e.pointerId !== undefined && resizeSession.pointerId !== undefined && e.pointerId !== resizeSession.pointerId) {
+        return;
       }
-      try {
-        resizeSession.handle?.releasePointerCapture?.(resizeSession.pointerId);
-      } catch (_) {}
-      resizeSession.fig.classList.remove('is-resizing');
-      resizeSession.badge?.remove();
+      const session = resizeSession;
       resizeSession = null;
-      suppressImgClickUntil = Date.now() + 260;
-      emitChange();
+      if (session.started) {
+        if (Number.isFinite(session.lastPct)) {
+          session.fig.style.width = `${session.lastPct}%`;
+        }
+        try {
+          session.handle?.releasePointerCapture?.(session.pointerId);
+        } catch (_) {}
+        session.fig.classList.remove('is-resizing');
+        session.badge?.remove();
+        suppressImgClickUntil = Date.now() + 280;
+        emitChange();
+      } else {
+        selectFigure(session.fig);
+        onSelectFigure?.(session.fig);
+      }
     }
     if (moveSession) {
       const { fig, dropLine, targetBlock, placeAfter, moved } = moveSession;
       dropLine.remove();
       fig.classList.remove('is-moving-source');
       moveSession = null;
-      suppressImgClickUntil = Date.now() + 260;
+      suppressImgClickUntil = Date.now() + 280;
       if (moved && targetBlock && editable.contains(targetBlock)) {
         if (placeAfter) targetBlock.after(fig);
         else targetBlock.before(fig);
@@ -455,16 +583,28 @@ export function bindImageLayoutController({
     }
   };
 
+  const onDragStart = (e) => {
+    if (e.target.closest?.('figure.text-image-wrap')) {
+      e.preventDefault();
+    }
+  };
+
+  document.addEventListener('pointerdown', onDocPointerDown, true);
   editable.addEventListener('pointerdown', onPointerDown);
+  editable.addEventListener('dragstart', onDragStart);
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
   window.addEventListener('pointercancel', onPointerUp);
 
   return {
+    selectFigure,
+    clearSelectedFigures,
     syncWrapButtons,
     shouldSuppressImageClick: () => Date.now() < suppressImgClickUntil,
     destroy() {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
       editable.removeEventListener('pointerdown', onPointerDown);
+      editable.removeEventListener('dragstart', onDragStart);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);

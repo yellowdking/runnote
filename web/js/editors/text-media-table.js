@@ -59,6 +59,10 @@ export function decorateFigureControls(editable) {
     const w = Number.isFinite(rawW) && rawW >= 20 && rawW <= 100 ? Math.round(rawW) : (wrap !== 'none' ? 45 : 100);
     fig.dataset.width = String(w);
     fig.style.width = `${w}%`;
+    fig.querySelectorAll('img').forEach((img) => {
+      img.draggable = false;
+      img.setAttribute('draggable', 'false');
+    });
 
     if (!fig.querySelector('.text-img-move-handle')) {
       const mh = document.createElement('span');
@@ -82,7 +86,7 @@ export function stripTransientMediaDom(cloneRoot) {
     .querySelectorAll('.text-img-move-handle, .text-img-resize-handle, .text-img-size-badge')
     .forEach((el) => el.remove());
   cloneRoot.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
-    fig.classList.remove('is-resizing', 'is-moving-source');
+    fig.classList.remove('is-resizing', 'is-moving-source', 'is-selected');
     fig.removeAttribute('style');
   });
   cloneRoot.querySelectorAll('.rn-voice-block, .rn-doc-block').forEach((vb) => {
@@ -136,7 +140,9 @@ export function openZoomLightbox(src, icons) {
     'wheel',
     (e) => {
       e.preventDefault();
-      setScale(scale * Math.exp(-e.deltaY * 0.0018));
+      const rawDy = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
+      const clampedDy = Math.max(-64, Math.min(64, rawDy));
+      setScale(scale * (1 - clampedDy * 0.0022));
     },
     { passive: false }
   );
@@ -474,50 +480,9 @@ export function bindMediaAndTableController({
   let moveSession = null;
 
   const onPointerDown = (e) => {
-    const rh = e.target.closest('.text-img-resize-handle');
-    if (rh && e.button === 0) {
-      const fig = rh.closest('figure.text-image-wrap');
-      if (!fig) return;
-      e.preventDefault();
-      e.stopPropagation();
-      try {
-        rh.setPointerCapture?.(e.pointerId);
-      } catch (_) {}
-      const containerEl = fig.parentElement && editable.contains(fig.parentElement) ? fig.parentElement : editable;
-      const cs = window.getComputedStyle(containerEl);
-      const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-      const contentWidth = Math.max(
-        240,
-        containerEl.clientWidth ? containerEl.clientWidth - padH : containerEl.getBoundingClientRect().width - padH,
-      );
-      const figRect = fig.getBoundingClientRect();
-      let badge = fig.querySelector('.text-img-size-badge');
-      if (!badge) {
-        badge = document.createElement('span');
-        badge.className = 'text-img-size-badge';
-        fig.appendChild(badge);
-      }
-      const startPct = Math.max(20, Math.min(100, (figRect.width / contentWidth) * 100));
-      const initW = Math.round(startPct);
-      badge.textContent = `${initW}%`;
-      fig.classList.add('is-resizing');
-      resizeSession = {
-        fig,
-        handle: rh,
-        pointerId: e.pointerId,
-        badge,
-        startX: e.clientX,
-        startPct,
-        lastPct: initW,
-        hostWidth: contentWidth,
-        dir: fig.dataset.wrap === 'right' ? -1 : 1,
-      };
-      imgActionsPill.classList.add('hidden');
-      return;
-    }
-
+    if (e.button !== 0) return;
     const mh = e.target.closest('.text-img-move-handle');
-    if (mh && e.button === 0) {
+    if (mh) {
       const fig = mh.closest('figure.text-image-wrap');
       if (!fig) return;
       e.preventDefault();
@@ -535,15 +500,85 @@ export function bindMediaAndTableController({
         startY: e.clientY,
       };
       imgActionsPill.classList.add('hidden');
+      return;
     }
+
+    const rh = e.target.closest('.text-img-resize-handle');
+    const fig = (rh || e.target).closest?.('figure.text-image-wrap');
+    if (!fig || !editable.contains(fig)) return;
+    e.preventDefault();
+    if (rh) e.stopPropagation();
+    const containerEl = fig.parentElement && editable.contains(fig.parentElement) ? fig.parentElement : editable;
+    const cs = window.getComputedStyle(containerEl);
+    const padH = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const cRect = containerEl.getBoundingClientRect();
+    const rawHostW = (cRect.width > 0 ? cRect.width : containerEl.clientWidth) - padH;
+    const contentWidth = Math.max(240, rawHostW || 716);
+    const figRect = fig.getBoundingClientRect();
+    const dataPct = Number(fig.dataset.width);
+    const measuredPct =
+      figRect.width > 16 && rawHostW > 40
+        ? (figRect.width / contentWidth) * 100
+        : Number.isFinite(dataPct) && dataPct >= 20 && dataPct <= 100
+          ? dataPct
+          : 100;
+    const startPct = Math.max(20, Math.min(100, measuredPct));
+    const initW = Math.round(startPct);
+    let badge = null;
+    if (rh) {
+      try {
+        rh.setPointerCapture?.(e.pointerId);
+      } catch (_) {}
+      badge = fig.querySelector('.text-img-size-badge');
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'text-img-size-badge';
+        fig.appendChild(badge);
+      }
+      badge.textContent = `${initW}%`;
+      fig.classList.add('is-resizing');
+      imgActionsPill.classList.add('hidden');
+    }
+    resizeSession = {
+      fig,
+      handle: rh || fig,
+      pointerId: e.pointerId,
+      badge,
+      downX: e.clientX,
+      downY: e.clientY,
+      anchorX: e.clientX,
+      started: Boolean(rh),
+      startPct,
+      lastPct: initW,
+      hostWidth: contentWidth,
+      dir: fig.dataset.wrap === 'right' ? -1 : 1,
+    };
   };
 
   const onPointerMove = (e) => {
     if (resizeSession) {
+      if (!resizeSession.started) {
+        if (Math.hypot(e.clientX - resizeSession.downX, e.clientY - resizeSession.downY) < 3) return;
+        resizeSession.started = true;
+        resizeSession.anchorX = e.clientX;
+        try {
+          resizeSession.handle?.setPointerCapture?.(resizeSession.pointerId);
+        } catch (_) {}
+        let badge = resizeSession.fig.querySelector('.text-img-size-badge');
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'text-img-size-badge';
+          resizeSession.fig.appendChild(badge);
+        }
+        badge.textContent = `${resizeSession.lastPct}%`;
+        resizeSession.badge = badge;
+        resizeSession.fig.classList.add('is-resizing');
+        imgActionsPill.classList.add('hidden');
+      }
       e.preventDefault();
       const rawPct = computeLinearImageResizePct(
         resizeSession.startPct,
-        e.clientX - resizeSession.startX,
+        e.clientX - resizeSession.anchorX,
         resizeSession.hostWidth,
         resizeSession.dir,
       );
@@ -590,17 +625,20 @@ export function bindMediaAndTableController({
 
   const onPointerUp = () => {
     if (resizeSession) {
-      if (Number.isFinite(resizeSession.lastPct)) {
-        resizeSession.fig.style.width = `${resizeSession.lastPct}%`;
-      }
-      try {
-        resizeSession.handle?.releasePointerCapture?.(resizeSession.pointerId);
-      } catch (_) {}
-      resizeSession.fig.classList.remove('is-resizing');
-      resizeSession.badge?.remove();
+      const session = resizeSession;
       resizeSession = null;
-      suppressImgClickUntil = Date.now() + 260;
-      emitChange();
+      if (session.started) {
+        if (Number.isFinite(session.lastPct)) {
+          session.fig.style.width = `${session.lastPct}%`;
+        }
+        try {
+          session.handle?.releasePointerCapture?.(session.pointerId);
+        } catch (_) {}
+        session.fig.classList.remove('is-resizing');
+        session.badge?.remove();
+        suppressImgClickUntil = Date.now() + 280;
+        emitChange();
+      }
     }
     if (moveSession) {
       const { fig, dropLine, targetBlock, placeAfter, moved } = moveSession;
