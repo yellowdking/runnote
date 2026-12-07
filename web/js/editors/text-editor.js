@@ -32,6 +32,11 @@ import {
   buildWikiLinkAnchorHtml,
   parseWikiLinkInner,
 } from './text/wikilinks.js';
+import {
+  VIDEO_ICON_SVG,
+  importVideoFromBrowserFile,
+  mountVideoBlockController,
+} from './text/video-embed.js';
 
 export { lockPreviewStageReadOnly, mountPreviewInkController };
 import {
@@ -208,6 +213,7 @@ function markdownToHtml(md = '') {
     } else {
       const voiceBlockMatch = stripped.match(/^!\[[^\]]*\]\(voice:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
       const docBlockMatch = stripped.match(/^!\[[^\]]*\]\(doc:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
+      const videoBlockMatch = stripped.match(/^!\[[^\]]*\]\(video:\/\/([A-Za-z0-9_-]{1,96})\)$/i);
       const assetImgMatch = stripped.match(/^!\[([^\]]*)\]\(asset:\/\/([a-f0-9]{64})\)$/i);
       if (voiceBlockMatch) {
         const vid = escapeHtml(voiceBlockMatch[1]);
@@ -215,6 +221,9 @@ function markdownToHtml(md = '') {
       } else if (docBlockMatch) {
         const did = escapeHtml(docBlockMatch[1]);
         out.push(`<div class="rn-doc-block" contenteditable="false" data-doc-id="${did}"></div>`);
+      } else if (videoBlockMatch) {
+        const vbid = escapeHtml(videoBlockMatch[1]);
+        out.push(`<div class="rn-video-block" contenteditable="false" data-video-id="${vbid}"></div>`);
       } else if (assetImgMatch) {
         const parsedImg = parseImageAltMeta(assetImgMatch[1] || '图片');
         const altText = escapeHtml(parsedImg.alt);
@@ -316,6 +325,7 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('data-due');
         allowedAttrs.add('data-voice-id');
         allowedAttrs.add('data-doc-id');
+        allowedAttrs.add('data-video-id');
         allowedAttrs.add('data-pdf-annotations');
         allowedAttrs.add('contenteditable');
       } else if (tag === 'li') {
@@ -355,7 +365,7 @@ function sanitizeHtml(html = '') {
           if (!SAFE_ASSET_ID_RE.test(val.trim())) {
             node.removeAttribute('data-asset-id');
           }
-        } else if (name === 'data-voice-id' || name === 'data-doc-id') {
+        } else if (name === 'data-voice-id' || name === 'data-doc-id' || name === 'data-video-id') {
           if (!/^[A-Za-z0-9_-]{1,96}$/.test(val.trim())) {
             node.removeAttribute(name);
           }
@@ -418,6 +428,12 @@ function sanitizeHtml(html = '') {
       }
       if (tag === 'div' && node.getAttribute('data-doc-id')) {
         node.classList.add('rn-doc-block');
+        node.setAttribute('contenteditable', 'false');
+        node.innerHTML = '';
+        continue;
+      }
+      if (tag === 'div' && node.getAttribute('data-video-id')) {
+        node.classList.add('rn-video-block');
         node.setAttribute('contenteditable', 'false');
         node.innerHTML = '';
         continue;
@@ -508,6 +524,8 @@ function domToMarkdown(rootEl, embeds = []) {
       lines.push(`![语音](voice://${child.dataset.voiceId})`);
     } else if (child.classList.contains('rn-doc-block') && child.dataset.docId) {
       lines.push(`![文档](doc://${child.dataset.docId})`);
+    } else if (child.classList.contains('rn-video-block') && child.dataset.videoId) {
+      lines.push(`![视频](video://${child.dataset.videoId})`);
     } else if (child.classList.contains('text-image-wrap') || child.classList.contains('rn-image-block')) {
       const assetId = child.dataset.assetId || child.querySelector('img')?.dataset.assetId || '';
       const rawAlt = child.querySelector('img')?.getAttribute('alt') || '图片';
@@ -576,8 +594,10 @@ export function createEditor(container, note, ctx) {
   let embeds = normalizedEmbeds;
   let voiceClips = Array.isArray(rawContent.voiceClips) ? structuredClone(rawContent.voiceClips) : [];
   let docAttachments = Array.isArray(rawContent.docAttachments) ? structuredClone(rawContent.docAttachments) : [];
+  let videoAttachments = Array.isArray(rawContent.videoAttachments) ? structuredClone(rawContent.videoAttachments) : [];
   const voiceBlockControllers = new Map();
   const docBlockControllers = new Map();
+  const videoBlockControllers = new Map();
 
   // 撤销栈（仅存剥离 Base64 后的轻量 cleanHtml，避免内存暴涨与撤销裂图）
   const history = [];
@@ -630,6 +650,7 @@ export function createEditor(container, note, ctx) {
       </div>
       <div class="text-toolbar-group">
         <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
+        <button class="text-tool-btn" data-cmd="insert-video" title="插入视频">${VIDEO_ICON_SVG}<span>视频</span></button>
         <button class="text-tool-btn" data-cmd="insert-doc" title="插入文档">${DOC_ICON_SVG}<span>文档</span></button>
         <button class="text-tool-btn" data-cmd="insert-voice" title="插入语音">${VOICE_ICON_SVG}<span>语音</span></button>
         <button class="text-tool-btn" data-cmd="wikilink" title="关联笔记 ([[)">${icons.ui('link', 14)}<span>关联</span></button>
@@ -660,6 +681,12 @@ export function createEditor(container, note, ctx) {
   docFileInput.multiple = true;
   docFileInput.style.display = 'none';
   wrap.appendChild(docFileInput);
+
+  const videoFileInput = document.createElement('input');
+  videoFileInput.type = 'file';
+  videoFileInput.accept = 'video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,.m4v';
+  videoFileInput.style.display = 'none';
+  wrap.appendChild(videoFileInput);
 
   const scrollArea = document.createElement('div');
   scrollArea.className = 'text-editor-scroll';
@@ -705,6 +732,7 @@ export function createEditor(container, note, ctx) {
     <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
     <button type="button" class="text-tool-btn" data-img-act="crop"><span>区域矫正</span></button>
+    <button type="button" class="text-tool-btn" data-img-act="ocr-table"><span>识表</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
     <button type="button" class="text-tool-btn danger-text" data-img-act="delete"><span>删除</span></button>
   `;
@@ -1091,6 +1119,43 @@ export function createEditor(container, note, ctx) {
     });
   }
 
+  async function runStructuredTableOcrOnFigure(fig) {
+    if (!fig) return;
+    const fn = ctx.api?.ocrRecognizeStructured || ctx.api?.ocr_recognize_structured;
+    if (!fn) {
+      ctx.onNotify?.('当前环境不支持识表', 'error');
+      return;
+    }
+    const assetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
+    const dataUrl = assetId ? '' : await resolveFigureDataUrl(fig);
+    ctx.onNotify?.('识表中…', 'info');
+    const res = await fn(assetId, dataUrl);
+    if (destroyed) return;
+    if (!res?.ok) {
+      ctx.onNotify?.(res?.error || '识表失败', 'error');
+      return;
+    }
+    const htmlChunk = sanitizeHtml(res.tableHtml || res.richHtml || '');
+    if (htmlChunk) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = htmlChunk;
+      let cursor = fig;
+      for (const nd of [...tpl.content.childNodes]) {
+        if (nd.nodeType === Node.ELEMENT_NODE) {
+          cursor.after(nd);
+          cursor = nd;
+        }
+      }
+      emitChange();
+      ctx.onNotify?.(res.hasTable ? '已插入表格' : '已插入识别内容', 'info');
+    } else if (res.text) {
+      insertPlainTextParagraphsAfter(fig, res.text);
+      ctx.onNotify?.('已插入识别内容', 'info');
+    } else {
+      ctx.onNotify?.('未识别到表格或文字', 'warn');
+    }
+  }
+
   async function runOcrOnFigure(fig) {
     if (!fig) return;
     const assetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
@@ -1153,6 +1218,8 @@ export function createEditor(container, note, ctx) {
       openLightbox(hoveredFigure.querySelector('img')?.getAttribute('src'));
     } else if (act === 'crop') {
       runCropOnFigure(hoveredFigure);
+    } else if (act === 'ocr-table') {
+      runStructuredTableOcrOnFigure(hoveredFigure);
     } else if (act === 'ocr') {
       runOcrOnFigure(hoveredFigure);
     }
@@ -1164,7 +1231,7 @@ export function createEditor(container, note, ctx) {
     const clone = rootEl.cloneNode(true);
     clone
       .querySelectorAll(
-        '.rn-doc-block, .rn-voice-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge'
+        '.rn-doc-block, .rn-voice-block, .rn-video-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge'
       )
       .forEach((el) => el.remove());
     return clone.innerText || clone.textContent || '';
@@ -1220,11 +1287,19 @@ export function createEditor(container, note, ctx) {
       });
   }
 
+  function getActiveVideoAttachments() {
+    const activeIds = new Set(
+      [...editable.querySelectorAll('.rn-video-block[data-video-id]')].map((el) => el.dataset.videoId)
+    );
+    return videoAttachments.filter((v) => v && activeIds.has(v.id));
+  }
+
   function getContent() {
     const html = serializeCleanHtml();
     const markdown = domToMarkdown(editable, []);
     const plainText = extractCleanPlainText(editable).trim();
-    return {
+    const activeVideos = getActiveVideoAttachments();
+    const out = {
       html,
       body: plainText,
       markdown,
@@ -1232,6 +1307,10 @@ export function createEditor(container, note, ctx) {
       voiceClips: structuredClone(getActiveVoiceClips()),
       docAttachments: structuredClone(getActiveDocAttachments()),
     };
+    if (activeVideos.length) {
+      out.videoAttachments = structuredClone(activeVideos);
+    }
+    return out;
   }
 
   function commitHistoryNow() {
@@ -1245,6 +1324,7 @@ export function createEditor(container, note, ctx) {
       embeds,
       voiceClips: getActiveVoiceClips(),
       docAttachments: getActiveDocAttachments(),
+      videoAttachments: getActiveVideoAttachments(),
     });
     if (history[historyIdx] === snap) return;
     history.splice(historyIdx + 1);
@@ -1277,6 +1357,7 @@ export function createEditor(container, note, ctx) {
     decorateFigureControls(editable);
     hydrateVoiceBlocks();
     hydrateDocBlocks();
+    hydrateVideoBlocks();
     for (const blk of inlineBlockRegistry.listAll()) {
       if (!blk.builtin && blk.hydrate) blk.hydrate(editable, ctx);
     }
@@ -1403,6 +1484,82 @@ export function createEditor(container, note, ctx) {
         docBlockControllers.delete(did);
       }
     }
+  }
+
+  function hydrateVideoBlocks() {
+    const blocks = [...editable.querySelectorAll('.rn-video-block[data-video-id]')];
+    const seenIds = new Set();
+    for (const blk of blocks) {
+      const vid = blk.dataset.videoId;
+      if (!vid) continue;
+      seenIds.add(vid);
+      blk.setAttribute('contenteditable', 'false');
+      if (videoBlockControllers.has(vid) && blk.querySelector('.rn-video-card')) {
+        continue;
+      }
+      if (videoBlockControllers.has(vid)) {
+        try {
+          videoBlockControllers.get(vid).destroy();
+        } catch {}
+        videoBlockControllers.delete(vid);
+      }
+      const vAtt = videoAttachments.find((v) => v && v.id === vid);
+      if (!vAtt) continue;
+      const ctrl = mountVideoBlockController({
+        hostEl: blk,
+        videoData: vAtt,
+        ctx,
+        readOnly: Boolean(ctx.readOnly),
+        onMutate(nextVid) {
+          const idx = videoAttachments.findIndex((v) => v && v.id === vid);
+          if (idx >= 0) videoAttachments[idx] = { ...videoAttachments[idx], ...nextVid, id: vid };
+          else videoAttachments.push({ ...nextVid, id: vid });
+          emitChange({ immediateHistory: false });
+        },
+        onDeleteVideo() {
+          try {
+            ctrl.destroy();
+          } catch {}
+          videoBlockControllers.delete(vid);
+          videoAttachments = videoAttachments.filter((v) => v && v.id !== vid);
+          blk.remove();
+          emitChange();
+        },
+      });
+      videoBlockControllers.set(vid, ctrl);
+    }
+    for (const [vid, ctrl] of [...videoBlockControllers.entries()]) {
+      if (!seenIds.has(vid)) {
+        try {
+          ctrl.destroy();
+        } catch {}
+        videoBlockControllers.delete(vid);
+      }
+    }
+  }
+
+  function insertVideoAttachmentBlock(meta) {
+    if (!meta?.assetId || destroyed) return;
+    restoreEditableRange();
+    const vid = meta.id || 'vid-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const entry = {
+      id: vid,
+      assetId: meta.assetId,
+      posterAssetId: meta.posterAssetId || '',
+      fileName: meta.fileName || '视频.mp4',
+      mime: meta.mime || 'video/mp4',
+      sizeBytes: Number(meta.sizeBytes) || 0,
+      durationMs: Number(meta.durationMs) || 0,
+      markers: Array.isArray(meta.markers) ? structuredClone(meta.markers) : [],
+      transcript: String(meta.transcript || ''),
+      segments: Array.isArray(meta.segments) ? structuredClone(meta.segments) : [],
+    };
+    videoAttachments.push(entry);
+    const html = `<div class="rn-video-block" contenteditable="false" data-video-id="${escapeHtml(vid)}"></div><p><br></p>`;
+    editable.focus();
+    document.execCommand('insertHTML', false, html);
+    hydrateVideoBlocks();
+    emitChange();
   }
 
   function insertDocAttachmentBlock(meta, openEditorNow = false) {
@@ -1742,6 +1899,23 @@ export function createEditor(container, note, ctx) {
         imgFileInput.value = '';
         imgFileInput.click();
         return;
+      case 'insert-video': {
+        captureEditableRange();
+        if (ctx.api?.isDesktop?.() && ctx.api?.import_video_attachment) {
+          ctx.api.import_video_attachment('', '', '').then((res) => {
+            if (!res?.ok) {
+              if (!res?.cancelled) ctx.onNotify?.(res?.error || '视频导入失败', 'error');
+              return;
+            }
+            insertVideoAttachmentBlock(res);
+            ctx.onNotify?.('已插入视频', 'info');
+          });
+          return;
+        }
+        videoFileInput.value = '';
+        videoFileInput.click();
+        return;
+      }
       case 'insert-doc': {
         captureEditableRange();
         const dBtn = toolbar.querySelector('[data-cmd="insert-doc"]');
@@ -2204,6 +2378,20 @@ export function createEditor(container, note, ctx) {
     captureEditableRange();
   });
 
+  videoFileInput.addEventListener('change', async () => {
+    const f = videoFileInput.files?.[0];
+    videoFileInput.value = '';
+    if (!f || destroyed) return;
+    const res = await importVideoFromBrowserFile(f, ctx);
+    if (destroyed) return;
+    if (!res?.ok) {
+      ctx.onNotify?.(res?.error || '视频导入失败', 'error');
+      return;
+    }
+    insertVideoAttachmentBlock(res);
+    ctx.onNotify?.('已插入视频', 'info');
+  });
+
   /** 粘贴图片保存至本地资源；粘贴 PDF 直接识别；粘贴外部网页文本自动去杂乱样式 */
   async function handlePaste(e) {
     const pastedFiles = [];
@@ -2413,6 +2601,9 @@ export function createEditor(container, note, ctx) {
     if (Array.isArray(parsed.docAttachments)) {
       docAttachments = parsed.docAttachments;
     }
+    if (Array.isArray(parsed.videoAttachments)) {
+      videoAttachments = parsed.videoAttachments;
+    }
     hydrateImages();
     renderEmbeds();
     updateWordCount();
@@ -2551,6 +2742,12 @@ export function createEditor(container, note, ctx) {
         } catch {}
       }
       docBlockControllers.clear();
+      for (const ctrl of videoBlockControllers.values()) {
+        try {
+          ctrl.destroy();
+        } catch {}
+      }
+      videoBlockControllers.clear();
       wikiLinksCtrl.destroy();
       tableToolsCtrl.destroy();
       imageLayoutCtrl.destroy();
