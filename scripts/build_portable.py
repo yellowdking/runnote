@@ -115,9 +115,20 @@ do {
 
 def _optional_offline_ai_flags() -> list[str]:
     flags: list[str] = []
-    for pkg in ("sherpa_onnx", "ctranslate2", "tokenizers"):
+    for pkg in (
+        "sherpa_onnx",
+        "ctranslate2",
+        "tokenizers",
+        "rapidocr",
+        "onnxruntime",
+        "pyclipper",
+        "shapely",
+        "omegaconf",
+    ):
         if importlib.util.find_spec(pkg) is not None:
             flags.extend(["--collect-all", pkg])
+    if importlib.util.find_spec("cv2") is not None:
+        flags.extend(["--collect-binaries", "cv2", "--collect-submodules", "cv2"])
     if importlib.util.find_spec("av") is not None:
         flags.extend(["--collect-binaries", "av", "--collect-submodules", "av"])
     if importlib.util.find_spec("PIL") is not None:
