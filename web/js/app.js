@@ -25,6 +25,7 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
+import { initTtsPlayer } from './tts_player.js';
 import {
   applyLockedNoteChrome,
   handleNoteLockButtonClick,
@@ -782,6 +783,18 @@ async function mountNoteEditorInstance(noteObj, mySeq) {
         },
         onNotesChanged: () => refreshNoteList(),
         onOpenNote: (tid, jMeta) => openNoteById(tid, jMeta),
+        onReloadSketch: async (nid, nextContent) => {
+          if (!state.activeNote || state.activeNote.id !== nid) return;
+          state.activeNote.content = mergePreservedNodeLinks(nextContent, state.activeNote.content);
+          const sv = await api.save_note(state.activeNote);
+          if (sv?.ok) {
+            if (sv.updatedAt) state.activeNote.updatedAt = sv.updatedAt;
+            if (sv.syncMeta) state.activeNote.syncMeta = sv.syncMeta;
+            const sIdx = state.notes.findIndex((x) => x.id === nid);
+            if (sIdx >= 0 && sv.summary) state.notes[sIdx] = { ...state.notes[sIdx], ...sv.summary };
+            await mountNoteEditorInstance(state.activeNote, ++state.openSeq);
+          }
+        },
       });
     }
     setSaveStatus('saved');
@@ -1341,6 +1354,13 @@ function initStaticUI() {
   if (els.btnQuickCapture) els.btnQuickCapture.innerHTML = `${icons.ui('zap', 13)}<span>速记</span>`;
   els.btnNewNote.innerHTML = `${icons.ui('plus', 14)}<span>新建</span>`;
   if (els.btnNotePreview) els.btnNotePreview.innerHTML = PRESENTER_ICON_SVG;
+  initTtsPlayer({
+    api,
+    notify,
+    getActiveNote: () => state.activeNote,
+    getActiveEditor: () => state.activeEditor,
+    isNoteLocked: () => Boolean(state.activeNoteLocked),
+  });
   if (els.btnNoteLock) els.btnNoteLock.innerHTML = icons.ui('unlock', 15);
   els.btnNotePin.innerHTML = icons.ui('pin', 15);
   els.btnNoteFav.innerHTML = icons.ui('star', 15);
