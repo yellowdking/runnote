@@ -178,36 +178,37 @@ class V360OfflineAiTests(unittest.TestCase):
 
         png = make_tiny_png(16, 16)
 
-        # Test Windows WinRT PowerShell JSON parsing & CJK word joining
-        fake_ps_proc = types.SimpleNamespace(
-            returncode=0,
-            stdout=json.dumps({"ok": True, "lines": [["离", "线", "识", "图", "OK"], ["Second", "line"]]}),
-            stderr="",
-        )
-        with mock.patch.object(sys, "platform", "win32"), mock.patch("subprocess.run", return_value=fake_ps_proc) as m_sub:
-            res_win = offline_ocr_recognize_bytes(png, "image/png")
-            self.assertTrue(res_win["ok"])
-            self.assertEqual(res_win["text"], "离线识图OK\nSecond line")
-            self.assertEqual(len(res_win["lines"]), 2)
-            passed_env = m_sub.call_args.kwargs["env"]
-            self.assertTrue(passed_env["RUNNOTE_OCR_IMAGE_PATH"].endswith(".png"))
+        # Test Windows WinRT PowerShell & macOS Vision OS fallback when <models_dir>/ocr is absent
+        with mock.patch.dict(os.environ, {"RUNNOTE_MODELS_DIR": str(self.root / "no_ocr_models")}):
+            fake_ps_proc = types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "lines": [["离", "线", "识", "图", "OK"], ["Second", "line"]]}),
+                stderr="",
+            )
+            with mock.patch.object(sys, "platform", "win32"), mock.patch("subprocess.run", return_value=fake_ps_proc) as m_sub:
+                res_win = offline_ocr_recognize_bytes(png, "image/png")
+                self.assertTrue(res_win["ok"])
+                self.assertEqual(res_win["text"], "离线识图OK\nSecond line")
+                self.assertEqual(len(res_win["lines"]), 2)
+                passed_env = m_sub.call_args.kwargs["env"]
+                self.assertTrue(passed_env["RUNNOTE_OCR_IMAGE_PATH"].endswith(".png"))
 
-        # Test macOS Vision CLI helper JSON parsing + graceful unavailable fallback
-        fake_helper = self.root / "runnote_vision_ocr"
-        fake_helper.write_bytes(b"#!/bin/sh\n")
-        with (
-            mock.patch.object(sys, "platform", "darwin"),
-            mock.patch("runnote.domains.offline_ai._find_macos_vision_helper", return_value=fake_helper),
-            mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout='{"ok":true,"lines":["苹果原生识图"]}', stderr="")),
-        ):
-            self.assertEqual(offline_ocr_ping()["statusText"], "已就绪")
-            res_mac = offline_ocr_recognize_bytes(png, "image/png")
-            self.assertTrue(res_mac["ok"])
-            self.assertEqual(res_mac["text"], "苹果原生识图")
+            # Test macOS Vision CLI helper JSON parsing + graceful unavailable fallback
+            fake_helper = self.root / "runnote_vision_ocr"
+            fake_helper.write_bytes(b"#!/bin/sh\n")
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch("runnote.domains.offline_ai._find_macos_vision_helper", return_value=fake_helper),
+                mock.patch("subprocess.run", return_value=types.SimpleNamespace(returncode=0, stdout='{"ok":true,"lines":["苹果原生识图"]}', stderr="")),
+            ):
+                self.assertEqual(offline_ocr_ping()["statusText"], "已就绪")
+                res_mac = offline_ocr_recognize_bytes(png, "image/png")
+                self.assertTrue(res_mac["ok"])
+                self.assertEqual(res_mac["text"], "苹果原生识图")
 
-        with mock.patch.object(sys, "platform", "darwin"), mock.patch("runnote.domains.offline_ai._find_macos_vision_helper", return_value=None):
-            self.assertEqual(offline_ocr_ping()["code"], "OCR_UNAVAILABLE")
-            self.assertEqual(offline_ocr_recognize_bytes(png)["code"], "OCR_UNAVAILABLE")
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch("runnote.domains.offline_ai._find_macos_vision_helper", return_value=None):
+                self.assertEqual(offline_ocr_ping()["code"], "OCR_UNAVAILABLE")
+                self.assertEqual(offline_ocr_recognize_bytes(png)["code"], "OCR_UNAVAILABLE")
 
         # On real Windows host, verify live WinRT OcrEngine probe succeeds cleanly
         if sys.platform == "win32":
