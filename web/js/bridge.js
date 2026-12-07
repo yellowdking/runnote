@@ -141,7 +141,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '4.5.0',
+        appVersion: '4.6.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -711,7 +711,7 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '4.5.0',
+        appVersion: '4.6.0',
         count: 0,
         entries: [],
       };
