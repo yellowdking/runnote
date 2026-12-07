@@ -450,8 +450,8 @@ class V420NotePrivacyLockTests(unittest.TestCase):
                     shutil.rmtree(sd, ignore_errors=True)
 
     def test_06_invariants_vendored_hashes_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.2.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.2.0")
+        self.assertEqual(runnote.__version__, "4.3.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.3.0")
         self.assertTrue(issubclass(RunNoteApi, NoteLockApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched
