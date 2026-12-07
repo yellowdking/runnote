@@ -62,11 +62,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Build single-file portable RunNote.exe
+      - name: Build single-file portable RunNote.exe & Setup installer
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if (-not (Get-Command ISCC -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
           python scripts/build_portable.py
 
       - name: Verify headless self-test & release artifacts
@@ -79,6 +82,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Packaged RunNote.exe --self-test exited with $($p.ExitCode)" }
           if (-not (Test-Path "dist/RunNote.exe")) { throw "Missing dist/RunNote.exe" }
           if (-not (Test-Path "dist/RunNote-windows-x64.zip")) { throw "Missing dist/RunNote-windows-x64.zip" }
+          if (-not (Test-Path "dist/RunNote-windows-x64-setup.exe")) { throw "Missing dist/RunNote-windows-x64-setup.exe" }
           if (Test-Path "dist/RunNoteConfig") { Remove-Item -Recurse -Force "dist/RunNoteConfig" }
           if (Test-Path "dist/RunNoteData") { Remove-Item -Recurse -Force "dist/RunNoteData" }
 
@@ -87,6 +91,13 @@ jobs:
         with:
           name: RunNote-windows-x64
           path: dist/RunNote-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Upload Windows Setup EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: RunNote-windows-x64-setup
+          path: dist/RunNote-windows-x64-setup.exe
           if-no-files-found: error
 
   build-macos-arm64:
@@ -237,6 +248,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f RunNote-windows-x64.zip
+          test -f RunNote-windows-x64-setup.exe
           test -f RunNote-macos-arm64.dmg
           test ! -f RunNote.exe
           sha256sum RunNote-* > SHA256SUMS.txt

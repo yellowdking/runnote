@@ -748,7 +748,7 @@ export function createEditor(container, note, ctx) {
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
     <button type="button" class="text-tool-btn" data-img-act="preview"><span>预览</span></button>
-    <button type="button" class="text-tool-btn" data-img-wrap="none">不环绕</button>
+    <button type="button" class="text-tool-btn" data-img-wrap="none">上下包裹</button>
     <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
     <button type="button" class="text-tool-btn" data-img-act="crop"><span>区域矫正</span></button>
@@ -1176,15 +1176,24 @@ export function createEditor(container, note, ctx) {
     }
   }
 
-  async function runOcrOnFigure(fig) {
+  function isGifFigure(fig) {
+    const imgEl = fig?.querySelector('img');
+    const src = String(imgEl?.getAttribute('src') || '');
+    if (src.startsWith('data:image/gif') || /\.gif(?:$|\?)/i.test(src)) return true;
+    const altBase = String(imgEl?.getAttribute('alt') || '').split('|')[0].trim();
+    return altBase === '动图';
+  }
+
+  async function runOcrOnFigure(fig, customAnchorRect = null) {
     if (!fig) return;
     const assetId = fig.dataset.assetId || fig.querySelector('img')?.dataset.assetId || '';
     const imgSrc = fig.querySelector('img')?.getAttribute('src') || '';
-    const rect = fig.getBoundingClientRect();
+    const isGif = isGifFigure(fig);
+    const rect = customAnchorRect || fig.getBoundingClientRect();
     showOcrResultCard(rect, {
       defaultFmt: 'text',
       targetFigure: fig,
-      onRectify: (curFmt) => runCropOnFigure(fig, curFmt),
+      onRectify: isGif ? null : (curFmt) => runCropOnFigure(fig, curFmt),
       runFormat: async (fmt) => {
         if (assetId && ctx.api?.ocr_recognize_asset) {
           return await ctx.api.ocr_recognize_asset(assetId, note.id, fmt === 'text', fmt);
@@ -1204,7 +1213,7 @@ export function createEditor(container, note, ctx) {
       hideImgPillTimer = null;
     }
     hoveredFigure = fig;
-    const isGif = String(fig.querySelector('img')?.getAttribute('src') || '').startsWith('data:image/gif');
+    const isGif = isGifFigure(fig);
     imgActionsPill.querySelector('[data-img-act="crop"]')?.classList.toggle('hidden', isGif);
     imageLayoutCtrl?.syncWrapButtons?.(fig);
     const rect = fig.getBoundingClientRect();
@@ -2324,6 +2333,7 @@ export function createEditor(container, note, ctx) {
       hoveredFigure = null;
     },
     onSelectFigure: (fig) => showImgActionsFor(fig),
+    onContextOcrFigure: (fig, anchorRect) => runOcrOnFigure(fig, anchorRect),
     emitChange,
   });
 
