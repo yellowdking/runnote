@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "4.2.0")
+        self.assertEqual(parsed_json["appVersion"], "4.3.0")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
@@ -183,7 +183,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
 
     def test_03_note_type_and_attachment_block_registries_roundtrip(self) -> None:
         self.assertTrue({"text", "sketch", "mindmap", "topology", "voice"}.issubset(note_type_registry.valid_types()))
-        self.assertEqual(attachment_block_registry.kinds(), ["doc", "voice", "table", "gif", "image"])
+        self.assertEqual(attachment_block_registry.kinds(), ["doc", "voice", "videoAttachments", "table", "gif", "image"])
 
         custom_aid = "cd" * 32
 
