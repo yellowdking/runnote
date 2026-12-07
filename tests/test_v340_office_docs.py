@@ -87,7 +87,7 @@ class V340OfficeDocsTests(unittest.TestCase):
         md_back = html_to_markdown(html)
         self.assertIn("![文档](doc://doc-abc123)", md_back)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             v = VaultManager(Path(tmp))
             v.init_vault("local", "")
             api = RunNoteApi(v)

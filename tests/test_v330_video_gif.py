@@ -164,7 +164,7 @@ class V330VideoToGifTests(unittest.TestCase):
             + b";"
         )
         b64 = base64.b64encode(sample_gif).decode("ascii")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             v = VaultManager(Path(tmp))
             v.init_vault("local", "")
             aid, mime = v.save_asset(f"data:image/gif;base64,{b64}", "image/gif")

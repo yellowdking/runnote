@@ -112,7 +112,7 @@ class V320VoiceAndTranslateTests(unittest.TestCase):
         self.assertEqual(voice_translate_text("hi", target_lang="fr")["code"], "BAD_REQUEST")
 
         # RunNoteApi works out of the box on a brand-new vault with zero configuration
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             vm = VaultManager(Path(tmp) / "vault", kdf_params=FAST_KDF)
             vm.init_vault("local", "")
             api = RunNoteApi(vm)
@@ -169,7 +169,7 @@ class V320VoiceAndTranslateTests(unittest.TestCase):
         self.assertIn("确认下周上线计划", search_txt)
         self.assertIn("里程碑节点", search_txt)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             v = VaultManager(Path(tmp), kdf_params=FAST_KDF)
             v.init_vault("local", "")
             b64_audio = base64.b64encode(b"m4a-binary-chunk").decode("ascii")

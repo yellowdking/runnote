@@ -439,8 +439,8 @@ class V301FixesTests(unittest.TestCase):
 
     def test_live_bare_room_code_cross_routing_pair_and_oneshot(self) -> None:
         relay = _MiniSynctoolRelay()
-        tmp_a = tempfile.TemporaryDirectory()
-        tmp_b = tempfile.TemporaryDirectory()
+        tmp_a = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp_b = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         vault_a = VaultManager(tmp_a.name)
         vault_b = VaultManager(tmp_b.name)
         vault_a.init_vault("local")
