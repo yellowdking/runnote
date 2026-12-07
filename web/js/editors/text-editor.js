@@ -1108,7 +1108,7 @@ export function createEditor(container, note, ctx) {
           targetFigure: fig,
           onRectify: (curFmt) => runCropOnFigure(fig, curFmt),
           runFormat: async (fmt) => {
-            if (!ctx.api?.ocr_recognize_data_url) return { ok: false, error: '未配置识别服务' };
+            if (!ctx.api?.ocr_recognize_data_url) return { ok: false, error: '识别失败' };
             const shouldIdx = !indexedOnce || fmt === 'text';
             const res = await ctx.api.ocr_recognize_data_url(warpedUrl, note.id, shouldIdx, fmt);
             if (res?.ok && shouldIdx) indexedOnce = true;
@@ -1172,7 +1172,7 @@ export function createEditor(container, note, ctx) {
         if (imgSrc && ctx.api?.ocr_recognize_data_url) {
           return await ctx.api.ocr_recognize_data_url(imgSrc, note.id, fmt === 'text', fmt);
         }
-        return { ok: false, error: '未配置识别服务' };
+        return { ok: false, error: '识别失败' };
       },
     });
   }
@@ -2312,7 +2312,7 @@ export function createEditor(container, note, ctx) {
         }),
       runFormat: async (fmt) => {
         if (!ctx.api?.ocr_recognize_data_url) {
-          return { ok: false, error: '未配置识别服务' };
+          return { ok: false, error: '识别失败' };
         }
         return await ctx.api.ocr_recognize_data_url(activeDataUrl, note.id, true, fmt);
       },
