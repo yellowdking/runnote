@@ -49,7 +49,7 @@ TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
-_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
+_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96}|video://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
@@ -739,6 +739,12 @@ def html_to_markdown(html_text: str) -> str:
     s = re.sub(
         r'<div[^>]*data-doc-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
         r"\n![文档](doc://\1)\n",
+        s,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    s = re.sub(
+        r'<div[^>]*data-video-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
+        r"\n![视频](video://\1)\n",
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
