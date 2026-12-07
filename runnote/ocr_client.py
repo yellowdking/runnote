@@ -1,9 +1,7 @@
-"""Zero-dependency `OHP-v1` built-in anti-abuse HTTP client for OCR Hub (`runnote/ocr_client.py`).
+"""Pure on-device local OCR client and image/PDF helpers for RunNote (`runnote/ocr_client.py`).
 
-Requires ONLY `host` (IP or domain) and `port` (default `18620`) — zero manual API keys.
-Automatically performs the stateless `OHP-v1` handshake (`POST /v1/handshake`), compensates
-clock skew via `server_time`, caches the 10-minute session ticket in RAM, and signs each
-request body with HMAC-SHA256.
+Routes 100% of image OCR, data-URL OCR, and PDF multi-zone OCR directly to the built-in
+on-device engine (`runnote.domains.offline_ai`) with zero remote network calls.
 """
 
 from __future__ import annotations
@@ -11,422 +9,72 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-import hashlib
-import hmac
-import http.client
-import ipaddress
+import io
 import json
+import math
 import re
-import secrets
-import socket
 import struct
-import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import zlib
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
+
+from .qr_codec import verify_cn_relay_passcode
 
 __all__ = [
     "DEFAULT_OCR_PORT",
+    "MAX_OCR_FILE_BYTES",
     "MAX_OCR_UPLOAD_BYTES",
-    "OCR_DEPLOY_CMD",
-    "OHP_PROTOCOL_KEY",
-    "OHP_VERSION",
     "OcrClient",
     "OcrClientError",
-    "ParsedOcrEndpoint",
-    "build_hmac_headers",
     "clear_session_cache",
-    "compute_handshake_proof",
     "decode_data_url",
-    "derive_session_key",
-    "has_builtin_ocr",
-    "is_builtin_ocr_host",
+    "get_ocr_public_config_dict",
     "is_long_screenshot_bytes",
+    "is_pdf_bytes",
     "make_tiny_png",
-    "ocr_capabilities",
+    "migrate_ocr_config_dict",
+    "normalize_ocr_config_for_save",
     "ocr_ping",
     "ocr_recognize_bytes",
     "ocr_recognize_data_url",
     "ocr_recognize_zones_bytes",
     "parse_image_dimensions",
-    "parse_ocr_endpoint",
+    "prepare_image_for_ocr",
+    "recognize_pdf_zones",
     "redact_builtin_ocr",
     "verify_cn_relay_passcode",
-    "get_ocr_public_config_dict",
-    "migrate_ocr_config_dict",
-    "normalize_ocr_config_for_save",
 ]
 
-from .qr_codec import verify_cn_relay_passcode
-
-DEFAULT_OCR_PORT = 18620
+DEFAULT_OCR_PORT = 0
 MAX_OCR_UPLOAD_BYTES = 15 * 1024 * 1024
-_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
-OCR_DEPLOY_CMD = (
-    "# 1. 启动文字识别服务（放行 TCP 18620）\n"
-    "docker run -d --name ocr-hub --restart unless-stopped -p 18620:18620 -v ocr-models:/opt/ocr-hub/models bbplin/ocr-hub:latest\n\n"
-    "# 2. 验证服务状态\n"
-    "curl http://127.0.0.1:18620/health"
-)
-OHP_VERSION = "OHP-v1"
-OHP_PROTOCOL_KEY = b"ocr-hub-protocol-v1:9f4c2e7a1b8d3065e4a9c7d2f1803b56"
-_CLIENT_ID = "runnote/1.2"
-_CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
-_USER_AGENT = "RunNote/2.1"
-_TICKET_REFRESH_MARGIN_S = 60.0
-
-_BUILTIN_OCR_APP_ID = b"com.yellowdking.runnote"
-_BUILTIN_OCR_DOMAIN = b"runnote:builtin-ocr:v1"
-_BUILTIN_OCR_SEALED_HEX = "3ad98c232d070dc6f1166478614fb609d2ddd4"
-
-
-def _unseal_builtin_ocr_endpoint() -> tuple[str, int]:
-    """Unseal the built-in official OCR host and port strictly in memory."""
-    sealed_hex = (_BUILTIN_OCR_SEALED_HEX or "").strip()
-    if not sealed_hex:
-        return "", DEFAULT_OCR_PORT
-    try:
-        raw = bytes.fromhex(sealed_hex)
-        stream = bytearray()
-        ctr = 0
-        while len(stream) < len(raw):
-            stream.extend(
-                hmac.new(_BUILTIN_OCR_APP_ID, _BUILTIN_OCR_DOMAIN + ctr.to_bytes(4, "big"), hashlib.sha256).digest()
-            )
-            ctr += 1
-        unsealed = bytes(a ^ b for a, b in zip(raw, stream[: len(raw)])).decode("utf-8").strip()
-        host, sep, port_str = unsealed.rpartition(":")
-        if not sep or not host:
-            return "", DEFAULT_OCR_PORT
-        return host.strip(), int(port_str)
-    except Exception:
-        return "", DEFAULT_OCR_PORT
-
-
-def has_builtin_ocr() -> bool:
-    """Return True when the built-in official OCR endpoint is available."""
-    return bool((_BUILTIN_OCR_SEALED_HEX or "").strip())
-
-
-def is_builtin_ocr_host(host: str) -> bool:
-    """Return True if `host` matches the sealed built-in official OCR host."""
-    cand = (host or "").strip().lower()
-    if not cand:
-        return False
-    with contextlib.suppress(ValueError):
-        cand = parse_ocr_endpoint(cand, DEFAULT_OCR_PORT).host.lower()
-    b_host, _ = _unseal_builtin_ocr_endpoint()
-    return bool(b_host and cand == b_host.lower())
-
-
-def redact_builtin_ocr(text: str) -> str:
-    """Strip any accidental built-in official OCR host/URL from diagnostic strings."""
-    out = str(text or "")
-    if not out:
-        return ""
-    b_host, b_port = _unseal_builtin_ocr_endpoint()
-    if not b_host:
-        return out
-    for token in (
-        f"https://{b_host}:{b_port}",
-        f"http://{b_host}:{b_port}",
-        f"https://{b_host}",
-        f"http://{b_host}",
-        f"{b_host}:{b_port}",
-        b_host,
-    ):
-        out = out.replace(token, "[已隐藏]")
-    return out
-
-_KNOWN_ENDPOINT_SUFFIXES: tuple[str, ...] = (
-    "/v1/ocr/batch",
-    "/v1/ocr",
-    "/v1/chat/completions",
-    "/v1/handshake",
-    "/v1/models",
-    "/v1/health",
-    "/healthz",
-    "/health",
-    "/v1",
-)
-
-_HOST_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MAX_OCR_FILE_BYTES = MAX_OCR_UPLOAD_BYTES
 
 
 class OcrClientError(RuntimeError):
-    """Raised when an OCR Hub HTTP call fails."""
+    """Raised when an OCR operation fails."""
 
-    def __init__(self, message: str, status_code: int = 0, *, oversized_response: bool = False) -> None:
+    def __init__(self, message: str, status_code: int = 0, *, code: str = "OCR_ERROR") -> None:
         super().__init__(message)
         self.status_code = status_code
-        self.oversized_response = oversized_response
+        self.code = code
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject HTTP 3xx redirects so signed headers and tickets are never leaked."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        return None
+def clear_session_cache() -> None:
+    """Compatibility no-op (no remote OCR session tickets exist in v4.4+)."""
 
 
-class ParsedOcrEndpoint(NamedTuple):
-    """Normalized OCR service connection target (`host`, `port`, `scheme`, `base_url`)."""
-
-    host: str
-    port: int
-    scheme: str
-    base_url: str
+def redact_builtin_ocr(text: str) -> str:
+    """Compatibility pass-through (no built-in remote OCR endpoint exists in v4.4+)."""
+    return str(text or "")
 
 
-@dataclass(slots=True)
-class _TicketState:
-    ticket: str
-    session_key: str
-    expires_at_mono: float
-    expires_at_wall: float
-    refresh_margin_s: float
-    clock_offset_s: float
-
-
-_CachedSession = _TicketState
-_SESSION_LOCK = threading.Lock()
-_SESSION_CACHE: dict[str, _TicketState] = {}
-_CLIENT_CACHE: dict[str, OcrClient] = {}
-
-
-def _parse_port_value(port: int | str | None, default: int = DEFAULT_OCR_PORT) -> int:
-    if port is None:
-        return default
-    if isinstance(port, bool):
-        raise ValueError("服务地址无效")
-    if isinstance(port, int):
-        if port == 0:
-            return default
-        if 1 <= port <= 65535:
-            return port
-        raise ValueError("服务地址无效")
-    raw = str(port).strip()
-    if not raw or raw == "0":
-        return default
-    try:
-        val = int(raw, 10)
-    except ValueError as exc:
-        raise ValueError("服务地址无效") from exc
-    if not (1 <= val <= 65535):
-        raise ValueError("服务地址无效")
-    return val
-
-
-def _validate_hostname(host: str) -> str:
-    clean = host.strip()
-    if not clean or any(ch.isspace() for ch in clean):
-        raise ValueError("服务地址无效")
-    try:
-        ip = ipaddress.ip_address(clean)
-        return str(ip)
-    except ValueError:
-        pass
-    if len(clean) > 253 or not _HOST_SAFE_RE.match(clean) or clean.startswith(".") or ".." in clean:
-        raise ValueError("服务地址无效")
-    return clean.lower()
-
-
-def parse_ocr_endpoint(
-    host_or_url: str,
-    port: int | str | None = DEFAULT_OCR_PORT,
-) -> ParsedOcrEndpoint:
-    """Normalize `(host, port)` or a pasted `ip:port` / `http(s)://ip:port/v1/ocr` string.
-
-    Returns `ParsedOcrEndpoint(host="", port=..., scheme="http", base_url="")` when blank.
-    Raises `ValueError("服务地址无效")` if non-empty input is malformed.
-    """
-    fallback_port = _parse_port_value(port, DEFAULT_OCR_PORT)
-    raw = (host_or_url or "").strip()
-    if not raw:
-        return ParsedOcrEndpoint(host="", port=fallback_port, scheme="http", base_url="")
-
-    has_explicit_scheme = "://" in raw
-    lower = raw.lower()
-    was_ocrhub_http = False
-    if lower.startswith("ocrhub://"):
-        raw = "http://" + raw[len("ocrhub://") :]
-        has_explicit_scheme = True
-        was_ocrhub_http = True
-    elif lower.startswith("ocrhubs://"):
-        raw = "https://" + raw[len("ocrhubs://") :]
-        has_explicit_scheme = True
-    elif not has_explicit_scheme:
-        # Handle bare IPv6 address without brackets (e.g., "::1" or "2001:db8::1")
-        try:
-            ip6 = ipaddress.IPv6Address(raw)
-            raw = f"http://[{ip6}]"
-        except ValueError:
-            raw = f"http://{raw}"
-
-    split = urllib.parse.urlsplit(raw)
-    scheme = split.scheme.lower()
-    if scheme not in ("http", "https") or not split.netloc or not split.hostname:
-        raise ValueError("服务地址无效")
-
-    try:
-        url_port = split.port
-    except ValueError as exc:
-        raise ValueError("服务地址无效") from exc
-
-    clean_host = _validate_hostname(split.hostname)
-    port_unspecified = port is None or port == 0 or str(port).strip() in ("", "0")
-
-    if url_port is not None:
-        if not (1 <= url_port <= 65535):
-            raise ValueError("服务地址无效")
-        eff_port = url_port
-    elif has_explicit_scheme and port_unspecified and not was_ocrhub_http:
-        eff_port = 443 if scheme == "https" else 80
-    else:
-        eff_port = fallback_port
-
-    path = re.sub(r"/+", "/", split.path or "").rstrip("/")
-    path_lower = path.lower()
-    for suffix in _KNOWN_ENDPOINT_SUFFIXES:
-        if path_lower.endswith(suffix):
-            path = path[: len(path) - len(suffix)].rstrip("/")
-            break
-
-    netloc_host = f"[{clean_host}]" if ":" in clean_host else clean_host
-    if (scheme == "http" and eff_port == 80 and has_explicit_scheme and url_port is None) or (
-        scheme == "https" and eff_port == 443 and url_port is None
-    ):
-        netloc = netloc_host
-    else:
-        netloc = f"{netloc_host}:{eff_port}"
-
-    base_url = urllib.parse.urlunsplit((scheme, netloc, path, "", "")).rstrip("/")
-    return ParsedOcrEndpoint(host=clean_host, port=eff_port, scheme=scheme, base_url=base_url)
-
-
-def compute_handshake_proof(ts: int | str, client_nonce: str, client_name: str = _CLIENT_ID) -> str:
-    """Compute Stage-1 `OHP-v1` client proof header (`X-OCR-Proof`)."""
-    msg = f"{OHP_VERSION}|handshake|{int(ts)}|{client_nonce}|{client_name}"
-    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def derive_session_key(client_nonce: str, server_nonce: str) -> str:
-    """Derive Stage-2 `OHP-v1` session HMAC key from `(client_nonce, server_nonce)`."""
-    msg = f"{OHP_VERSION}|session|{client_nonce}|{server_nonce}"
-    return hmac.new(OHP_PROTOCOL_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def _normalize_clean_path(path_with_query: str) -> str:
-    clean_path = (path_with_query or "/").split("#", 1)[0].strip() or "/"
-    if not clean_path.startswith("/"):
-        clean_path = f"/{clean_path}"
-    if "?" in clean_path:
-        path_part, query_part = clean_path.split("?", 1)
-        clean_path = f"{path_part}?{query_part}" if query_part else (path_part or "/")
-    return clean_path.replace(" ", "%20")
-
-
-def _format_roi_param(roi: str | Sequence[int] | None) -> str | None:
-    if roi is None:
-        return None
-    if isinstance(roi, bool) or isinstance(roi, (bytes, bytearray)):
-        raise ValueError("roi 参数无效")
-    if isinstance(roi, Sequence) and not isinstance(roi, str):
-        if len(roi) != 4 or any(isinstance(v, bool) for v in roi):
-            raise ValueError("roi 参数无效")
-        return ",".join(str(int(v)) for v in roi)
-    text = str(roi).strip()
-    if not text:
-        return None
-    if text.lower() in ("true", "false"):
-        raise ValueError("roi 参数无效")
-    if text.startswith("["):
-        try:
-            parsed = json.loads(text)
-        except (ValueError, TypeError) as exc:
-            raise ValueError("roi 参数无效") from exc
-        if not isinstance(parsed, list) or len(parsed) != 4 or any(isinstance(v, bool) for v in parsed):
-            raise ValueError("roi 参数无效")
-        return ",".join(str(int(v)) for v in parsed)
-    parts = [p.strip() for p in text.split(",")]
-    if len(parts) != 4:
-        raise ValueError("roi 参数无效")
-    return ",".join(str(int(p)) for p in parts)
-
-
-def _format_zone_param(val: str | Sequence[float] | None) -> str | None:
-    if val is None:
-        return None
-    if isinstance(val, bool) or isinstance(val, (bytes, bytearray)):
-        raise ValueError("zone 参数无效")
-    if isinstance(val, Sequence) and not isinstance(val, str):
-        if any(isinstance(v, bool) for v in val):
-            raise ValueError("zone 参数无效")
-        return "_".join(str(v) for v in val)
-    text = str(val).strip()
-    if not text:
-        return None
-    if text.lower() in ("true", "false"):
-        raise ValueError("zone 参数无效")
-    if text.startswith("["):
-        parsed: Any = None
-        with contextlib.suppress(json.JSONDecodeError, TypeError):
-            parsed = json.loads(text)
-        if isinstance(parsed, list):
-            if any(isinstance(v, bool) for v in parsed):
-                raise ValueError("zone 参数无效")
-            return "_".join(str(v) for v in parsed)
-        text = text.strip("[]")
-    return re.sub(r"[\s,]+", "_", text).strip("_")
-
-
-def build_hmac_headers(
-    session_or_api_key: str,
-    method: str,
-    path_with_query: str,
-    body: bytes,
-    *,
-    ticket: str = "",
-    timestamp: int | str | None = None,
-    nonce: str | None = None,
-) -> dict[str, str]:
-    """Build body-bound HMAC-SHA256 headers (with optional `X-OCR-Ticket` for `OHP-v1`)."""
-    clean_key = (session_or_api_key or "").strip()
-    if not clean_key:
-        return {}
-
-    ts = str(int(time.time())) if timestamp is None else str(timestamp).strip()
-    nc = secrets.token_hex(12) if nonce is None else str(nonce).strip()
-    norm_path = _normalize_clean_path(path_with_query)
-    body_hash = hashlib.sha256(body).hexdigest()
-    payload = f"{ts}\n{nc}\n{method.upper()}\n{norm_path}\n{body_hash}"
-    sig = hmac.new(
-        clean_key.encode("utf-8"),
-        payload.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    headers = {
-        "X-OCR-Timestamp": ts,
-        "X-OCR-Nonce": nc,
-        "X-OCR-Signature": sig,
-    }
-    if ticket:
-        headers["X-OCR-Ticket"] = ticket
-    return headers
+def is_pdf_bytes(data: Any) -> bool:
+    """Return True when `data` begins with a PDF `%PDF-` header."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return False
+    raw = bytes(data[:1024])
+    return raw.startswith(b"%PDF-")
 
 
 def make_tiny_png(width: int = 8, height: int = 8) -> bytes:
@@ -592,1090 +240,354 @@ def decode_data_url(data_url: str) -> tuple[bytes, str]:
     return decoded, mime
 
 
-def _is_local_or_private_host(hostname: str | None) -> bool:
-    if not hostname:
-        return False
-    lower = hostname.strip().lower()
-    if lower in ("localhost", "localhost.localdomain"):
-        return True
-    try:
-        ip = ipaddress.ip_address(lower)
-        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
-    except ValueError:
-        return False
-
-
-def _open_url(req: urllib.request.Request, timeout: float):
-    split = urllib.parse.urlsplit(req.full_url)
-    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-    if _is_local_or_private_host(split.hostname):
-        handlers.append(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
-
-
-def _map_http_error(code: int) -> dict[str, Any]:
-    if code == 401:
-        return {"ok": False, "error": "服务校验失败", "code": "AUTH_FAILED"}
-    if code == 403:
-        return {"ok": False, "error": "访问被拒绝", "code": "FORBIDDEN"}
-    if code == 404:
-        return {"ok": False, "error": "识别接口不存在", "code": "NOT_FOUND"}
-    if code == 413:
-        return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
-    if code == 429:
-        return {"ok": False, "error": "请求过于频繁", "code": "RATE_LIMITED"}
-    if code in (400, 415, 422):
-        return {"ok": False, "error": "图片格式不支持", "code": "BAD_REQUEST"}
-    if code >= 500:
-        return {"ok": False, "error": "识别服务异常", "code": "SERVER_ERROR"}
-    return {"ok": False, "error": "识别请求失败", "code": "HTTP_ERROR"}
-
-
-def _map_network_error(exc: BaseException) -> dict[str, Any]:
-    if isinstance(exc, (TimeoutError, socket.timeout)):
-        return {"ok": False, "error": "连接超时", "code": "TIMEOUT"}
-    if isinstance(exc, urllib.error.URLError) and isinstance(
-        getattr(exc, "reason", None), (TimeoutError, socket.timeout)
-    ):
-        return {"ok": False, "error": "连接超时", "code": "TIMEOUT"}
-    return {"ok": False, "error": "无法连接识别服务", "code": "CONNECTION_ERROR"}
-
-
-def _map_client_error(exc: OcrClientError) -> dict[str, Any]:
-    if exc.oversized_response:
-        return {"ok": False, "error": "响应体积超出上限", "code": "PAYLOAD_TOO_LARGE"}
-    if exc.status_code > 0:
-        return _map_http_error(exc.status_code)
-    if exc.__cause__ is not None:
-        return _map_network_error(exc.__cause__)
-    return {"ok": False, "error": "无法连接识别服务", "code": "CONNECTION_ERROR"}
-
-
-def _extract_server_time(raw_err: bytes, headers: Any) -> float | None:
-    if raw_err:
-        with contextlib.suppress(ValueError, UnicodeDecodeError):
-            err_obj = json.loads(raw_err.decode("utf-8"))
-            if isinstance(err_obj, dict):
-                st_val = err_obj.get("server_time")
-                if isinstance(st_val, (int, float)) and not isinstance(st_val, bool):
-                    return float(st_val)
-    srv_hdr = headers.get("X-OCR-Server-Time") if headers else None
-    if srv_hdr:
-        with contextlib.suppress(ValueError, TypeError):
-            return float(str(srv_hdr).strip())
-    return None
-
-
-class OcrClient:
-    """Thread-safe zero-key `OHP-v1` client aligned with `ocr-hub v0.7.0` hardening."""
-
-    def __init__(
-        self,
-        host: str = "127.0.0.1",
-        port: int | str | None = None,
-        *,
-        scheme: str = "http",
-        api_key: str = "",
-        timeout: float = 30.0,
-        client_name: str = _CLIENT_ID,
-    ) -> None:
-        clean_name = (client_name or "").strip()
-        if not _CLIENT_NAME_RE.match(clean_name):
-            raise ValueError("client_name 格式无效")
-        raw_target = (host or "").strip()
-        if not raw_target:
-            raise ValueError("缺少服务地址")
-        if "://" not in raw_target and scheme.lower() == "https":
+def _parse_roi_tuple(roi: str | Sequence[int] | None) -> tuple[int, int, int, int] | None:
+    if roi is None:
+        return None
+    if isinstance(roi, bool) or isinstance(roi, (bytes, bytearray)):
+        raise ValueError("roi 参数无效")
+    if isinstance(roi, Sequence) and not isinstance(roi, str):
+        if len(roi) != 4 or any(isinstance(v, bool) for v in roi):
+            raise ValueError("roi 参数无效")
+        vals = tuple(int(v) for v in roi)
+    else:
+        text = str(roi).strip()
+        if not text:
+            return None
+        if text.lower() in ("true", "false"):
+            raise ValueError("roi 参数无效")
+        if text.startswith("["):
             try:
-                ip6 = ipaddress.IPv6Address(raw_target)
-                raw_target = f"https://[{ip6}]"
-            except ValueError:
-                raw_target = f"https://{raw_target}"
-        ep = parse_ocr_endpoint(raw_target, port)
-        if not ep.base_url:
-            raise ValueError("服务地址无效")
-        self.scheme = ep.scheme
-        self.host = ep.host
-        self.port = ep.port
-        self.base_url = ep.base_url
-        self.api_key = api_key.strip()
-        self.timeout = max(1.0, float(timeout))
-        self.client_name = clean_name
-        self._lock = threading.Lock()
-        self._handshake_lock = threading.Lock()
-        self._ticket_state: _TicketState | None = None
-        self._clock_offset_s: float = 0.0
-
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if _is_local_or_private_host(self.host):
-            handlers.append(urllib.request.ProxyHandler({}))
-        self._opener = urllib.request.build_opener(*handlers)
-
-    def _open(self, req: urllib.request.Request, timeout: float):
-        return self._opener.open(req, timeout=timeout)
-
-    @staticmethod
-    def _is_ticket_fresh(st: _TicketState | None, failed_ticket: str | None = None) -> bool:
-        if st is None:
-            return False
-        if failed_ticket is not None and st.ticket == failed_ticket:
-            return False
-        now_m = time.monotonic()
-        now_w = time.time() + st.clock_offset_s
-        return (st.expires_at_mono - now_m) > st.refresh_margin_s and (st.expires_at_wall - now_w) > st.refresh_margin_s
-
-    @staticmethod
-    def _parse_detail(raw: bytes) -> str:
-        with contextlib.suppress(ValueError, UnicodeDecodeError):
-            obj = json.loads(raw.decode("utf-8"))
-            if isinstance(obj, dict) and obj.get("detail") is not None:
-                detail = obj["detail"]
-                if isinstance(detail, list):
-                    parts: list[str] = []
-                    for item in detail:
-                        if isinstance(item, dict):
-                            msg = str(item.get("msg") or "").strip()
-                            loc = ".".join(str(p) for p in item.get("loc", ()) if p is not None)
-                            if loc and msg:
-                                parts.append(f"{loc}: {msg}")
-                            elif msg:
-                                parts.append(msg)
-                            else:
-                                parts.append(json.dumps(item, ensure_ascii=False))
-                        else:
-                            parts.append(str(item))
-                    return "; ".join(p for p in parts if p)
-                return str(detail)
-        return ""
-
-    def _do_handshake(
-        self,
-        *,
-        timeout: float | None = None,
-        _clock_offset: float | None = None,
-        _allow_skew_retry: bool = True,
-    ) -> tuple[dict[str, Any], _TicketState]:
-        eff_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
-        if _clock_offset is None:
-            with self._lock:
-                eff_offset = self._clock_offset_s
+                parsed = json.loads(text)
+            except (ValueError, TypeError) as exc:
+                raise ValueError("roi 参数无效") from exc
+            if not isinstance(parsed, list) or len(parsed) != 4 or any(isinstance(v, bool) for v in parsed):
+                raise ValueError("roi 参数无效")
+            vals = tuple(int(v) for v in parsed)
         else:
-            eff_offset = float(_clock_offset)
-
-        url = f"{self.base_url}/v1/handshake"
-        client_nonce = secrets.token_hex(16)
-        ts = int(time.time() + eff_offset)
-        proof = compute_handshake_proof(ts, client_nonce, self.client_name)
-        body = json.dumps(
-            {"client_nonce": client_nonce, "ts": ts, "client": self.client_name},
-            separators=(",", ":"),
-        ).encode("utf-8")
-
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "User-Agent": _USER_AGENT,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "X-OCR-Proof": proof,
-            },
-            method="POST",
-        )
-
-        try:
-            with self._open(req, timeout=eff_timeout) as resp:
-                raw_resp = resp.read(_MAX_RESPONSE_BYTES + 1)
-                if len(raw_resp) > _MAX_RESPONSE_BYTES:
-                    raise OcrClientError("响应体积超出上限", status_code=resp.status, oversized_response=True)
-                try:
-                    data = json.loads(raw_resp.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise OcrClientError("响应格式无效", status_code=resp.status) from exc
-        except urllib.error.HTTPError as exc:
-            code = exc.code
-            raw_err = b""
-            try:
-                raw_err = exc.read(8192)
-            finally:
-                with contextlib.suppress(Exception):
-                    exc.close()
-
-            if code == 409 and _allow_skew_retry:
-                srv_time = _extract_server_time(raw_err, exc.headers)
-                if srv_time is not None:
-                    new_offset = srv_time - time.time()
-                    with self._lock:
-                        self._clock_offset_s = new_offset
-                    return self._do_handshake(
-                        timeout=eff_timeout,
-                        _clock_offset=new_offset,
-                        _allow_skew_retry=False,
-                    )
-            detail = self._parse_detail(raw_err) or f"HTTP {code}"
-            raise OcrClientError(redact_builtin_ocr(detail), status_code=code) from None
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError) as exc:
-            raise OcrClientError(redact_builtin_ocr(f"连接失败: {exc}")) from exc
-
-        if not isinstance(data, dict):
-            raise OcrClientError("无效握手响应", status_code=401)
-        ticket = str(data.get("ticket") or "").strip()
-        server_nonce = str(data.get("server_nonce") or "").strip()
-        expires_in = max(10.0, float(data.get("expires_in") or 600.0))
-        srv_time_val = data.get("server_time")
-        if not ticket or not server_nonce:
-            raise OcrClientError("无效握手响应", status_code=401)
-
-        has_srv_time = isinstance(srv_time_val, (int, float)) and not isinstance(srv_time_val, bool)
-        offset = float(srv_time_val) - time.time() if has_srv_time else eff_offset
-        srv_wall = float(srv_time_val) if has_srv_time else (time.time() + offset)
-        margin = min(_TICKET_REFRESH_MARGIN_S, max(5.0, expires_in * 0.2))
-        state = _TicketState(
-            ticket=ticket,
-            session_key=derive_session_key(client_nonce, server_nonce),
-            expires_at_mono=time.monotonic() + expires_in,
-            expires_at_wall=srv_wall + expires_in,
-            refresh_margin_s=margin,
-            clock_offset_s=offset,
-        )
-        with self._lock:
-            self._ticket_state = state
-            self._clock_offset_s = offset
-        with _SESSION_LOCK:
-            _SESSION_CACHE[self.base_url] = state
-        return data, state
-
-    def handshake(self, *, timeout: float | None = None, _clock_offset: float | None = None) -> dict[str, Any]:
-        """Execute Stage-1 `POST /v1/handshake` and cache the session ticket."""
-        data, _ = self._do_handshake(timeout=timeout, _clock_offset=_clock_offset)
-        return data
-
-    def _ensure_ticket(
-        self,
-        failed_ticket: str | None = None,
-        *,
-        force: bool = False,
-        timeout: float | None = None,
-    ) -> _TicketState:
-        if not force:
-            with self._lock:
-                st = self._ticket_state
-                if self._is_ticket_fresh(st, failed_ticket=failed_ticket):
-                    return st  # type: ignore[return-value]
-        with self._handshake_lock:
-            if not force:
-                with self._lock:
-                    st = self._ticket_state
-                    if self._is_ticket_fresh(st, failed_ticket=failed_ticket):
-                        return st  # type: ignore[return-value]
-            _, state = self._do_handshake(timeout=timeout)
-            return state
-
-    def _get_ticket(self, *, force: bool = False, timeout: float | None = None) -> _TicketState:
-        return self._ensure_ticket(force=force, timeout=timeout)
-
-    def request_raw(
-        self,
-        method: str,
-        path_with_query: str,
-        *,
-        body: bytes = b"",
-        headers: dict[str, str] | None = None,
-        timeout: float | None = None,
-        force_handshake: bool = False,
-    ) -> tuple[int, str, bytes]:
-        """Execute an authenticated HTTP call against OCR Hub, returning `(status, content_type, body)`."""
-        eff_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
-        clean_path = _normalize_clean_path(path_with_query)
-        eff_method = method.upper()
-        eff_body = b"" if eff_method in ("GET", "HEAD") else body
-        url = f"{self.base_url}{clean_path}"
-
-        used_ticket: str | None = None
-        pending_failed_ticket: str | None = None
-        need_force = force_handshake
-        refreshed_401 = False
-        retried_429 = False
-
-        for _ in range(3):
-            req_headers: dict[str, str] = {"User-Agent": _USER_AGENT}
-            if headers:
-                req_headers.update(headers)
-
-            if self.api_key:
-                with self._lock:
-                    offset = self._clock_offset_s
-                ts = int(time.time() + offset)
-                req_headers.update(
-                    build_hmac_headers(
-                        self.api_key,
-                        eff_method,
-                        clean_path,
-                        eff_body,
-                        timestamp=ts,
-                    )
-                )
-            else:
-                st = self._ensure_ticket(
-                    failed_ticket=pending_failed_ticket,
-                    force=need_force,
-                    timeout=min(eff_timeout, 8.0),
-                )
-                pending_failed_ticket = None
-                need_force = False
-                used_ticket = st.ticket
-                ts = int(time.time() + st.clock_offset_s)
-                req_headers.update(
-                    build_hmac_headers(
-                        st.session_key,
-                        eff_method,
-                        clean_path,
-                        eff_body,
-                        ticket=st.ticket,
-                        timestamp=ts,
-                    )
-                )
-
-            data_arg = eff_body if eff_method not in ("GET", "HEAD") else None
-            req = urllib.request.Request(url, data=data_arg, headers=req_headers, method=eff_method)
-            try:
-                with self._open(req, timeout=eff_timeout) as resp:
-                    resp_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
-                    if len(resp_bytes) > _MAX_RESPONSE_BYTES:
-                        raise OcrClientError("响应体积超出上限", status_code=resp.status, oversized_response=True)
-                    return resp.status, (resp.headers.get("Content-Type") or ""), resp_bytes
-            except urllib.error.HTTPError as exc:
-                code = exc.code
-                ra_raw = exc.headers.get("Retry-After") if exc.headers else None
-                raw_err = b""
-                try:
-                    raw_err = exc.read(16384)
-                finally:
-                    with contextlib.suppress(Exception):
-                        exc.close()
-
-                if code == 401 and not refreshed_401:
-                    refreshed_401 = True
-                    srv_time = _extract_server_time(raw_err, exc.headers)
-                    if not self.api_key:
-                        if srv_time is not None:
-                            new_offset = srv_time - time.time()
-                            with self._lock:
-                                self._clock_offset_s = new_offset
-                        pending_failed_ticket = used_ticket
-                        continue
-                    if srv_time is not None:
-                        new_offset = srv_time - time.time()
-                        with self._lock:
-                            self._clock_offset_s = new_offset
-                        continue
-                    with contextlib.suppress(OcrClientError):
-                        self._do_handshake(timeout=min(eff_timeout, 8.0))
-                        continue
-
-                if code == 429 and not retried_429:
-                    retried_429 = True
-                    delay = 1.5
-                    if ra_raw is not None:
-                        with contextlib.suppress(ValueError, TypeError):
-                            parsed_ra = float(str(ra_raw).strip())
-                            if 0.0 < parsed_ra <= 5.0:
-                                delay = parsed_ra
-                    time.sleep(delay)
-                    continue
-
-                detail = self._parse_detail(raw_err) or f"HTTP {code}"
-                raise OcrClientError(redact_builtin_ocr(detail), status_code=code) from None
-            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError) as exc:
-                raise OcrClientError(redact_builtin_ocr(f"连接失败: {exc}")) from exc
-
-        raise OcrClientError("未授权", status_code=401)
-
-    def ping(self, *, timeout: float = 8.0) -> dict[str, Any]:
-        """Perform a fresh handshake + signed `/v1/models` check."""
-        t0 = time.perf_counter()
-        _, _, resp_bytes = self.request_raw(
-            "GET",
-            "/v1/models",
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-            force_handshake=True,
-        )
-        ms = max(1, round((time.perf_counter() - t0) * 1000))
-        caps: list[str] = []
-        with contextlib.suppress(ValueError, UnicodeDecodeError):
-            obj = json.loads(resp_bytes.decode("utf-8"))
-            if isinstance(obj, dict) and isinstance(obj.get("capabilities"), list):
-                caps = [str(c) for c in obj["capabilities"]]
-        return {"ok": True, "latency_ms": ms, "capabilities": caps}
-
-    def capabilities(self, *, timeout: float | None = None) -> list[str]:
-        """Fetch advertised server capability tokens from `GET /v1/models`."""
-        status, _, resp_bytes = self.request_raw(
-            "GET",
-            "/v1/models",
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-        )
-        try:
-            obj = json.loads(resp_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise OcrClientError("响应格式无效", status_code=status) from exc
-        if isinstance(obj, dict) and isinstance(obj.get("capabilities"), list):
-            return [str(c) for c in obj["capabilities"]]
-        return []
-
-    def recognize_bytes(
-        self,
-        data: bytes,
-        *,
-        mime: str = "application/octet-stream",
-        fmt: str = "json",
-        model: str | None = None,
-        roi: str | Sequence[int] | None = None,
-        sort: bool | None = None,
-        preprocess: bool | None = None,
-        min_score: float | None = None,
-        include_markdown: bool = False,
-        pages: str | None = None,
-        page_map: str | None = None,
-        z_main: str | Sequence[float] | None = None,
-        z_header: str | Sequence[float] | None = None,
-        z_footer: str | Sequence[float] | None = None,
-        mirror: bool = False,
-        timeout: float | None = None,
-    ) -> dict[str, Any] | str:
-        """Recognize image or PDF bytes via `POST /v1/ocr`."""
-        params: dict[str, str] = {}
-        if fmt:
-            params["format"] = fmt
-        if include_markdown:
-            params["include_markdown"] = "1"
-        if model:
-            params["model"] = model
-        roi_val = _format_roi_param(roi)
-        if roi_val:
-            params["roi"] = roi_val
-        if sort is not None:
-            params["sort"] = "true" if sort else "false"
-        if preprocess is not None:
-            params["preprocess"] = "true" if preprocess else "false"
-        if min_score is not None:
-            params["min_score"] = str(float(min_score))
-        if pages:
-            params["pages"] = pages.replace(",", "_")
-        if page_map:
-            params["page_map"] = page_map.replace(",", "_")
-        zm_val = _format_zone_param(z_main)
-        if zm_val:
-            params["z_main"] = zm_val
-        zh_val = _format_zone_param(z_header)
-        if zh_val:
-            params["z_header"] = zh_val
-        zf_val = _format_zone_param(z_footer)
-        if zf_val:
-            params["z_footer"] = zf_val
-        if mirror:
-            params["mirror"] = "1"
-        qs = urllib.parse.urlencode(params)
-        path = f"/v1/ocr?{qs}" if qs else "/v1/ocr"
-        accept = "application/json" if fmt == "json" else "text/plain"
-        status, ct, resp_bytes = self.request_raw(
-            "POST",
-            path,
-            body=data,
-            headers={"Content-Type": mime, "Accept": accept},
-            timeout=timeout,
-        )
-        try:
-            text_body = resp_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise OcrClientError("响应编码无效", status_code=status) from exc
-        if fmt == "json" or "application/json" in ct.lower():
-            try:
-                return json.loads(text_body)
-            except json.JSONDecodeError as exc:
-                raise OcrClientError("响应格式无效", status_code=status) from exc
-        return text_body
-
-    def recognize_file(
-        self,
-        path: str | Path,
-        *,
-        fmt: str = "text",
-        model: str | None = None,
-        roi: str | Sequence[int] | None = None,
-        sort: bool | None = None,
-        preprocess: bool | None = None,
-        min_score: float | None = None,
-        include_markdown: bool = False,
-        pages: str | None = None,
-        page_map: str | None = None,
-        z_main: str | Sequence[float] | None = None,
-        z_header: str | Sequence[float] | None = None,
-        z_footer: str | Sequence[float] | None = None,
-        mirror: bool = False,
-        timeout: float | None = None,
-    ) -> str | dict[str, Any]:
-        """Read a local image/PDF file and recognize text."""
-        file_path = Path(path)
-        data = file_path.read_bytes()
-        mime = "application/pdf" if b"%PDF-" in data[:1024] else "application/octet-stream"
-        return self.recognize_bytes(
-            data,
-            mime=mime,
-            fmt=fmt,
-            model=model,
-            roi=roi,
-            sort=sort,
-            preprocess=preprocess,
-            min_score=min_score,
-            include_markdown=include_markdown,
-            pages=pages,
-            page_map=page_map,
-            z_main=z_main,
-            z_header=z_header,
-            z_footer=z_footer,
-            mirror=mirror,
-            timeout=timeout,
-        )
+            parts = [p.strip() for p in text.split(",")]
+            if len(parts) != 4:
+                raise ValueError("roi 参数无效")
+            vals = tuple(int(p) for p in parts)
+    x, y, w, h = vals
+    if w <= 0 or h <= 0 or x < 0 or y < 0:
+        raise ValueError("roi 参数无效")
+    return x, y, w, h
 
 
-_CAPS_CACHE: dict[str, tuple[float, set[str]]] = {}
-_CAPABILITIES_CACHE = _CAPS_CACHE
+def _sniff_mime(raw: bytes, fallback: str = "image/png") -> str:
+    if is_pdf_bytes(raw):
+        return "application/pdf"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:2] == b"\xff\xd8":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:2] == b"BM":
+        return "image/bmp"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    clean = (fallback or "").strip().lower()
+    return clean or "image/png"
 
 
-def clear_session_cache() -> None:
-    """Clear cached `OHP-v1` tickets, pooled clients, and capabilities."""
-    with _SESSION_LOCK:
-        _SESSION_CACHE.clear()
-        _CLIENT_CACHE.clear()
-        _CAPS_CACHE.clear()
-
-
-def _get_pooled_client(base_url: str) -> OcrClient:
-    with _SESSION_LOCK:
-        cli = _CLIENT_CACHE.get(base_url)
-        if cli is None:
-            cli = OcrClient(base_url, port=None, client_name=_CLIENT_ID)
-            _CLIENT_CACHE[base_url] = cli
-        return cli
-
-
-def _execute_ohp_request(
-    base_url: str,
-    path_with_query: str,
+def prepare_image_for_ocr(
+    image_bytes: bytes,
+    mime: str = "image/png",
     *,
-    method: str,
-    body: bytes = b"",
-    headers: dict[str, str] | None = None,
-    timeout: float = 15.0,
-    force_handshake: bool = False,
+    roi: str | Sequence[int] | None = None,
 ) -> tuple[bytes, str]:
-    """Send an `OHP-v1` authenticated HTTP request using the pooled `v0.7.0`-hardened `OcrClient`."""
-    cli = _get_pooled_client(base_url)
-    _, resp_ct, resp_bytes = cli.request_raw(
-        method,
-        path_with_query,
-        body=body,
-        headers=headers,
-        timeout=timeout,
-        force_handshake=force_handshake,
-    )
-    return resp_bytes, resp_ct.lower()
+    """Validate size/header and optionally crop pixel `roi=(x, y, w, h)` locally before OCR."""
+    if not isinstance(image_bytes, (bytes, bytearray, memoryview)) or len(image_bytes) == 0:
+        raise ValueError("图片数据无效")
+    raw = bytes(image_bytes)
+    if len(raw) > MAX_OCR_UPLOAD_BYTES:
+        raise ValueError("文件体积过大")
+    eff_mime = _sniff_mime(raw, mime)
+    roi_box = _parse_roi_tuple(roi)
+    if roi_box is None or eff_mime == "application/pdf":
+        return raw, eff_mime
+
+    x, y, w, h = roi_box
+    from PIL import Image, ImageOps  # type: ignore
+
+    with Image.open(io.BytesIO(raw)) as im:
+        im_up = ImageOps.exif_transpose(im)
+        iw, ih = im_up.size
+        x0 = max(0, min(iw - 1, x))
+        y0 = max(0, min(ih - 1, y))
+        x1 = max(x0 + 1, min(iw, x + w))
+        y1 = max(y0 + 1, min(ih, y + h))
+        cropped = im_up.crop((x0, y0, x1, y1)).convert("RGB")
+        buf = io.BytesIO()
+        cropped.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
 
 
-def ocr_ping(
-    host: str = "",
-    port: int | str = DEFAULT_OCR_PORT,
-    timeout: float = 8.0,
-    *,
-    mode: str = "",
-) -> dict[str, Any]:
-    """Test live connectivity using `(host, port)` or `mode='builtin'`.
+def ocr_ping(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    """Probe the local on-device OCR engine."""
+    from .domains.offline_ai import offline_ocr_ping
 
-    Returns `{"ok": True, "latencyMs": int, "statusText": "已连通 118ms"}` or minimalist error.
-    """
-    clean_mode = str(mode or "").strip().lower()
-    raw_host = str(host or "").strip()
-    if clean_mode == "offline" and not raw_host:
-        from .domains.offline_ai import offline_ocr_ping
-
-        return offline_ocr_ping()
-    if clean_mode == "builtin" and not raw_host:
-        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
-    eff_host, eff_port = host, port
-    if clean_mode == "builtin_cn" and not raw_host:
-        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
-
-    try:
-        ep = parse_ocr_endpoint(eff_host, eff_port)
-    except ValueError:
-        return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
-
-    if not ep.base_url:
-        return {"ok": False, "error": "未配置识别服务", "code": "NOT_CONFIGURED"}
-
-    eff_timeout = max(1.0, float(timeout))
-    t0 = time.perf_counter()
-    try:
-        _execute_ohp_request(
-            ep.base_url,
-            "/v1/models",
-            method="GET",
-            body=b"",
-            headers={"Accept": "application/json"},
-            timeout=eff_timeout,
-            force_handshake=True,
-        )
-        ms = max(1, round((time.perf_counter() - t0) * 1000))
-        return {"ok": True, "latencyMs": ms, "statusText": f"已连通 {ms}ms"}
-    except OcrClientError as exc:
-        if exc.status_code == 404:
-            with contextlib.suppress(Exception):
-                req = urllib.request.Request(
-                    f"{ep.base_url}/health",
-                    headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
-                    method="GET",
-                )
-                with _open_url(req, timeout=eff_timeout) as resp:
-                    if 200 <= resp.status < 300:
-                        ms = max(1, round((time.perf_counter() - t0) * 1000))
-                        return {"ok": True, "latencyMs": ms, "statusText": f"已连通 {ms}ms"}
-        return _map_client_error(exc)
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-        return _map_network_error(exc)
-    except Exception:
-        return {"ok": False, "error": "无法连接识别服务", "code": "CONNECTION_ERROR"}
+    return offline_ocr_ping()
 
 
 def ocr_recognize_bytes(
     image_bytes: bytes,
     mime: str = "image/png",
     *,
-    host: str = "",
-    port: int | str = DEFAULT_OCR_PORT,
-    mode: str = "",
     fmt: str = "text",
     roi: str | Sequence[int] | None = None,
-    timeout: float = 90.0,
+    **_kwargs: Any,
 ) -> dict[str, Any]:
-    """Recognize text from image/PDF bytes using `(host, port)` or `mode='builtin'`."""
-    clean_mode = str(mode or "").strip().lower()
-    raw_host = str(host or "").strip()
-    if clean_mode == "offline" and not raw_host:
-        from .domains.offline_ai import offline_ocr_recognize_bytes
-
-        return offline_ocr_recognize_bytes(bytes(image_bytes or b""), mime_type=mime)
-    if clean_mode == "builtin" and not raw_host:
-        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
-    eff_host, eff_port = host, port
-    if clean_mode == "builtin_cn" and not raw_host:
-        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
-
-    try:
-        ep = parse_ocr_endpoint(eff_host, eff_port)
-    except ValueError:
-        return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
-
-    if not ep.base_url:
-        return {"ok": False, "error": "未配置识别服务", "code": "NOT_CONFIGURED"}
-
+    """Recognize text from image or PDF bytes directly via the local on-device OCR engine."""
     if not isinstance(image_bytes, (bytes, bytearray, memoryview)) or len(image_bytes) == 0:
         return {"ok": False, "error": "图片数据无效", "code": "INVALID_IMAGE"}
-
-    raw_body = bytes(image_bytes)
-    if len(raw_body) > MAX_OCR_UPLOAD_BYTES:
+    raw = bytes(image_bytes)
+    if len(raw) > MAX_OCR_UPLOAD_BYTES:
         return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
 
     try:
-        roi_val = _format_roi_param(roi)
-    except ValueError:
+        prepared_bytes, eff_mime = prepare_image_for_ocr(raw, mime=mime, roi=roi)
+    except ValueError as exc:
+        msg = str(exc)
+        if "体积过大" in msg:
+            return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
+        return {"ok": False, "error": "图片格式不支持", "code": "BAD_REQUEST"}
+    except Exception:
         return {"ok": False, "error": "图片格式不支持", "code": "BAD_REQUEST"}
 
     fmt_clean = (fmt or "text").strip().lower()
     if fmt_clean not in ("text", "json", "markdown"):
         fmt_clean = "text"
 
-    q_params: dict[str, str] = {"format": fmt_clean}
-    if roi_val:
-        q_params["roi"] = roi_val
-    path_with_query = f"/v1/ocr?{urllib.parse.urlencode(q_params)}"
-    content_type = (mime or "application/octet-stream").strip() or "application/octet-stream"
-    accept = "application/json" if fmt_clean == "json" else "text/plain"
-    eff_timeout = max(1.0, float(timeout))
+    from .domains.offline_ai import offline_ocr_recognize_bytes
 
-    t0 = time.perf_counter()
-    try:
-        resp_bytes, resp_ct = _execute_ohp_request(
-            ep.base_url,
-            path_with_query,
-            method="POST",
-            body=raw_body,
-            headers={"Content-Type": content_type, "Accept": accept},
-            timeout=eff_timeout,
-        )
-    except OcrClientError as exc:
-        return _map_client_error(exc)
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-        return _map_network_error(exc)
-    except Exception:
-        return {"ok": False, "error": "识别请求失败", "code": "OCR_ERROR"}
-
-    elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
-    decoded_text = resp_bytes.decode("utf-8", errors="replace")
-
-    if "application/json" in resp_ct or fmt_clean == "json":
-        with contextlib.suppress(json.JSONDecodeError):
-            payload = json.loads(decoded_text)
-            if isinstance(payload, dict):
-                text_val = str(payload.get("text") or "").replace("\r\n", "\n").strip()
-                out: dict[str, Any] = {
-                    "ok": True,
-                    "text": text_val,
-                    "elapsedMs": elapsed_ms,
-                }
-                if fmt_clean == "json":
-                    out["lines"] = payload.get("lines", [])
-                    out["meta"] = payload.get("meta", {})
-                return out
-
-    return {
-        "ok": True,
-        "text": decoded_text.replace("\r\n", "\n").strip(),
-        "elapsedMs": elapsed_ms,
-    }
+    res = offline_ocr_recognize_bytes(prepared_bytes, mime_type=eff_mime)
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res if isinstance(res, dict) else {"ok": False, "error": "本地识别失败", "code": "OCR_ERROR"}
+    return {**res, "format": fmt_clean}
 
 
 def ocr_recognize_data_url(
     data_url: str,
     *,
-    host: str = "",
-    port: int | str = DEFAULT_OCR_PORT,
-    mode: str = "",
     fmt: str = "text",
-    timeout: float = 90.0,
+    **_kwargs: Any,
 ) -> dict[str, Any]:
-    """Decode a Base64 data URL and run OCR using `(host, port)` or `mode='builtin'`."""
+    """Decode a Base64 data URL and recognize text locally via `ocr_recognize_bytes`."""
     try:
         img_bytes, mime = decode_data_url(data_url)
     except ValueError:
         return {"ok": False, "error": "图片数据无效", "code": "INVALID_IMAGE"}
-
-    return ocr_recognize_bytes(
-        img_bytes,
-        mime=mime,
-        host=host,
-        port=port,
-        mode=mode,
-        fmt=fmt,
-        timeout=timeout,
-    )
+    return ocr_recognize_bytes(img_bytes, mime=mime, fmt=fmt)
 
 
-_UNRESERVED_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+def _parse_zone_rect(val: Any):
+    from .pdf_tools import NormalizedRect
+
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool) or isinstance(val, (bytes, bytearray)):
+        raise ValueError("zone 参数无效")
+    if isinstance(val, NormalizedRect):
+        return val
+    if isinstance(val, dict):
+        rect = NormalizedRect.from_any(val)
+        if rect is None:
+            raise ValueError("zone 参数无效")
+        return rect
+    if isinstance(val, Sequence) and not isinstance(val, str):
+        if len(val) != 4 or any(isinstance(v, bool) for v in val):
+            raise ValueError("zone 参数无效")
+        rect = NormalizedRect.from_any(tuple(float(v) for v in val))
+        if rect is None:
+            raise ValueError("zone 参数无效")
+        return rect
+
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.lower() in ("true", "false"):
+        raise ValueError("zone 参数无效")
+    if text.startswith("["):
+        parsed: Any = None
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            parsed = json.loads(text)
+        if isinstance(parsed, list):
+            if len(parsed) != 4 or any(isinstance(v, bool) for v in parsed):
+                raise ValueError("zone 参数无效")
+            rect = NormalizedRect.from_any(tuple(float(v) for v in parsed))
+            if rect is None:
+                raise ValueError("zone 参数无效")
+            return rect
+        text = text.strip("[]")
+    parts = [p for p in re.split(r"[\s,_]+", text) if p]
+    if len(parts) != 4:
+        raise ValueError("zone 参数无效")
+    nums = tuple(float(p) for p in parts)
+    if not all(math.isfinite(n) for n in nums):
+        raise ValueError("zone 参数无效")
+    rect = NormalizedRect.from_any(nums)
+    if rect is None:
+        raise ValueError("zone 参数无效")
+    return rect
 
 
-def ocr_capabilities(
-    host: str = "",
-    port: int | str = DEFAULT_OCR_PORT,
-    timeout: float = 8.0,
-    *,
-    mode: str = "",
-) -> set[str]:
-    """Query `/v1/models` `capabilities` list (e.g. `{'zones_v1', 'pages_v1', 'dual_markdown'}`)."""
-    clean_mode = str(mode or "").strip().lower()
-    raw_host = str(host or "").strip()
-    if clean_mode == "builtin" and not raw_host:
-        return set()
-    eff_host, eff_port = host, port
-    if clean_mode == "builtin_cn" and not raw_host:
-        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
-
-    try:
-        ep = parse_ocr_endpoint(eff_host, eff_port)
-    except ValueError:
-        return set()
-    if not ep.base_url:
-        return set()
-
-    now_mono = time.monotonic()
-    with _SESSION_LOCK:
-        cached = _CAPS_CACHE.get(ep.base_url)
-        if cached is not None and cached[0] > now_mono:
-            return set(cached[1])
-
-    try:
-        resp_bytes, _ = _execute_ohp_request(
-            ep.base_url,
-            "/v1/models",
-            method="GET",
-            body=b"",
-            headers={"Accept": "application/json"},
-            timeout=max(1.0, float(timeout)),
-        )
-        data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
-        caps_raw = data.get("capabilities") if isinstance(data, dict) else None
-        caps = {str(x).strip() for x in (caps_raw or []) if str(x).strip()}
-        with _SESSION_LOCK:
-            _CAPS_CACHE[ep.base_url] = (time.monotonic() + 300.0, set(caps))
-        return caps
-    except Exception:
-        return set()
-
-
-def _sanitize_unreserved_token(val: str) -> str:
-    s = (val or "").strip()
-    if not s:
-        return ""
-    if _UNRESERVED_RE.match(s):
-        return s
-    return urllib.parse.quote(s, safe="._-")
-
-
-def ocr_recognize_zones_bytes(
+def recognize_pdf_zones(
     payload_bytes: bytes,
     mime: str = "application/pdf",
     *,
-    host: str = "",
-    port: int | str = DEFAULT_OCR_PORT,
-    mode: str = "",
     pages: str = "",
-    page_map: str = "",
-    z_main: str | Sequence[float] = "",
-    z_header: str | Sequence[float] = "",
-    z_footer: str | Sequence[float] = "",
+    page_spec: str = "",
+    z_main: Any = None,
+    z_header: Any = None,
+    z_footer: Any = None,
+    main: Any = None,
+    header: Any = None,
+    footer: Any = None,
     mirror: bool = False,
+    mirror_even: bool = False,
     include_markdown: bool = True,
-    timeout: float = 90.0,
+    **_kwargs: Any,
 ) -> dict[str, Any]:
-    """Call `ocr-hub v0.7.0` multi-zone `/v1/ocr` using strictly RFC-3986 unreserved query parameters."""
-    clean_mode = str(mode or "").strip().lower()
-    raw_host = str(host or "").strip()
-    if clean_mode == "builtin" and not raw_host:
-        return {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"}
-    eff_host, eff_port = host, port
-    if clean_mode == "builtin_cn" and not raw_host:
-        eff_host, eff_port = _unseal_builtin_ocr_endpoint()
-
-    try:
-        ep = parse_ocr_endpoint(eff_host, eff_port)
-    except ValueError:
-        return {"ok": False, "error": "服务地址无效", "code": "INVALID_ENDPOINT"}
-    if not ep.base_url:
-        return {"ok": False, "error": "未配置识别服务", "code": "NOT_CONFIGURED"}
+    """Render requested PDF pages locally via `pypdfium2`, crop `(x, y, w, h)` zones, and run local OCR."""
+    del mime
     if not isinstance(payload_bytes, (bytes, bytearray, memoryview)) or len(payload_bytes) == 0:
         return {"ok": False, "error": "文件数据无效", "code": "INVALID_IMAGE"}
+    raw_pdf = bytes(payload_bytes)
+    if not is_pdf_bytes(raw_pdf):
+        return {"ok": False, "error": "PDF 格式无效", "code": "BAD_REQUEST"}
 
-    raw_body = bytes(payload_bytes)
-    if len(raw_body) > MAX_OCR_UPLOAD_BYTES:
-        return {"ok": False, "error": "文件体积过大", "code": "PAYLOAD_TOO_LARGE"}
-
-    q_pairs: list[tuple[str, str]] = [
-        ("format", "json"),
-        ("include_markdown", "1" if include_markdown else "0"),
-    ]
-    for key, raw_page_val in (("pages", pages), ("page_map", page_map)):
-        tok = _sanitize_unreserved_token(str(raw_page_val or "").replace(",", "_"))
-        if tok:
-            q_pairs.append((key, tok))
     try:
-        for key, raw_zone_val in (("z_main", z_main), ("z_header", z_header), ("z_footer", z_footer)):
-            z_norm = _format_zone_param(raw_zone_val)
-            tok = _sanitize_unreserved_token(z_norm or "")
-            if tok:
-                q_pairs.append((key, tok))
-    except ValueError:
-        return {"ok": False, "error": "图片格式不支持", "code": "BAD_REQUEST"}
-    if mirror:
-        q_pairs.append(("mirror", "1"))
+        r_main = _parse_zone_rect(z_main if z_main not in (None, "") else main)
+        r_header = _parse_zone_rect(z_header if z_header not in (None, "") else header)
+        r_footer = _parse_zone_rect(z_footer if z_footer not in (None, "") else footer)
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "区域参数无效", "code": "BAD_REQUEST"}
 
-    query_str = "&".join(f"{k}={v}" for k, v in q_pairs)
-    path_with_query = f"/v1/ocr?{query_str}"
-    content_type = (mime or "application/pdf").strip() or "application/pdf"
-    eff_timeout = max(1.0, float(timeout))
+    if r_main is None and r_header is None and r_footer is None:
+        return {"ok": False, "error": "请至少启用一个识图区域", "code": "INVALID_ARGUMENT"}
 
-    t0 = time.perf_counter()
+    from .pdf_tools import PdfSessionManager
+
+    mgr = PdfSessionManager()
+    session_id = ""
     try:
-        resp_bytes, _resp_ct = _execute_ohp_request(
-            ep.base_url,
-            path_with_query,
-            method="POST",
-            body=raw_body,
-            headers={"Content-Type": content_type, "Accept": "application/json"},
-            timeout=eff_timeout,
+        info = mgr.open_bytes(raw_pdf, file_name="document.pdf")
+        session_id = str(info["sessionId"])
+        eff_spec = str(page_spec or pages or "").strip()
+        res = mgr.recognize_zones(
+            session_id,
+            z_main=r_main,
+            z_header=r_header,
+            z_footer=r_footer,
+            mirror_even=bool(mirror_even or mirror),
+            page_spec=eff_spec,
         )
-    except OcrClientError as exc:
-        return _map_client_error(exc)
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-        return _map_network_error(exc)
-    except Exception:
-        return {"ok": False, "error": "识别请求失败", "code": "OCR_ERROR"}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "code": "INVALID_ARGUMENT"}
+    except Exception as exc:
+        return {"ok": False, "error": f"本地识别失败：{exc}", "code": "OCR_ERROR"}
+    finally:
+        if session_id:
+            mgr.close_session(session_id)
 
-    elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
-    decoded = resp_bytes.decode("utf-8", errors="replace")
-    try:
-        payload = json.loads(decoded)
-    except json.JSONDecodeError:
-        return {
-            "ok": True,
-            "text": decoded.replace("\r\n", "\n").strip(),
-            "markdown": decoded.replace("\r\n", "\n").strip(),
-            "zones": {},
-            "elapsedMs": elapsed_ms,
-        }
+    if not res.get("ok"):
+        return res
 
-    if not isinstance(payload, dict):
-        return {"ok": False, "error": "识别结果格式异常", "code": "OCR_ERROR"}
-
-    top_text = str(payload.get("text") or "").replace("\r\n", "\n").strip()
-    top_md = str(payload.get("markdown") or top_text).replace("\r\n", "\n").strip()
-    zones = payload.get("zones") if isinstance(payload.get("zones"), dict) else {}
+    merged = res.get("merged") if isinstance(res.get("merged"), dict) else {}
+    top_text = str(merged.get("text") or "")
+    top_md = str(merged.get("markdown") or top_text) if include_markdown else top_text
     return {
-        "ok": True,
+        **res,
         "text": top_text,
         "markdown": top_md,
-        "zones": zones,
-        "lines": payload.get("lines", []),
-        "meta": payload.get("meta", {}),
-        "elapsedMs": elapsed_ms,
+        "zones": {
+            "main": res.get("main", {}),
+            "header": res.get("header", {}),
+            "footer": res.get("footer", {}),
+        },
     }
 
 
+ocr_recognize_zones_bytes = recognize_pdf_zones
+
+
+class OcrClient:
+    """Pure-local on-device OCR client delegating directly to `runnote.domains.offline_ai`."""
+
+    def __init__(self, *_args: Any, timeout: float = 30.0, **_kwargs: Any) -> None:
+        self.timeout = max(1.0, float(timeout))
+
+    def ping(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return ocr_ping()
+
+    def recognize_bytes(
+        self,
+        data: bytes,
+        mime: str = "image/png",
+        *,
+        fmt: str = "text",
+        roi: str | Sequence[int] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return ocr_recognize_bytes(data, mime=mime, fmt=fmt, roi=roi)
+
+    def recognize_data_url(
+        self,
+        data_url: str,
+        *,
+        fmt: str = "text",
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return ocr_recognize_data_url(data_url, fmt=fmt)
+
+    def recognize_file(
+        self,
+        path: str | Path,
+        *,
+        fmt: str = "text",
+        roi: str | Sequence[int] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        file_path = Path(path)
+        data = file_path.read_bytes()
+        mime = "application/pdf" if is_pdf_bytes(data) else _sniff_mime(data, "image/png")
+        return self.recognize_bytes(data, mime=mime, fmt=fmt, roi=roi)
+
+    def recognize_pdf_zones(self, pdf_bytes: bytes, **kwargs: Any) -> dict[str, Any]:
+        return recognize_pdf_zones(pdf_bytes, **kwargs)
+
+
 def migrate_ocr_config_dict(loaded_ocr: Any) -> tuple[dict[str, Any], bool]:
-    defaults = {"mode": "builtin", "scheme": "http", "host": "", "port": DEFAULT_OCR_PORT, "autoIndex": True}
+    """Normalize any legacy `ocr` config dict to `{'mode': 'offline', 'autoIndex': bool}`."""
     if not isinstance(loaded_ocr, dict):
-        return defaults, False
-    changed = False
+        return {"mode": "offline", "autoIndex": True}, True
     auto_index = bool(loaded_ocr.get("autoIndex", True))
-    host = str(loaded_ocr.get("host") or "").strip()
-    port = loaded_ocr.get("port", None)
-    def_sch = "https" if str(loaded_ocr.get("scheme") or "").strip().lower() == "https" else "http"
-    if "apiKey" in loaded_ocr or "endpoint" in loaded_ocr:
-        changed = True
-    src = str(loaded_ocr["endpoint"]) if (not host and loaded_ocr.get("endpoint")) else host
-    try:
-        eff_in = src
-        if eff_in and "://" not in eff_in and def_sch == "https":
-            fmt_h = f"[{eff_in}]" if (":" in eff_in and not eff_in.startswith("[")) else eff_in
-            eff_in = f"https://{fmt_h}"
-        ep = parse_ocr_endpoint(eff_in, port)
-        host, port, scheme = ep.host, ep.port, (ep.scheme if eff_in else def_sch)
-    except ValueError:
-        host, port, scheme = "", DEFAULT_OCR_PORT, "http"
-    if host and is_builtin_ocr_host(host):
-        host, scheme, changed = "", "http", True
-    raw_mode = str(loaded_ocr.get("mode") or "").strip().lower()
-    if raw_mode not in ("offline", "builtin", "builtin_cn", "custom"):
-        mode, changed = ("custom" if host else "builtin"), True
-    else:
-        mode = raw_mode
-    return {"mode": mode, "scheme": scheme, "host": host, "port": int(port), "autoIndex": auto_index}, changed
+    normalized = {"mode": "offline", "autoIndex": auto_index}
+    return normalized, (loaded_ocr != normalized)
 
 
-def get_ocr_public_config_dict(raw_ocr: Any) -> dict[str, Any]:
-    ocr_cfg = raw_ocr if isinstance(raw_ocr, dict) else {}
-    host = str(ocr_cfg.get("host") or "").strip()
-    if host and is_builtin_ocr_host(host):
-        host = ""
-    port = int(ocr_cfg.get("port") or DEFAULT_OCR_PORT)
-    scheme = "https" if str(ocr_cfg.get("scheme") or "").strip().lower() == "https" else "http"
-    auto_index = bool(ocr_cfg.get("autoIndex", True))
-    raw_mode = str(ocr_cfg.get("mode") or "").strip().lower()
-    mode = raw_mode if raw_mode in ("offline", "builtin", "builtin_cn", "custom") else ("custom" if host else "builtin")
-    has_builtin = has_builtin_ocr()
-    if mode == "offline":
-        configured = True
-        status_text = "本地离线"
-    elif mode == "builtin_cn":
-        configured = bool(has_builtin)
-        status_text = "真·官方中继"
-    elif mode == "builtin":
-        configured = bool(has_builtin)
-        status_text = "官方中继"
-    else:
-        configured = bool(host)
-        status_text = "自定义中继" if host else "未配置自定义中继"
+def get_ocr_public_config_dict(raw_ocr: Any = None) -> dict[str, Any]:
+    """Return minimalist public OCR config (always pure local `offline` & `configured=True`)."""
+    auto_index = bool(raw_ocr.get("autoIndex", True)) if isinstance(raw_ocr, dict) else True
     return {
-        "mode": mode,
-        "scheme": scheme,
-        "hasBuiltinOcr": has_builtin,
-        "host": host,
-        "port": port,
+        "mode": "offline",
         "autoIndex": auto_index,
-        "configured": configured,
-        "statusText": status_text,
+        "configured": True,
+        "statusText": "已就绪",
     }
 
 
 def normalize_ocr_config_for_save(
-    cur_ocr_in: Any,
+    cur_ocr_in: Any = None,
     *,
-    host: str = "",
-    port: int | str | None = None,
-    auto_index: bool = True,
-    mode: str = "",
-    scheme: str = "",
+    auto_index: bool | None = None,
+    **_kwargs: Any,
 ) -> dict[str, Any]:
-    cur_ocr = cur_ocr_in if isinstance(cur_ocr_in, dict) else {}
-    cur_host = str(cur_ocr.get("host") or "").strip()
-    if cur_host and is_builtin_ocr_host(cur_host):
-        cur_host = ""
-    cur_port = int(cur_ocr.get("port") or DEFAULT_OCR_PORT)
-    cur_scheme = "https" if str(cur_ocr.get("scheme") or "").strip().lower() == "https" else "http"
-    raw_host = str(host or "").strip()
-    raw_mode = str(mode or "").strip().lower()
-    req_scheme = str(scheme or "").strip().lower()
-    if raw_mode == "":
-        eff_mode = "custom" if raw_host else "builtin"
-    elif raw_mode in ("offline", "builtin", "builtin_cn", "custom"):
-        eff_mode = raw_mode
+    """Persist pure-local OCR config keeping only `mode='offline'` and `autoIndex`."""
+    if auto_index is None:
+        eff_auto = bool(cur_ocr_in.get("autoIndex", True)) if isinstance(cur_ocr_in, dict) else True
     else:
-        raise ValueError("无效的中继模式")
-
-    def _to_ep(h_str: str, p_val: Any, def_sch: str) -> ParsedOcrEndpoint:
-        s_in = h_str
-        if s_in and "://" not in s_in and def_sch == "https":
-            fmt_h = f"[{s_in}]" if (":" in s_in and not s_in.startswith("[")) else s_in
-            s_in = f"https://{fmt_h}"
-        return parse_ocr_endpoint(s_in, p_val)
-
-    if eff_mode in ("offline", "builtin", "builtin_cn"):
-        if raw_host:
-            try:
-                ep = _to_ep(raw_host, port, req_scheme if req_scheme in ("http", "https") else "http")
-                if is_builtin_ocr_host(ep.host):
-                    saved_host, saved_port, saved_scheme = "", ep.port, "http"
-                else:
-                    saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
-            except ValueError:
-                saved_host, saved_port, saved_scheme = cur_host, cur_port, cur_scheme
-        elif raw_mode in ("offline", "builtin", "builtin_cn"):
-            saved_host, saved_scheme = cur_host, cur_scheme
-            if port in (None, "", 0, "0"):
-                saved_port = cur_port
-            else:
-                try:
-                    saved_port = _parse_port_value(port, DEFAULT_OCR_PORT)
-                except ValueError:
-                    saved_port = cur_port
-        else:
-            saved_host, saved_scheme = "", "http"
-            saved_port = _parse_port_value(port, DEFAULT_OCR_PORT)
-    else:
-        if not raw_host:
-            raise ValueError("请输入服务地址")
-        def_sch = req_scheme if req_scheme in ("http", "https") else (cur_scheme if raw_host == cur_host else "http")
-        ep = _to_ep(raw_host, port, def_sch)
-        if is_builtin_ocr_host(ep.host):
-            saved_host, saved_port, saved_scheme, eff_mode = "", ep.port, "http", "builtin"
-        else:
-            saved_host, saved_port, saved_scheme = ep.host, ep.port, ep.scheme
-
-    return {
-        "mode": eff_mode,
-        "scheme": saved_scheme,
-        "host": saved_host,
-        "port": int(saved_port),
-        "autoIndex": bool(auto_index),
-    }
+        eff_auto = bool(auto_index)
+    return {"mode": "offline", "autoIndex": eff_auto}

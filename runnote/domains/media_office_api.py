@@ -20,7 +20,6 @@ from ..ocr_client import MAX_OCR_UPLOAD_BYTES
 from ..pdf_tools import NormalizedRect
 from ..vault import VaultLockedError
 from .diag import _decode_data_url, _err, diag_logger
-from .relay_gate import RelayGate
 
 SAFE_EXTERNAL_DOC_EXTS: frozenset[str] = frozenset({
     ".docx", ".doc", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".pdf", ".txt", ".md", ".rtf",
@@ -76,12 +75,7 @@ class MediaOfficeApiMixin:
             asset_id, detected_mime = self._vault.save_asset(data_url, mime=mime or "image/png")
             if note_id and detected_mime.lower().startswith("image/"):
                 ocr_pub = self._vault.get_ocr_public_config()
-                ocr_mode = str(ocr_pub.get("mode") or "")
-                should_auto_ocr = bool(
-                    ocr_pub.get("autoIndex")
-                    and ocr_pub.get("configured")
-                    and (ocr_mode == "offline" or not RelayGate.is_network_blocked(ocr_mode))
-                )
+                should_auto_ocr = bool(ocr_pub.get("autoIndex", True))
             return {"ok": True, "assetId": asset_id, "mime": detected_mime}
 
         res = self._safe_call(_run)
@@ -197,17 +191,6 @@ class MediaOfficeApiMixin:
         with self._lock:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
-        try:
-            target_host, target_port, eff_mode, eff_scheme = self._resolve_ocr_target()
-        except ValueError as exc:
-            return _err(str(exc), code="INVALID_ENDPOINT")
-        except Exception:
-            return _err("读取配置失败", code="OCR_CONFIG_ERROR")
-        if eff_mode != "offline":
-            if RelayGate.is_network_blocked(eff_mode):
-                return _err("连接失败", code=RelayGate.disabled_error_code("ocr"))
-            if not target_host:
-                return _err("未配置自定义中继", code="OCR_NOT_CONFIGURED")
 
         cfg = config if isinstance(config, dict) else {}
         z_main = NormalizedRect.from_any(cfg.get("main"))
@@ -219,29 +202,22 @@ class MediaOfficeApiMixin:
         try:
             res = self._pdf_sessions.recognize_zones(
                 session_id,
-                host="" if eff_mode == "offline" else self._format_ocr_host_arg(target_host, eff_scheme),
-                port=target_port,
                 z_main=z_main,
                 z_header=z_header,
                 z_footer=z_footer,
                 mirror_even=mirror_even,
                 page_spec=page_spec,
                 job_id=job_id,
-                mode=eff_mode,
             )
         except ValueError as exc:
             return _err(str(exc), code="INVALID_ARGUMENT")
         except KeyError:
             return _err("PDF 会话已过期", code="NOT_FOUND")
         except Exception as exc:
-            from ..ocr_client import redact_builtin_ocr
-
-            return _err(f"识别失败：{redact_builtin_ocr(str(exc))}", code="OCR_ERROR")
+            return _err(f"识别失败：{exc}", code="OCR_ERROR")
 
         if not res.get("ok"):
-            from ..ocr_client import redact_builtin_ocr
-
-            err_msg = redact_builtin_ocr(str(res.get("error") or "识别失败"))
+            err_msg = str(res.get("error") or "识别失败")
             return _err(err_msg, code=res.get("code") or "OCR_ERROR", cancelled=bool(res.get("cancelled", False)))
 
         index_text = str((res.get("merged") or {}).get("text") or (res.get("main") or {}).get("text") or "").strip()

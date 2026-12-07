@@ -58,14 +58,6 @@ def sanitize_diag_text(raw: Any, *, max_len: int = 200) -> str:
             from ..qr_codec import redact_secrets
 
             text = redact_secrets(text)
-        with contextlib.suppress(Exception):
-            from ..ocr_client import redact_builtin_ocr
-
-            text = redact_builtin_ocr(text)
-        with contextlib.suppress(Exception):
-            from ..voice_client import redact_builtin_voice
-
-            text = redact_builtin_voice(text)
 
     text = _DATA_URL_RE.sub("[DATA_URL]", text)
     text = _SYNCTOOL_URI_RE.sub("synctool://[REDACTED]", text)

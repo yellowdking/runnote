@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .. import ocr_client
+from ..qr_codec import verify_cn_relay_passcode
 
 RELAY_SERVICES: tuple[str, ...] = ("ocr", "sync", "voice")
 RELAY_MODES: tuple[str, ...] = ("offline", "builtin", "builtin_cn", "custom")
@@ -53,8 +53,8 @@ class RelayGate:
 
     @staticmethod
     def verify_passcode(passcode: str) -> bool:
-        """Verify 7-tap relay passcode via `ocr_client.verify_cn_relay_passcode`."""
-        return bool(ocr_client.verify_cn_relay_passcode(passcode))
+        """Verify 7-tap relay passcode via `qr_codec.verify_cn_relay_passcode`."""
+        return bool(verify_cn_relay_passcode(passcode))
 
     @classmethod
     def verify_seven_tap_passcode(cls, passcode: str) -> tuple[bool, str]:
