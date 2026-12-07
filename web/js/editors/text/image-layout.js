@@ -85,7 +85,7 @@ export function stripTransientMediaDom(cloneRoot) {
     fig.classList.remove('is-resizing', 'is-moving-source');
     fig.removeAttribute('style');
   });
-  cloneRoot.querySelectorAll('.rn-voice-block, .rn-doc-block').forEach((vb) => {
+  cloneRoot.querySelectorAll('.rn-voice-block, .rn-doc-block, .rn-video-block').forEach((vb) => {
     vb.innerHTML = '';
   });
 }

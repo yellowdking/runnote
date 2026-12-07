@@ -114,14 +114,30 @@ export function renderAnnotationListHtml(sortedAnns = [], editingAnnId = '', rea
   </div>`;
 }
 
-export function renderTranscriptSegmentsHtml(transcriptSegments = [], escapeHtml) {
+export function renderTranscriptSegmentsHtml(transcriptSegments = [], escapeHtml, activeSpeaker = 'all') {
   if (!transcriptSegments.length) return '';
-  return `<div class="voice-seg-list">
-    ${transcriptSegments
+  const speakers = [...new Set(transcriptSegments.map((s) => s?.speaker).filter(Boolean))];
+  const filtered =
+    activeSpeaker === 'all' ? transcriptSegments : transcriptSegments.filter((s) => s?.speaker === activeSpeaker);
+  const filterBar =
+    speakers.length >= 2
+      ? `<div class="voice-speaker-pills">
+          <button type="button" class="voice-lang-pill${activeSpeaker === 'all' ? ' active' : ''}" data-v-spk="all">全部</button>
+          ${speakers
+            .map(
+              (sp) =>
+                `<button type="button" class="voice-lang-pill${activeSpeaker === sp ? ' active' : ''}" data-v-spk="${escapeHtml(sp)}">${escapeHtml(sp)}</button>`
+            )
+            .join('')}
+        </div>`
+      : '';
+  return `${filterBar}<div class="voice-seg-list">
+    ${filtered
       .map(
         (s) => `
           <div class="voice-seg-row">
             <button type="button" class="voice-ts-pill" data-v-seek="${s.startMs || 0}">${formatMmSs(s.startMs)}</button>
+            ${s.speaker ? `<span class="voice-speaker-badge">${escapeHtml(s.speaker)}</span>` : ''}
             <span>${escapeHtml(s.text)}</span>
           </div>
         `
