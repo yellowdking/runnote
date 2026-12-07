@@ -8,5 +8,8 @@ tokenizers>=0.20.0
 av>=14.0.0
 numpy>=2.0.0
 Pillow>=11.0.0
+rapidocr>=3.10.0,<4.0.0
+onnxruntime>=1.20.0,<1.23.0
+opencv-python-headless>=4.10.0,<4.12.0
 pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'
 pyobjc-framework-WebKit>=10.0; sys_platform == 'darwin'
