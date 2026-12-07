@@ -20,6 +20,7 @@ from .ocr_preprocess import (
     InvalidImageError, LineResult, PreparedImage, box_xyxy, decode_image_bytes,
     enhance_shadowed_document_photo, maybe_invert_dark_mode, pil_to_bgr, prepare_bgr_image, xyxy_to_rect,
 )
+from .ocr_smart_format import coalesce_and_pad_det_boxes, make_punct_aware_ctc_postprocess
 
 PDF_POINTS_PER_INCH = 72.0
 _SLICE_WINDOW, _SLICE_OVERLAP = 2048, 256
@@ -172,7 +173,7 @@ class PpOcrV6Runtime:
                     "Det.engine_type": EngineType.ONNXRUNTIME, "Det.ocr_version": OCRVersion.PPOCRV6,
                     "Det.lang_type": LangDet.CH, "Det.model_type": ModelType.MEDIUM,
                     "Det.limit_type": "max", "Det.limit_side_len": 2240,
-                    "Det.unclip_ratio": 1.85, "Det.box_thresh": 0.48, "Det.thresh": 0.28,
+                    "Det.unclip_ratio": 1.95, "Det.box_thresh": 0.36, "Det.thresh": 0.22,
                     "Cls.engine_type": EngineType.ONNXRUNTIME, "Cls.ocr_version": OCRVersion.PPOCRV5,
                     "Cls.lang_type": LangCls.CH, "Cls.model_type": ModelType.MOBILE,
                     "Rec.engine_type": EngineType.ONNXRUNTIME, "Rec.ocr_version": OCRVersion.PPOCRV6,
@@ -181,9 +182,19 @@ class PpOcrV6Runtime:
                     "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                 }
                 eng = RapidOCR(params=params)
-                eng._load_det_model()
+                orig_det = eng._load_det_model()
                 eng._load_cls_model()
-                eng._load_rec_model()
+                rec_m = eng._load_rec_model()
+                rec_m.postprocess_op = make_punct_aware_ctc_postprocess(rec_m.postprocess_op)
+
+                def _coalesced_det(det_img: np.ndarray) -> Any:
+                    d_out = orig_det(det_img)
+                    if d_out.boxes is not None and len(d_out.boxes) > 0:
+                        ih, iw = det_img.shape[:2]
+                        d_out.boxes, d_out.scores = coalesce_and_pad_det_boxes(d_out.boxes, d_out.scores, iw, ih)
+                    return d_out
+
+                eng.text_det = _coalesced_det  # type: ignore[assignment]
                 self._engine = eng
                 self._orient = OrientationDetector(ocr_dir, intra_threads=intra)
                 self._orient.ensure_loaded()
