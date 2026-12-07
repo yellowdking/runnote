@@ -156,7 +156,7 @@ class TestPureLocalOcrClient(unittest.TestCase):
         self.assertEqual(parse_image_dimensions(fake_jpeg), (1080, 3600))
         self.assertTrue(is_long_screenshot_bytes(fake_jpeg))
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             vm = VaultManager(
                 data_dir=Path(tmp) / "vault",
                 kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1, "hash_len": 32},
@@ -223,7 +223,7 @@ class TestPureLocalOcrClient(unittest.TestCase):
                 api.shutdown()
 
     def test_auto_ocr_enqueue_deduplication(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             vm = VaultManager(
                 data_dir=Path(tmpdir) / "RunNoteConfig",
                 kdf_params={"time_cost": 1, "memory_cost": 8192, "parallelism": 1, "hash_len": 32},

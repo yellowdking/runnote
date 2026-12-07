@@ -188,7 +188,7 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
 
     def test_pypdfium_preview_rotate_subpdf_no_file_lock_and_local_zones_ocr(self) -> None:
         pdf_bytes = _make_multipage_pdf(15, rotate_page_2=True)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             pdf_path = Path(tmp) / "textbook.pdf"
             pdf_path.write_bytes(pdf_bytes)
 

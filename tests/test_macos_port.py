@@ -392,7 +392,7 @@ class TestMacOsWindowAndTray(unittest.TestCase):
         tray.stop()
 
     def test_api_open_data_dir_uses_open_on_darwin(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             vm = VaultManager(data_dir=Path(tmp) / "vault")
             api = RunNoteApi(vm)
             with mock.patch.object(sys, "platform", "darwin"), mock.patch("subprocess.Popen") as popen_mock:
@@ -402,7 +402,7 @@ class TestMacOsWindowAndTray(unittest.TestCase):
 
     def test_vault_status_has_password_and_tray_lock_integration(self):
         fast_kdf = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1, "hash_len": 32}
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             vm = VaultManager(data_dir=Path(tmp) / "vault", kdf_params=fast_kdf)
             vm.init_vault(mode="password", password="secret123")
             st = vm.status()
@@ -435,7 +435,7 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
         )
 
     def test_generate_icns_and_patch_info_plist(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmp_path = Path(tmp)
             icns_path = generate_icns(tmp_path / "runnote.icns")
             self.assertTrue(icns_path.is_file())
@@ -468,7 +468,7 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
     def test_sweep_stale_temps_securely_wipes_all_dead_pid_prefixes(self):
         dead_pid = 99999991
         my_pid = os.getpid()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             for prefix in (
                 "RunNote_wv2_",
@@ -512,7 +512,7 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
         self.assertEqual(raised, 4096)
         fake_res.setrlimit.assert_called_once_with(8, (4096, 10240))
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             app_dir = Path(tmp)
             (app_dir / "runnote.icns").write_bytes(b"icns\x00\x00\x00\x08")
             with (
@@ -526,7 +526,7 @@ class TestMacOsPackagingAndSelfTest(unittest.TestCase):
                 self.assertEqual(resolve_icon_path(), png_file)
 
     def test_macos_inside_out_codesign_order_and_entitlements(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             base = Path(tmp)
             ent_path = write_macos_entitlements(base / "entitlements.plist")
             with open(ent_path, "rb") as f:
