@@ -2759,7 +2759,9 @@ body.is-dragging-note .ocr-result-card {
   width: 100%;
   margin: 12px 0;
   max-width: 100%;
-  transition: box-shadow 120ms var(--ease-run);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: box-shadow 120ms var(--ease-run), border-color 120ms var(--ease-run);
 }
 
 .text-content figure.text-image-wrap img {
@@ -2768,7 +2770,10 @@ body.is-dragging-note .ocr-result-card {
   height: auto;
   max-height: none;
   object-fit: initial;
-  cursor: zoom-in;
+  cursor: ew-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .text-content figure.text-image-wrap[data-wrap="left"] {
@@ -2781,6 +2786,11 @@ body.is-dragging-note .ocr-result-card {
   float: right;
   clear: right;
   margin: 4px 0 12px 18px;
+}
+
+.text-content figure.text-image-wrap.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent);
 }
 
 .text-content figure.text-image-wrap.is-resizing {
@@ -2811,7 +2821,8 @@ body.is-dragging-note .ocr-result-card {
   transition: opacity 120ms var(--ease-run);
 }
 
-.text-content figure.text-image-wrap:hover .text-img-move-handle {
+.text-content figure.text-image-wrap:hover .text-img-move-handle,
+.text-content figure.text-image-wrap.is-selected .text-img-move-handle {
   opacity: 0.94;
 }
 
@@ -2842,6 +2853,7 @@ body.is-dragging-note .ocr-result-card {
 }
 
 .text-content figure.text-image-wrap:hover .text-img-resize-handle,
+.text-content figure.text-image-wrap.is-selected .text-img-resize-handle,
 .text-content figure.text-image-wrap.is-resizing .text-img-resize-handle {
   opacity: 1;
 }
