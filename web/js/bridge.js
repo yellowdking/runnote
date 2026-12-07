@@ -88,7 +88,7 @@ const _fb = {
     sidebarCollapsed: false,
     minimizeToTray: false,
     quickCaptureHotkey: 'Ctrl+Alt+N',
-    ocr: { mode: 'builtin', host: '', port: 18620, autoIndex: true },
+    ocr: { mode: 'offline', autoIndex: true },
     notebooks: [
       { id: 'nb-default', name: '默认笔记本', color: 'jade' },
       { id: 'nb-network', name: '网络架构', color: 'blue' },
@@ -141,7 +141,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '4.3.1',
+        appVersion: '4.4.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -626,83 +626,28 @@ function browserFallback(method, ...args) {
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
     case 'ocr_get_config': {
-      const o = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
-      const mode = o.mode === 'offline' ? 'offline' : o.mode === 'custom' ? 'custom' : o.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
-      const scheme = o.scheme === 'https' ? 'https' : 'http';
-      const host = String(o.host || '').trim();
-      const port = Number(o.port || 18620);
-      const autoIndex = o.autoIndex !== false;
-      const configured = mode === 'custom' ? Boolean(host) : true;
-      const statusText =
-        mode === 'offline'
-          ? '本地离线'
-          : mode === 'builtin_cn'
-          ? '真·官方中继'
-          : mode === 'builtin'
-          ? '官方中继'
-          : host
-          ? '自定义中继'
-          : '未配置自定义中继';
+      const o = _fb.config.ocr || { mode: 'offline', autoIndex: true };
       return {
         ok: true,
-        mode,
-        scheme,
-        hasBuiltinOcr: true,
-        host,
-        port,
-        autoIndex,
-        configured,
-        statusText,
+        mode: 'offline',
+        autoIndex: o.autoIndex !== false,
+        configured: true,
+        statusText: '已就绪',
       };
     }
     case 'ocr_save_config': {
-      const [host = '', port = 18620, autoIdx = true, rawMode = '', rawScheme = ''] = args;
-      const prev = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
-      const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '');
-      const cleanPort = Number(port) || 18620;
-      const effMode = rawMode
-        ? (rawMode === 'offline' ? 'offline' : rawMode === 'custom' ? 'custom' : rawMode === 'builtin_cn' ? 'builtin_cn' : 'builtin')
-        : (cleanHost ? 'custom' : 'builtin');
-      if (effMode === 'custom' && !cleanHost) {
-        return { ok: false, error: '请输入服务地址' };
-      }
-      _fb.config.ocr = {
-        mode: effMode,
-        scheme: rawScheme === 'https' ? 'https' : (effMode === 'custom' ? 'http' : (prev.scheme || 'http')),
-        host: effMode === 'custom' ? cleanHost : (cleanHost || prev.host || ''),
-        port: cleanPort,
-        autoIndex: Boolean(autoIdx),
-      };
+      const [firstArg = '', , autoIdx = true] = args;
+      const effAuto =
+        typeof firstArg === 'boolean'
+          ? firstArg
+          : firstArg && typeof firstArg === 'object' && 'autoIndex' in firstArg
+          ? Boolean(firstArg.autoIndex)
+          : Boolean(autoIdx);
+      _fb.config.ocr = { mode: 'offline', autoIndex: effAuto };
       return browserFallback('ocr_get_config');
     }
-    case 'ocr_use_cn_relay': {
-      const [passcode = ''] = args;
-      const expectedCode = [49, 48, 48, 49, 120, 120, 98, 111, 120]
-        .map((c) => String.fromCharCode(c))
-        .join('');
-      if (String(passcode || '').trim() !== expectedCode) {
-        return { ok: false, error: '口令错误' };
-      }
-      const prev = _fb.config.ocr || { mode: 'builtin', scheme: 'http', host: '', port: 18620, autoIndex: true };
-      _fb.config.ocr = { ...prev, mode: 'builtin_cn' };
-      return browserFallback('ocr_get_config');
-    }
-    case 'ocr_ping': {
-      const [host = '', , rawMode = ''] = args;
-      const curMode = rawMode || _fb.config.ocr?.mode || 'builtin';
-      if (curMode === 'offline' && !String(host || '').trim()) {
-        return { ok: true, latencyMs: 5, statusText: '已就绪' };
-      }
-      if (curMode === 'builtin' && !String(host || '').trim()) {
-        return { ok: false, code: 'OCR_DISABLED', error: '连接失败' };
-      }
-      if (curMode === 'builtin_cn') {
-        return { ok: true, latencyMs: 95, statusText: '已连通 95ms' };
-      }
-      const targetHost = String(host || _fb.config.ocr?.host || '').trim();
-      if (!targetHost) return { ok: false, error: '请输入服务地址' };
-      return { ok: true, latencyMs: 42, statusText: '已连通 42ms' };
-    }
+    case 'ocr_ping':
+      return { ok: true, latencyMs: 5, statusText: '已就绪' };
     case 'ocr_enqueue_auto_index':
       return { ok: true, queued: false };
     case 'ocr_recognize_asset':
@@ -711,83 +656,26 @@ function browserFallback(method, ...args) {
     case 'pdf_open_data_url':
     case 'pdf_render_page':
     case 'pdf_recognize_zones':
-      return { ok: false, error: '未配置识别服务' };
+      return { ok: false, error: '预览模式暂不支持本地识别' };
     case 'pdf_get_job_progress':
       return { ok: true, status: 'idle', donePages: 0, totalPages: 0 };
     case 'pdf_cancel_job':
     case 'pdf_close_session':
       return { ok: true };
-    case 'voice_get_config': {
-      const v = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
-      const mode = v.mode === 'offline' ? 'offline' : v.mode === 'custom' ? 'custom' : v.mode === 'builtin_cn' ? 'builtin_cn' : 'builtin';
-      const scheme = v.scheme === 'https' ? 'https' : 'http';
-      const host = String(v.host || '').trim();
-      const port = Number(v.port || 18630);
-      const configured = mode === 'offline' || mode === 'builtin_cn' ? true : mode === 'builtin' ? false : Boolean(host);
-      const statusText =
-        mode === 'offline'
-          ? '本地离线'
-          : mode === 'builtin_cn'
-          ? '真·官方中继'
-          : mode === 'builtin'
-          ? '官方中继'
-          : host
-          ? '自定义中继'
-          : '未配置自定义中继';
-      return { ok: true, mode, scheme, hasBuiltinVoice: true, host, port, configured, statusText };
-    }
-    case 'voice_save_config': {
-      const [host = '', port = 18630, rawMode = '', rawScheme = ''] = args;
-      const prev = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
-      const cleanHost = String(host || '').trim().replace(/^https?:\/\//i, '');
-      const cleanPort = Number(port) || 18630;
-      const effMode = rawMode
-        ? (rawMode === 'offline' ? 'offline' : rawMode === 'custom' ? 'custom' : rawMode === 'builtin_cn' ? 'builtin_cn' : 'builtin')
-        : (cleanHost ? 'custom' : 'builtin');
-      if (effMode === 'custom' && !cleanHost) return { ok: false, error: '请输入服务地址' };
-      _fb.config.voice = {
-        mode: effMode,
-        scheme: rawScheme === 'https' ? 'https' : (effMode === 'custom' ? 'http' : (prev.scheme || 'http')),
-        host: effMode === 'custom' ? cleanHost : (cleanHost || prev.host || ''),
-        port: cleanPort,
-      };
+    case 'voice_get_config':
+      return { ok: true, mode: 'offline', configured: true, statusText: '已就绪' };
+    case 'voice_save_config':
+      _fb.config.voice = { mode: 'offline' };
       return browserFallback('voice_get_config');
-    }
-    case 'voice_use_cn_relay': {
-      const [passcode = ''] = args;
-      const expectedCode = [49, 48, 48, 49, 120, 120, 98, 111, 120]
-        .map((c) => String.fromCharCode(c))
-        .join('');
-      if (String(passcode || '').trim() !== expectedCode) {
-        return { ok: false, error: '口令错误' };
-      }
-      const prev = _fb.config.voice || { mode: 'builtin', scheme: 'http', host: '', port: 18630 };
-      _fb.config.voice = { ...prev, mode: 'builtin_cn' };
-      return browserFallback('voice_get_config');
-    }
-    case 'voice_ping': {
-      const [host = '', , rawMode = ''] = args;
-      const curMode = rawMode || _fb.config.voice?.mode || 'builtin';
-      if (curMode === 'offline' && !String(host || '').trim()) {
-        return { ok: true, latencyMs: 5, statusText: '已就绪' };
-      }
-      if (curMode === 'builtin' && !String(host || '').trim()) {
-        return { ok: false, code: 'VOICE_DISABLED', error: '连接失败' };
-      }
-      if (curMode === 'builtin_cn') {
-        return { ok: true, latencyMs: 88, statusText: '已连通 88ms' };
-      }
-      const targetHost = String(host || _fb.config.voice?.host || '').trim();
-      if (!targetHost) return { ok: false, error: '请输入服务地址' };
-      return { ok: true, latencyMs: 42, statusText: '已连通 42ms' };
-    }
+    case 'voice_ping':
+      return { ok: true, latencyMs: 5, statusText: '已就绪' };
     case 'voice_prepare_offline_models':
       return { ok: true, latencyMs: 12, statusText: '已就绪' };
     case 'voice_transcribe_segment':
     case 'voice_transcribe_asset':
       return { ok: false, error: '预览模式暂不支持语音转写' };
     case 'voice_translate':
-      return { ok: false, error: '预览模式暂不支持在线翻译' };
+      return { ok: false, error: '预览模式暂不支持本地翻译' };
     case 'replace_note_asset':
       return { ok: false, error: '预览模式暂不支持替换原图' };
     case 'reorder_note': {
@@ -823,7 +711,7 @@ function browserFallback(method, ...args) {
     case 'export_diagnostics': {
       const report = {
         schema: 'runnote.diag.v1',
-        appVersion: '4.2.0',
+        appVersion: '4.4.0',
         count: 0,
         entries: [],
       };
@@ -1207,13 +1095,11 @@ export const api = {
     callPy('sync_set_note_autopush', noteId, enabled),
   sync_check_inbox: () => callPy('sync_check_inbox'),
 
-  /* ---------- 文字识别与 PDF 多选区工作台 ---------- */
+  /* ---------- 图片识别与 PDF 多选区工作台 ---------- */
   ocr_get_config: () => callPy('ocr_get_config'),
-  ocr_save_config: (host = '', port = 18620, autoIndex = true, mode = '', scheme = '') =>
+  ocr_save_config: (host = '', port = 0, autoIndex = true, mode = 'offline', scheme = '') =>
     callPy('ocr_save_config', host, port, autoIndex, mode, scheme),
-  ocr_use_cn_relay: (passcode = '') => callPy('ocr_use_cn_relay', passcode),
-  ocr_ping: (host = '', port = 0, mode = '', scheme = '') =>
-    callPy('ocr_ping', host, port, mode, scheme),
+  ocr_ping: () => callPy('ocr_ping'),
   ocr_enqueue_auto_index: (assetId, noteId) => callPy('ocr_enqueue_auto_index', assetId, noteId),
   ocr_recognize_asset: (assetId, noteId = null, updateIndex = true, fmt = 'text') =>
     callPy('ocr_recognize_asset', assetId, noteId, updateIndex, fmt),
@@ -1231,11 +1117,9 @@ export const api = {
 
   /* ---------- 语音转文字与多语种翻译 ---------- */
   voice_get_config: () => callPy('voice_get_config'),
-  voice_save_config: (host = '', port = 18630, mode = '', scheme = '') =>
+  voice_save_config: (host = '', port = 0, mode = 'offline', scheme = '') =>
     callPy('voice_save_config', host, port, mode, scheme),
-  voice_use_cn_relay: (passcode = '') => callPy('voice_use_cn_relay', passcode),
-  voice_ping: (host = '', port = 0, mode = '', scheme = '') =>
-    callPy('voice_ping', host, port, mode, scheme),
+  voice_ping: () => callPy('voice_ping'),
   voice_prepare_offline_models: () => callPy('voice_prepare_offline_models'),
   voice_transcribe_asset: (assetId, noteId = null, offsetMs = 0, lang = 'zh') =>
     callPy('voice_transcribe_asset', assetId, noteId, offsetMs, lang),
