@@ -2,50 +2,26 @@
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import json
-import math
-import os
-import secrets
-import threading
-import time
-import urllib.request
-import zipfile
+import contextlib, hashlib, json, math, os, secrets, threading, time, urllib.request, zipfile
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 
-import cv2
-import numpy as np
-import onnxruntime as ort
+import cv2, numpy as np, onnxruntime as ort
 
 from .ocr_preprocess import LineResult, box_xyxy, maybe_invert_dark_mode, xyxy_to_rect
+from .ocr_smart_format import proofread_ocr_line, reflow_and_proofread_columns
 
 with contextlib.suppress(Exception):
     ort.disable_telemetry_events()
 
+_MS_BASE = "https://www.modelscope.cn/models/RapidAI"
 OCR_URL_MODELS: dict[str, tuple[str, str]] = {
-    "PP-OCRv6_det_medium.onnx": (
-        "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx",
-        "92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2",
-    ),
-    "PP-OCRv6_rec_medium.onnx": (
-        "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx",
-        "eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b",
-    ),
-    "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx": (
-        "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx",
-        "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7",
-    ),
-    "layout_cdla.onnx": (
-        "https://www.modelscope.cn/models/RapidAI/RapidLayout/resolve/v1.2.0/onnx/pp_layout/layout_cdla.onnx",
-        "25b1f27ec56aa932a48f30cbd6293c358a156280f4b20b0a973bab210c39f62c",
-    ),
-    "slanet-plus.onnx": (
-        "https://www.modelscope.cn/models/RapidAI/RapidTable/resolve/v2.0.0/slanet-plus.onnx",
-        "d57a942af6a2f57d6a4a0372573c696a2379bf5857c45e2ac69993f3b334514b",
-    ),
+    "PP-OCRv6_det_medium.onnx": (f"{_MS_BASE}/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx", "92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2"),
+    "PP-OCRv6_rec_medium.onnx": (f"{_MS_BASE}/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx", "eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b"),
+    "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx": (f"{_MS_BASE}/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7"),
+    "layout_cdla.onnx": (f"{_MS_BASE}/RapidLayout/resolve/v1.2.0/onnx/pp_layout/layout_cdla.onnx", "25b1f27ec56aa932a48f30cbd6293c358a156280f4b20b0a973bab210c39f62c"),
+    "slanet-plus.onnx": (f"{_MS_BASE}/RapidTable/resolve/v2.0.0/slanet-plus.onnx", "d57a942af6a2f57d6a4a0372573c696a2379bf5857c45e2ac69993f3b334514b"),
 }
 ORIENTATION_MODEL_FILENAME = "rapid_orientation.onnx"
 ORIENTATION_WHEEL_MEMBER = "rapid_orientation/models/rapid_orientation.onnx"
@@ -382,7 +358,8 @@ def join_row_segments(row: Sequence[LineResult], *, skew_theta: float | None = N
             parts.append(ct)
             continue
         gap = spans[i][0] - spans[i - 1][1]
-        sep = "  " if gap >= 1.8 * med_h else (("" if gap < 1.1 * med_h else " ") if (is_cjk_or_fullwidth(pt[-1]) or is_cjk_or_fullwidth(ct[0])) else ("" if gap < -0.15 * med_h else " "))
+        is_chap = gap >= 0.16 * med_h and pt.startswith("第") and pt[-1] in "章节篇部分条"
+        sep = "  " if gap >= 1.8 * med_h else ((" " if (is_chap or gap >= 1.1 * med_h) else "") if (is_cjk_or_fullwidth(pt[-1]) or is_cjk_or_fullwidth(ct[0])) else ("" if gap < -0.15 * med_h else " "))
         parts.append(sep + ct)
     return "".join(parts)
 
@@ -399,19 +376,22 @@ def group_visual_lines(lines: Sequence[LineResult], *, skew_theta: float | None 
             gt, gb = float(g[0]), float(g[1])  # type: ignore[arg-type]
             gh = max(1e-6, gb - gt)
             mh = min(gh, h)
-            if mh > 0.0 and max(gh, h) <= 3.0 * mh:
-                r = max(0.0, min(gb, yb) - max(gt, yt)) / mh
+            if mh > 0.0 and (max(gh, h) <= 3.0 * mh or h >= 0.16 * gh):
+                r = max(0.0, min(gb + 0.12 * gh, yb) - max(gt - 0.12 * gh, yt)) / mh
                 if r > 0.5 and r > best_r:
                     best_r, best_i = r, idx
         if best_i >= 0:
             grp = groups[best_i]
             mems: list[tuple[LineResult, float]] = grp[4]  # type: ignore[assignment]
             mems.append((item, xl))
-            grp[2], grp[3] = float(grp[2]) + yt, float(grp[3]) + yb  # type: ignore[arg-type]
-            n = float(len(mems))
-            grp[0], grp[1] = float(grp[2]) / n, float(grp[3]) / n  # type: ignore[arg-type]
+            cur_gh = max(1e-6, float(grp[1]) - float(grp[0]))  # type: ignore[arg-type]
+            if h >= 0.55 * cur_gh:
+                grp[2], grp[3] = float(grp[2]) + yt, float(grp[3]) + yb  # type: ignore[arg-type]
+                grp[5] = int(grp[5]) + 1  # type: ignore[arg-type]
+                n = float(grp[5])  # type: ignore[arg-type]
+                grp[0], grp[1] = float(grp[2]) / n, float(grp[3]) / n  # type: ignore[arg-type]
         else:
-            groups.append([yt, yb, yt, yb, [(item, xl)]])
+            groups.append([yt, yb, yt, yb, [(item, xl)], 1])
     groups.sort(key=lambda g: float(g[0]))  # type: ignore[arg-type]
     return [[m[0] for m in sorted(g[4], key=lambda x: x[1])] for g in groups]  # type: ignore[arg-type]
 
@@ -456,15 +436,16 @@ def _try_vertical_gutter_split(lines: Sequence[LineResult], theta: float) -> tup
     return (best[1], best[2]) if best is not None else None
 
 
-def xy_cut_visual_rows(lines: Sequence[LineResult], *, skew_theta: float | None = None, depth: int = 0) -> list[list[LineResult]]:
+def xy_cut_column_blocks(lines: Sequence[LineResult], *, skew_theta: float | None = None, depth: int = 0) -> list[list[list[LineResult]]]:
     if not lines:
         return []
     th = _estimate_skew_theta(lines) if skew_theta is None else float(skew_theta)
     if len(lines) < 6 or depth >= 3:
-        return group_visual_lines(lines, skew_theta=th)
+        rows = group_visual_lines(lines, skew_theta=th)
+        return [rows] if rows else []
     direct = _try_vertical_gutter_split(lines, th)
     if direct is not None:
-        return [*xy_cut_visual_rows(direct[0], skew_theta=th, depth=depth + 1), *xy_cut_visual_rows(direct[1], skew_theta=th, depth=depth + 1)]
+        return [*xy_cut_column_blocks(direct[0], skew_theta=th, depth=depth + 1), *xy_cut_column_blocks(direct[1], skew_theta=th, depth=depth + 1)]
     rows = group_visual_lines(lines, skew_theta=th)
     if len(rows) >= 5 and depth == 0:
         sps = [_projected_span(ln, th) for ln in lines]
@@ -477,13 +458,32 @@ def xy_cut_visual_rows(lines: Sequence[LineResult], *, skew_theta: float | None 
             mid = [seg for r in rows[tk : len(rows) - bk] for seg in r]
             sub = _try_vertical_gutter_split(mid, th)
             if sub is not None:
-                return [*rows[:tk], *xy_cut_visual_rows(sub[0], skew_theta=th, depth=1), *xy_cut_visual_rows(sub[1], skew_theta=th, depth=1), *(rows[len(rows) - bk :] if bk else [])]
-    return rows
+                cols: list[list[list[LineResult]]] = []
+                if tk:
+                    cols.append(rows[:tk])
+                cols.extend(xy_cut_column_blocks(sub[0], skew_theta=th, depth=1))
+                cols.extend(xy_cut_column_blocks(sub[1], skew_theta=th, depth=1))
+                if bk:
+                    cols.append(rows[len(rows) - bk :])
+                return cols
+    return [rows] if rows else []
+
+
+def xy_cut_visual_rows(lines: Sequence[LineResult], *, skew_theta: float | None = None, depth: int = 0) -> list[list[LineResult]]:
+    return [r for col in xy_cut_column_blocks(lines, skew_theta=skew_theta, depth=depth) for r in col]
 
 
 def sort_lines_reading_order(lines: Sequence[LineResult]) -> tuple[list[LineResult], str]:
     if not lines:
         return [], ""
-    th = _estimate_skew_theta(lines)
-    grouped = xy_cut_visual_rows(lines, skew_theta=th)
-    return [s for r in grouped for s in r], "\n".join(join_row_segments(r, skew_theta=th) for r in grouped)
+    cleaned = [LineResult(text=proofread_ocr_line(ln.text), score=ln.score, box=ln.box, rect=ln.rect, page=ln.page) for ln in lines]
+    cleaned = [ln for ln in cleaned if ln.text.strip()]
+    if not cleaned:
+        return [], ""
+    th = _estimate_skew_theta(cleaned)
+    cols = xy_cut_column_blocks(cleaned, skew_theta=th)
+    ordered = [s for col in cols for r in col for s in r]
+    txt = reflow_and_proofread_columns(
+        cols, join_row_fn=lambda r: join_row_segments(r, skew_theta=th), span_fn=lambda s: _projected_span(s, th)
+    )
+    return ordered, txt

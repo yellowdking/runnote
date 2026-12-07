@@ -272,14 +272,18 @@ def enhance_shadowed_document_photo(bgr: np.ndarray) -> tuple[np.ndarray, bool]:
     ds_scale = min(1.0, 512.0 / float(max(h, w)))
     dw, dh = max(16, round(w * ds_scale)), max(16, round(h * ds_scale))
     l_small = cv2.resize(l_chan, (dw, dh), interpolation=cv2.INTER_AREA) if ds_scale < 1.0 else l_chan
-    k_morph = max(7, (min(dw, dh) // 18) | 1)
+    k_morph = max(15, (min(dw, dh) // 10) | 1)
     closed = cv2.morphologyEx(l_small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_morph, k_morph)))
-    bg_small = cv2.GaussianBlur(closed, (0, 0), max(8.0, min(dw, dh) * 0.05))
+    bg_small = cv2.GaussianBlur(closed, (0, 0), max(12.0, min(dw, dh) * 0.07))
     bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR) if ds_scale < 1.0 else bg_small
 
-    norm_l = cv2.divide(l_chan, np.maximum(bg, 24), scale=246)
-    cl_l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(norm_l)
-    lab[:, :, 0] = cv2.addWeighted(cl_l, 1.32, cv2.GaussianBlur(cl_l, (0, 0), 1.0), -0.32, 0)
+    norm_f = np.clip((l_chan.astype(np.float32) / np.maximum(bg.astype(np.float32), 28.0)) * 250.0, 0.0, 255.0)
+    p01 = min(115.0, float(np.percentile(norm_f, 1.0)))
+    p92 = max(232.0, float(np.percentile(norm_f, 92.0)))
+    t = np.clip((norm_f - p01) / max(16.0, p92 - p01), 0.0, 1.0)
+    curved = np.clip(8.0 + np.power(t, 1.22) * 244.0, 0.0, 255.0).astype(np.uint8)
+    sharp = cv2.addWeighted(curved, 1.26, cv2.GaussianBlur(curved, (0, 0), 0.95), -0.26, 0)
+    lab[:, :, 0] = np.where(curved >= 245, curved, sharp)
     return np.ascontiguousarray(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)), True
 
 

@@ -17,8 +17,9 @@ import numpy as np
 import onnxruntime as ort
 
 from .ocr_layout_api import formula_to_latex, is_math_formula_text, reconstruct_table_and_formulas
-from .ocr_orient_order import join_row_segments, make_ort_session, sort_lines_reading_order, xy_cut_visual_rows
+from .ocr_orient_order import _estimate_skew_theta, _projected_span, join_row_segments, make_ort_session, sort_lines_reading_order, xy_cut_column_blocks
 from .ocr_preprocess import LineResult, maybe_invert_dark_mode
+from .ocr_smart_format import reflow_column_blocks
 
 _LAYOUT_IMG_SIZE = (800, 608)
 _LAYOUT_STRIDES = (8, 16, 32, 64)
@@ -404,23 +405,39 @@ class LayoutTableFormatter:
                 blocks.append((float(ty1), "table", md_tbl, rn_html))
 
         rem = [ln for i, ln in enumerate(lines) if i not in consumed]
-        xy_rows = xy_cut_visual_rows(rem) if rem else []
-        for order_idx, row in enumerate(xy_rows):
-            r_txt = join_row_segments(row).strip()
-            if not r_txt:
-                continue
-            r_boxes = [_line_xyxy(s) for s in row]
-            y_key = min(b[1] for b in r_boxes) if blocks else float(order_idx)
-            is_eq = is_math_formula_text(r_txt) or any(_center_in_box(rb, eb) for rb in r_boxes for eb in eq_boxes)
-            is_ttl = any(_center_in_box(rb, tb) for rb in r_boxes for tb in title_boxes)
-            if is_eq and (is_math_formula_text(r_txt) or any(ch in r_txt for ch in "=+-*/^")):
-                ltx = formula_to_latex(r_txt, display=True)
-                formulas.append({"raw": r_txt, "latex": ltx, "display": True})
-                blocks.append((y_key, "formula", ltx, f'<p class="rn-formula">{_html.escape(ltx)}</p>'))
-            elif is_ttl and not r_txt.lstrip().startswith("#"):
-                blocks.append((y_key, "heading", f"# {r_txt}", f"<h2>{_html.escape(r_txt)}</h2>"))
-            else:
-                blocks.append((y_key, "text", r_txt, f"<p>{_html.escape(r_txt)}</p>"))
+        rem_th = _estimate_skew_theta(rem) if rem else 0.0
+        xy_cols = xy_cut_column_blocks(rem, skew_theta=rem_th) if rem else []
+        xy_rows = [r for col in xy_cols for r in col]
+        has_tbl_blocks = bool(blocks)
+        order_seq = 0
+        for col_rows in xy_cols:
+            col_blocks = reflow_column_blocks(
+                col_rows,
+                join_row_fn=lambda r, t=rem_th: join_row_segments(r, skew_theta=t),
+                span_fn=lambda s, t=rem_th: _projected_span(s, t),
+            )
+            col_xs = [0.5 * (b[0] + b[2]) for r in col_rows for s in r for b in (_line_xyxy(s),)]
+            col_cx = float(np.median(col_xs)) if col_xs else 0.0
+            for kind, r_txt, y_top, _m in col_blocks:
+                if not r_txt:
+                    continue
+                y_key = y_top if has_tbl_blocks else float(order_seq)
+                order_seq += 1
+                probe_box = [col_cx - 2.0, y_top, col_cx + 2.0, y_top + 16.0]
+                is_eq = kind == "formula" or is_math_formula_text(r_txt) or any(_center_in_box(probe_box, eb) for eb in eq_boxes)
+                is_ttl = kind == "heading" or any(_center_in_box(probe_box, tb) for tb in title_boxes)
+                if is_eq and (is_math_formula_text(r_txt) or any(ch in r_txt for ch in "=+-*/^")):
+                    ltx = formula_to_latex(r_txt, display=True)
+                    formulas.append({"raw": r_txt, "latex": ltx, "display": True})
+                    blocks.append((y_key, "formula", ltx, f'<p class="rn-formula">{_html.escape(ltx)}</p>'))
+                elif is_ttl:
+                    clean_h = r_txt.lstrip("#").strip() or r_txt
+                    md_h = r_txt if r_txt.lstrip().startswith("#") else f"# {clean_h}"
+                    blocks.append((y_key, "heading", md_h, f"<h2>{_html.escape(clean_h)}</h2>"))
+                elif kind in ("list", "kv", "code"):
+                    blocks.append((y_key, "line", r_txt, f"<p>{_html.escape(r_txt)}</p>"))
+                else:
+                    blocks.append((y_key, "para", r_txt, f"<p>{_html.escape(r_txt)}</p>"))
 
         if not first_tbl_html and sum(1 for r in xy_rows if len(r) >= 2) >= 2:
             norm_b = [{"text": ln.text, "x": lb[0] / max(1.0, float(w)), "y": lb[1] / max(1.0, float(h)), "w": (lb[2] - lb[0]) / max(1.0, float(w)), "h": (lb[3] - lb[1]) / max(1.0, float(h))} for ln, lb in zip(lines, line_boxes)]
@@ -431,7 +448,7 @@ class LayoutTableFormatter:
         blocks.sort(key=lambda b: b[0])
         md_parts, html_parts, prev_k = [], [], None
         for _, kind, md_c, h_c in blocks:
-            md_parts.append(md_c if not md_parts else (("\n" + md_c) if kind == "text" and prev_k == "text" else ("\n\n" + md_c)))
+            md_parts.append(md_c if not md_parts else (("\n" + md_c) if kind == "line" and prev_k == "line" else ("\n\n" + md_c)))
             html_parts.append(h_c)
             prev_k = kind
 
