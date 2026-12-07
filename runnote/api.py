@@ -113,6 +113,9 @@ class RunNoteApi(
         self._tray: Any = None
         self._reminder_notify_cb: Callable[[str, str], Any] | None = None
         self._todo_scheduler = TodoReminderScheduler(self, auto_start=True)
+        from .domains.offline_ai import warmup_offline_voice_async
+
+        warmup_offline_voice_async()
 
     def attach_window(self, window: Any) -> None:
         self._window = window

@@ -49,7 +49,9 @@ from .offline_ai import (
     offline_voice_ping,
     resolve_offline_models_dir,
     tts_models_ready,
+    unload_offline_engines,
     unload_offline_models,
+    warmup_offline_voice_async,
 )
 from .ocr_layout_api import OcrLayoutApiMixin, formula_to_latex, is_math_formula_text, reconstruct_table_and_formulas
 from .semantic_vision import SemanticVisionApiMixin, analyze_image_visual_tags
@@ -178,7 +180,9 @@ __all__ = [
     "synthesize_tts_wav",
     "tokenize_for_fts",
     "tts_models_ready",
+    "unload_offline_engines",
     "unload_offline_models",
     "verify_note_lock_passcode",
     "verify_os_biometrics",
+    "warmup_offline_voice_async",
 ]

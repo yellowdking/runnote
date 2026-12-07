@@ -33,8 +33,7 @@ SUPPORTED_TRANSLATE_LANGS = ("zh", "en", "ja", "ko")
 
 VOICE_DEPLOY_CMD = (
     "# 1. 启动语音与翻译服务（放行 TCP 18630）\n"
-    "git clone https://github.com/yellowdking/voice-hub.git && cd voice-hub && docker compose up -d --build\n"
-    "docker exec voice-hub voice-hub preload\n\n"
+    "git clone https://github.com/yellowdking/voice-hub.git && cd voice-hub && docker compose up -d --build\n\n"
     "# 2. 验证服务状态\n"
     "curl http://127.0.0.1:18630/health"
 )

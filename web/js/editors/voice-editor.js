@@ -45,7 +45,6 @@ export const LANG_OPTIONS = [
 
 export const VOICE_DEPLOY_CMD = `# 1. 启动语音与翻译服务
 git clone https://github.com/yellowdking/voice-hub.git && cd voice-hub && docker compose up -d --build
-docker exec voice-hub voice-hub preload
 
 # 2. 验证服务状态
 curl http://127.0.0.1:18630/health`;
@@ -121,8 +120,6 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
   let choice = savedCfg.mode === 'custom' ? 'custom' : savedCfg.mode === 'offline' ? 'offline' : 'builtin';
   let pingText = '';
   let pingOk = null;
-  let needOfflineDownload = false;
-  let downloadingOffline = false;
   let schemeDraft = savedCfg.scheme || 'http';
   let hostCleanDraft = savedCfg.host || '';
   let hostDraft = formatCustomEndpointInput(savedCfg);
@@ -179,11 +176,6 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
             <button id="btn-set-voice-custom" class="pill-tab${choice === 'custom' ? ' active' : ''}" type="button">自定义中继</button>
           </div>
           <button id="btn-set-voice-ping" class="btn btn-soft btn-sm" type="button">测试</button>
-          ${
-            choice === 'offline' && needOfflineDownload
-              ? `<button id="btn-set-voice-dl" class="btn btn-primary btn-sm" type="button" ${downloadingOffline ? 'disabled' : ''}>${downloadingOffline ? '下载中…' : '下载离线包'}</button>`
-              : ''
-          }
         </div>
       </div>
       ${
@@ -242,43 +234,11 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
         state.voiceConfig = savedCfg;
         notify('已切换为本地离线', 'info');
       }
-      const probe = await api.voice_ping('', 18630, 'offline');
-      if (!boxEl.isConnected) return;
-      if (probe?.code === 'OFFLINE_MODELS_MISSING') {
-        needOfflineDownload = true;
-        pingOk = false;
-        pingText = probe?.error || '未安装离线包';
-      } else if (probe?.ok) {
-        needOfflineDownload = false;
-      }
-      renderBox();
-    });
-
-    $('btn-set-voice-dl')?.addEventListener('click', async () => {
-      if (downloadingOffline) return;
-      downloadingOffline = true;
-      pingText = '下载中…';
-      pingOk = null;
-      renderBox();
-      const res = await api.voice_prepare_offline_models();
-      downloadingOffline = false;
-      if (!boxEl.isConnected) return;
-      if (res?.ok) {
-        needOfflineDownload = false;
-        pingOk = true;
-        pingText = res.statusText || '已就绪';
-        notify('已就绪', 'info');
-      } else {
-        pingOk = false;
-        pingText = res?.error || '下载失败';
-        notify(pingText, 'error');
-      }
       renderBox();
     });
 
     $('btn-set-voice-builtin')?.addEventListener('click', async () => {
       choice = 'builtin';
-      needOfflineDownload = false;
 
       if (voiceTapTracker.tap()) {
         if (savedCfg.mode === 'builtin_cn') {
@@ -320,7 +280,6 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
     $('btn-set-voice-custom')?.addEventListener('click', () => {
       voiceTapTracker.reset();
       choice = 'custom';
-      needOfflineDownload = false;
       pingText = '';
       pingOk = null;
       renderBox();
@@ -364,12 +323,10 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
           : await api.voice_ping(hostCleanDraft, cleanPort, 'custom');
       if (!boxEl.isConnected) return;
       if (res?.ok) {
-        needOfflineDownload = false;
         pingOk = true;
         const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
         pingText = choice === 'builtin' && builtinMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
       } else {
-        needOfflineDownload = choice === 'offline' && res?.code === 'OFFLINE_MODELS_MISSING';
         pingOk = false;
         pingText = res?.error || '连接失败';
       }
@@ -411,17 +368,6 @@ export function bindVoiceSettingsControls({ $, state, notify }) {
       hostDraft = formatCustomEndpointInput(savedCfg);
     }
     portDraft = String(savedCfg.port || (schemeDraft === 'https' ? 443 : 18630));
-    if (choice === 'offline') {
-      api.voice_ping('', 18630, 'offline').then((pr) => {
-        if (!boxEl.isConnected || choice !== 'offline') return;
-        if (pr?.code === 'OFFLINE_MODELS_MISSING') {
-          needOfflineDownload = true;
-          pingOk = false;
-          pingText = pr.error || '未安装离线包';
-          renderBox();
-        }
-      });
-    }
     renderBox();
   });
 }

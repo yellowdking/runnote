@@ -8,7 +8,6 @@ from typing import Any, Callable
 from .voice_plus_api import decode_audio_to_16k_mono
 
 ROOT = Path(__file__).resolve().parents[2]
-IDLE_UNLOAD_SECONDS = 180.0
 SENSEVOICE_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 PARAFORMER_ARCHIVE_URL = SENSEVOICE_ARCHIVE_URL
 SILERO_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx"
@@ -61,9 +60,7 @@ try {
 _ENGINE_LOCK = threading.RLock()
 _asr_cache: dict[str, Any] = {"dir": None, "recognizer": None, "vad_path": None}
 _mt_cache: dict[str, Any] = {"dir": None, "translator": None, "tokenizer": None}
-_last_used_mono: float = 0.0
-_idle_timer: threading.Timer | None = None
-_win32_ocr_ready_cache: bool | None = None
+_last_used_mono, _idle_timer, _warmup_thread, _win32_ocr_ready_cache = 0.0, None, None, None
 _ocr_provider_override: Callable[[bytes, str], dict[str, Any]] | None = None
 _asr_provider_override: Callable[[list[float], int], tuple[str, list[dict[str, Any]]]] | None = None
 _mt_factory_override: Callable[[Path], tuple[Any, Any]] | None = None
@@ -131,8 +128,8 @@ def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
         base_dir = _user_cache_models_dir()
         base_dir.mkdir(parents=True, exist_ok=True)
     asr_dir, nllb_dir = base_dir / "asr", base_dir / "nllb"
-    asr_dir.mkdir(parents=True, exist_ok=True)
-    nllb_dir.mkdir(parents=True, exist_ok=True)
+    for d in (asr_dir, nllb_dir):
+        d.mkdir(parents=True, exist_ok=True)
     if not ((asr_dir / "model.int8.onnx").is_file() and (asr_dir / "tokens.txt").is_file()):
         extract_tar_bz2_selected(_download_file, SENSEVOICE_ARCHIVE_URL, asr_dir, {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"})
     if not (asr_dir / "silero_vad.int8.onnx").is_file():
@@ -153,24 +150,37 @@ def unload_offline_models() -> None:
         had = _asr_cache["recognizer"] is not None or _mt_cache["translator"] is not None
         _asr_cache.update({"dir": None, "recognizer": None, "vad_path": None})
         _mt_cache.update({"dir": None, "translator": None, "tokenizer": None})
-    with contextlib.suppress(Exception):
-        from .voice_plus_api import unload_voice_plus_engines
-        unload_voice_plus_engines()
-    with contextlib.suppress(Exception):
-        from .tts_api import unload_tts_engine
-        unload_tts_engine()
+    for mod_fn in (("voice_plus_api", "unload_voice_plus_engines"), ("tts_api", "unload_tts_engine")):
+        with contextlib.suppress(Exception):
+            getattr(__import__(f"{__package__}.{mod_fn[0]}", fromlist=[mod_fn[1]]), mod_fn[1])()
     if had:
         gc.collect()
 
+unload_offline_engines = unload_offline_models
+
 def _touch_engine_activity() -> None:
-    global _last_used_mono, _idle_timer
+    global _last_used_mono
     _last_used_mono = time.monotonic()
-    if _idle_timer is not None:
-        _idle_timer.cancel()
-    t = threading.Timer(IDLE_UNLOAD_SECONDS, lambda: unload_offline_models() if (time.monotonic() - _last_used_mono) >= (IDLE_UNLOAD_SECONDS - 0.5) else None)
-    t.daemon = True
-    t.start()
-    _idle_timer = t
+
+def warmup_offline_voice_async(models_dir: Path | str | None = None, *, force: bool = False) -> bool:
+    global _warmup_thread
+    if not force and (os.environ.get("RUNNOTE_SELF_TEST", "").strip() == "1" or "--self-test" in sys.argv or (models_dir is None and "unittest" in sys.modules)):
+        return False
+    mdir = Path(models_dir) if models_dir is not None else resolve_offline_models_dir()
+    if not offline_models_ready(mdir):
+        return False
+    with _ENGINE_LOCK:
+        if _asr_cache["recognizer"] is not None and _asr_cache["dir"] == (mdir / "asr") and _mt_cache["translator"] is not None and _mt_cache["dir"] == (mdir / "nllb"):
+            return False
+        if _warmup_thread is not None and _warmup_thread.is_alive():
+            return True
+        def _load_worker(d: Path) -> None:
+            for loader in (_get_asr_engine, _get_mt_engine):
+                with contextlib.suppress(Exception):
+                    loader(d)
+        _warmup_thread = threading.Thread(target=_load_worker, args=(mdir,), name="runnote-offline-voice-warmup", daemon=True)
+        _warmup_thread.start()
+        return True
 
 def _join_ocr_words(words: list[str]) -> str:
     tokens = [w.strip() for w in words if str(w).strip()]
@@ -435,8 +445,7 @@ def offline_translate_text(text: str, target_lang: str, source_lang: str = "auto
     if tgt not in NLLB_LANG_MAP:
         return {"ok": False, "code": "BAD_REQUEST", "error": "不支持的目标语言"}
     raw_src = (source_lang or "auto").strip().lower()
-    src = raw_src if raw_src in NLLB_LANG_MAP else detect_script_lang(clean_text)
-    clean_text, mdir = clean_text[:24000], resolve_offline_models_dir()
+    src, clean_text, mdir = (raw_src if raw_src in NLLB_LANG_MAP else detect_script_lang(clean_text)), clean_text[:24000], resolve_offline_models_dir()
     if _mt_factory_override is None and not offline_models_ready(mdir):
         return {"ok": False, "code": "OFFLINE_MODELS_MISSING", "error": "未安装离线包"}
     t0 = time.perf_counter()
@@ -452,8 +461,7 @@ def offline_translate_text(text: str, target_lang: str, source_lang: str = "auto
                 if not para.strip():
                     out_paragraphs.append("")
                     continue
-                chunks = _split_paragraph_chunks(para)
-                batch = [[src_code] + list(tok.encode(ch, add_special_tokens=False).tokens) + ["</s>"] for ch in chunks]
+                batch = [[src_code] + list(tok.encode(ch, add_special_tokens=False).tokens) + ["</s>"] for ch in _split_paragraph_chunks(para)]
                 results = translator.translate_batch(batch, target_prefix=[[tgt_code]] * len(batch), beam_size=2, max_decoding_length=384)
                 decoded_chunks: list[str] = []
                 for res in results:

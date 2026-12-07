@@ -84,9 +84,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: RunNote-windows-x64
-          path: |
-            dist/RunNote.exe
-            dist/RunNote-windows-x64.zip
+          path: dist/RunNote-windows-x64.zip
           if-no-files-found: error
 
   build-macos-arm64:
@@ -347,10 +345,10 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          test -f RunNote.exe
           test -f RunNote-windows-x64.zip
           test -f RunNote-macos-arm64.dmg
-          sha256sum RunNote* > SHA256SUMS.txt
+          test ! -f RunNote.exe
+          sha256sum RunNote-* > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 

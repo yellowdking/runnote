@@ -10,7 +10,7 @@ from ..vault import DEFAULT_OCR_PORT, VaultLockedError
 from .diag import _decode_data_url, _err, diag_logger
 from .offline_ai import (
     ensure_offline_models, offline_ocr_ping, offline_ocr_recognize_bytes,
-    offline_transcribe_bytes, offline_translate_text, offline_voice_ping,
+    offline_transcribe_bytes, offline_translate_text, offline_voice_ping, warmup_offline_voice_async,
 )
 from .relay_gate import RelayGate
 
@@ -308,6 +308,8 @@ class AiServicesApiMixin:
             clear_voice_session_cache()
             p_in = port if port not in (None, "", 0, "0") else None
             saved = self._vault.save_voice_config(host=host, port=p_in, mode=mode, scheme=scheme)
+            if saved.get("mode") == "offline":
+                warmup_offline_voice_async()
             diag_logger.record("VOICE", "VOICE-CONFIG_SAVE", "voice_save_config", ok=True, detail=f"mode={saved.get('mode')}")
             return {"ok": True, **saved}
         return self._safe_call(_run)
@@ -331,6 +333,7 @@ class AiServicesApiMixin:
         t0 = time.monotonic()
         try:
             ensure_offline_models()
+            warmup_offline_voice_async()
             res = offline_voice_ping()
             diag_logger.record("VOICE", "VOICE-OFFLINE_PREP", "voice_prepare_offline_models", ok=bool(res.get("ok")), duration_ms=(time.monotonic() - t0) * 1000.0)
             return res
