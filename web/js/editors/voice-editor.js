@@ -691,6 +691,8 @@ export function mountVoiceClipController({
 
   let transcribing = false;
   let transcribeProgress = '';
+  let denoising = false;
+  let speakerFilter = 'all';
   let translating = false;
   let selectedLang = state.translation?.targetLang || 'en';
   let addingAnn = false;
@@ -1060,9 +1062,51 @@ export function mountVoiceClipController({
     transcribeProgress = '';
     state.transcript = allTexts.join('\n').trim();
     state.transcriptSegments = allSegs;
+    speakerFilter = 'all';
     emit();
     render();
     ctx.onNotify?.(state.transcript ? '转写完成' : '未识别到语音内容', state.transcript ? 'info' : 'warn');
+  }
+
+  async function runDenoiseAll() {
+    if (denoising || !state.segments.length) return;
+    const fn = api?.denoiseVoiceAsset || api?.denoise_voice_asset;
+    if (!fn) {
+      ctx.onNotify?.('当前环境不支持降噪', 'error');
+      return;
+    }
+    pausePlayback();
+    denoising = true;
+    render();
+    let okCount = 0;
+    for (let i = 0; i < state.segments.length; i++) {
+      if (destroyed) return;
+      const seg = state.segments[i];
+      if (!seg?.assetId) continue;
+      const res = await fn(seg.assetId);
+      if (res?.ok && res.assetId) {
+        segUrlCache.delete(seg.assetId);
+        state.segments[i] = {
+          ...seg,
+          assetId: res.assetId,
+          mime: res.mime || 'audio/wav',
+          durationMs: Number(res.durationMs) || seg.durationMs,
+        };
+        okCount += 1;
+      } else {
+        denoising = false;
+        render();
+        ctx.onNotify?.(res?.error || '降噪失败', 'error');
+        return;
+      }
+    }
+    denoising = false;
+    if (destroyed) return;
+    if (okCount > 0) {
+      emit();
+      ctx.onNotify?.('已降噪', 'info');
+    }
+    render();
   }
 
   async function runTranslateTranscript(lang) {
@@ -1123,6 +1167,11 @@ export function mountVoiceClipController({
             <button type="button" class="btn btn-primary btn-sm" data-v-act="rec-start">${VOICE_ICON_SVG}<span>${hasAudio ? '继续录音' : '开始录音'}</span></button>
             <button type="button" class="btn btn-soft btn-sm" data-v-act="import-audio">导入音频</button>
             ${hasAudio ? `<button type="button" class="btn btn-soft btn-sm" data-v-act="add-ann">+ 批注</button>` : ''}
+            ${
+              hasAudio
+                ? `<button type="button" class="btn btn-soft btn-sm" data-v-act="denoise" ${denoising ? 'disabled' : ''}>${denoising ? '降噪中…' : '降噪'}</button>`
+                : ''
+            }
             ${
               hasAudio
                 ? `<button type="button" class="btn btn-soft btn-sm" data-v-act="transcribe" ${transcribing ? 'disabled' : ''}>${escapeHtml(transcribeProgress || '转文字')}</button>`
@@ -1188,7 +1237,7 @@ export function mountVoiceClipController({
                 }
               </div>
             </div>
-            ${renderTranscriptSegmentsHtml(state.transcriptSegments, escapeHtml)}
+            ${renderTranscriptSegmentsHtml(state.transcriptSegments, escapeHtml, speakerFilter)}
             ${
               !compact || state.transcript
                 ? `<textarea class="voice-textarea" data-v-transcript ${readOnly ? 'readonly' : ''} placeholder="点击「转文字」识别普通话语音，也可直接编辑…">${escapeHtml(state.transcript)}</textarea>`
@@ -1356,6 +1405,13 @@ export function mountVoiceClipController({
       return;
     }
 
+    const spkBtn = e.target.closest('[data-v-spk]');
+    if (spkBtn) {
+      speakerFilter = spkBtn.dataset.vSpk || 'all';
+      render();
+      return;
+    }
+
     const delAnnBtn = e.target.closest('[data-v-del-ann]');
     if (delAnnBtn && !readOnly) {
       const id = delAnnBtn.dataset.vDelAnn;
@@ -1408,6 +1464,8 @@ export function mountVoiceClipController({
       render();
     } else if (act === 'transcribe') {
       await runTranscribeAll();
+    } else if (act === 'denoise') {
+      await runDenoiseAll();
     } else if (act === 'translate') {
       await runTranslateTranscript(selectedLang);
     } else if (act === 'copy-transcript') {

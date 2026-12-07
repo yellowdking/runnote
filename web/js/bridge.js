@@ -141,7 +141,7 @@ function browserFallback(method, ...args) {
         unlocked: _fb.unlocked,
         authMode: _fb.authMode,
         dataDir: '.\\RunNoteConfig (预览模式)',
-        appVersion: '4.2.0',
+        appVersion: '4.3.0',
         isPortable: true,
       };
     case 'init_vault': {
@@ -386,12 +386,13 @@ function browserFallback(method, ...args) {
           if (scope === 'voice' && n.type !== 'voice') return false;
           if (scope === 'attachment' && !(n.content?.docAttachments?.length > 0)) return false;
           if (scope === 'ocr' && !n.ocrText) return false;
+          if (scope === 'image_semantic') return false;
           return !q || String(n.title || '').toLowerCase().includes(q);
         })
         .map((n) => ({
           ..._fbSummary(n),
           snippet: n.title,
-          matchSource: scope === 'attachment' || scope === 'voice' || scope === 'ocr' ? scope : 'content',
+          matchSource: ['attachment', 'voice', 'ocr', 'image_semantic'].includes(scope) ? scope : 'content',
         }));
       return { ok: true, results };
     }
@@ -1059,6 +1060,10 @@ function browserFallback(method, ...args) {
       a.click();
       return { ok: true };
     }
+    case 'get_related_notes':
+      return { ok: true, related: [] };
+    case 'beautify_sketch_strokes':
+      return { ok: true, strokes: structuredClone(args[0] || []), convertedCount: 0 };
     default:
       return { ok: false, error: `预览模式暂不支持 ${method}` };
   }
@@ -1317,6 +1322,32 @@ export const api = {
     callPy('remove_note_lock', noteId, passcode, useBiometrics),
   removeNoteLock: (noteId, passcode = '', useBiometrics = false) =>
     callPy('remove_note_lock', noteId, passcode, useBiometrics),
+
+  /* ---------- v4.3 离线声纹降噪、版面识表公式、自然朗读、搜图推荐、涂鸦规整与内嵌视频 ---------- */
+  denoise_voice_asset: (assetId) => callPy('denoise_voice_asset', assetId),
+  denoiseVoiceAsset: (assetId) => callPy('denoise_voice_asset', assetId),
+  ocr_recognize_structured: (assetId = '', dataUrl = '') =>
+    callPy('ocr_recognize_structured', assetId, dataUrl),
+  ocrRecognizeStructured: (assetId = '', dataUrl = '') =>
+    callPy('ocr_recognize_structured', assetId, dataUrl),
+  tts_speak_text: (text, speed = 1.0, sid = 18) => callPy('tts_speak_text', text, speed, sid),
+  ttsSpeakText: (text, speed = 1.0, sid = 18) => callPy('tts_speak_text', text, speed, sid),
+  get_related_notes: (noteId, limit = 4) => callPy('get_related_notes', noteId, limit),
+  getRelatedNotes: (noteId, limit = 4) => callPy('get_related_notes', noteId, limit),
+  beautify_sketch_strokes: (strokes = []) => callPy('beautify_sketch_strokes', strokes),
+  beautifySketchStrokes: (strokes = []) => callPy('beautify_sketch_strokes', strokes),
+  recognize_sketch_handwriting: (noteId = '', strokes = null, dataUrl = '') =>
+    callPy('recognize_sketch_handwriting', noteId, strokes, dataUrl),
+  recognizeSketchHandwriting: (noteId = '', strokes = null, dataUrl = '') =>
+    callPy('recognize_sketch_handwriting', noteId, strokes, dataUrl),
+  import_video_attachment: (dataUrl = '', filePath = '', fileName = '') =>
+    callPy('import_video_attachment', dataUrl, filePath, fileName),
+  importVideoAttachment: (dataUrl = '', filePath = '', fileName = '') =>
+    callPy('import_video_attachment', dataUrl, filePath, fileName),
+  extract_video_subtitles: (assetId, diarize = true) =>
+    callPy('extract_video_subtitles', assetId, diarize),
+  extractVideoSubtitles: (assetId, diarize = true) =>
+    callPy('extract_video_subtitles', assetId, diarize),
 };
 
 export function exportDiagnostics() {
