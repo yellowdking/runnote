@@ -3,6 +3,37 @@
  */
 
 export const IMAGE_DRAG_DEADZONE_PX = 3;
+export const TOUCH_LONG_PRESS_OCR_MS = 460;
+export const WRAP_PREVIEW_LABELS = { left: '左环绕', right: '右环绕', none: '上下包裹' };
+
+export function resolveImageDragWrapMode(relXRatio) {
+  const r = Math.max(0, Math.min(1, Number.isFinite(Number(relXRatio)) ? Number(relXRatio) : 0.5));
+  if (r < 0.33) return 'left';
+  if (r > 0.67) return 'right';
+  return 'none';
+}
+
+export function applyFigureWrapMode(fig, nextWrap) {
+  if (!fig) return 'none';
+  const mode = nextWrap === 'left' || nextWrap === 'right' ? nextWrap : 'none';
+  if (mode === 'left' || mode === 'right') {
+    fig.dataset.wrap = mode;
+    if ((Number(fig.dataset.width) || 100) > 65) {
+      fig.dataset.width = '45';
+      fig.style.width = '45%';
+    }
+  } else {
+    fig.removeAttribute('data-wrap');
+  }
+  return mode;
+}
+
+export function computePinchImageWidthPct(startPct, scaleRatio, isWrapped = false) {
+  const maxPct = isWrapped ? 65 : 100;
+  const base = Math.max(20, Math.min(maxPct, Number.isFinite(Number(startPct)) ? Number(startPct) : 100));
+  const ratio = Number.isFinite(Number(scaleRatio)) && scaleRatio > 0 ? Number(scaleRatio) : 1;
+  return Math.max(20, Math.min(maxPct, base * ratio));
+}
 
 export function parseImageAltMeta(rawAlt = '') {
   const s = String(rawAlt || '').trim();
@@ -302,11 +333,17 @@ export function bindImageLayoutController({
   getHoveredFigure,
   clearHoveredFigure,
   onSelectFigure,
+  onContextOcrFigure,
   emitChange,
 }) {
   let suppressImgClickUntil = 0;
   let resizeSession = null;
   let moveSession = null;
+  let wheelPinchState = null;
+  let gesturePinchState = null;
+  let touchPinchSession = null;
+  let touchLongPress = null;
+  const activeTouches = new Map();
 
   const clearSelectedFigures = (exceptFig = null) => {
     editable.querySelectorAll('figure.text-image-wrap.is-selected').forEach((el) => {
@@ -328,6 +365,47 @@ export function bindImageLayoutController({
     }
     badge.textContent = `${pct}%`;
     return badge;
+  };
+
+  const cancelTouchLongPress = () => {
+    if (touchLongPress?.timer) clearTimeout(touchLongPress.timer);
+    touchLongPress = null;
+  };
+
+  const clearWheelPinchState = (commit = false) => {
+    if (!wheelPinchState) return;
+    if (wheelPinchState.timer) clearTimeout(wheelPinchState.timer);
+    const { fig, floatPct } = wheelPinchState;
+    wheelPinchState = null;
+    if (fig) {
+      const finalPct = Math.round(floatPct);
+      fig.dataset.width = String(finalPct);
+      fig.style.width = `${finalPct}%`;
+      fig.classList.remove('is-resizing');
+      fig.querySelector('.text-img-size-badge')?.remove();
+    }
+    if (commit) emitChange({ immediateHistory: false });
+  };
+
+  const cleanupMoveSession = () => {
+    if (!moveSession) return null;
+    const prev = moveSession;
+    moveSession = null;
+    prev.dropLine?.remove();
+    prev.wrapBadge?.remove();
+    prev.fig?.classList.remove('is-moving-source');
+    return prev;
+  };
+
+  const measureEditableContentBox = () => {
+    const edRect = editable.getBoundingClientRect();
+    const cs = window.getComputedStyle(editable);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const contentLeft = edRect.left + padL;
+    const rawW = (edRect.width > 0 ? edRect.width : editable.clientWidth) - padL - padR;
+    const contentWidth = Math.max(180, rawW || 716);
+    return { contentLeft, contentWidth };
   };
 
   const measureFigureResizeContext = (fig) => {
@@ -357,23 +435,121 @@ export function bindImageLayoutController({
     });
   };
 
+  const startMoveSession = (fig, startX, startY, initialMoved = false) => {
+    cleanupMoveSession();
+    selectFigure(fig);
+    const dropLine = document.createElement('div');
+    dropLine.className = 'note-drop-line';
+    const wrapBadge = document.createElement('div');
+    wrapBadge.className = 'note-drop-wrap-badge';
+    document.body.appendChild(dropLine);
+    document.body.appendChild(wrapBadge);
+    fig.classList.add('is-moving-source');
+    imgActionsPill.classList.add('hidden');
+    moveSession = {
+      fig,
+      dropLine,
+      wrapBadge,
+      targetBlock: null,
+      placeAfter: false,
+      wrapMode: fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right' ? fig.dataset.wrap : 'none',
+      moved: Boolean(initialMoved),
+      startX,
+      startY,
+    };
+  };
+
+  const updateMoveSessionAt = (clientX, clientY) => {
+    if (!moveSession) return;
+    if (Math.hypot(clientX - moveSession.startX, clientY - moveSession.startY) > 4) {
+      moveSession.moved = true;
+    }
+    const { contentLeft, contentWidth } = measureEditableContentBox();
+    const relX = Math.max(0, Math.min(1, (clientX - contentLeft) / contentWidth));
+    const wrapMode = resolveImageDragWrapMode(relX);
+    moveSession.wrapMode = wrapMode;
+    moveSession.wrapBadge.textContent = WRAP_PREVIEW_LABELS[wrapMode] || '上下包裹';
+
+    const blocks = [...editable.children].filter((el) => el !== moveSession.fig);
+    if (!blocks.length) {
+      const figRect = moveSession.fig.getBoundingClientRect();
+      const previewW = wrapMode === 'none' ? contentWidth : Math.round(contentWidth * 0.45);
+      const lineLeft =
+        wrapMode === 'right' ? contentLeft + contentWidth - previewW : contentLeft;
+      const lineY = figRect.top;
+      moveSession.targetBlock = null;
+      moveSession.placeAfter = false;
+      moveSession.dropLine.style.display = 'block';
+      moveSession.dropLine.style.left = `${lineLeft}px`;
+      moveSession.dropLine.style.width = `${previewW}px`;
+      moveSession.dropLine.style.top = `${lineY - 1}px`;
+      moveSession.wrapBadge.style.display = 'block';
+      moveSession.wrapBadge.style.left = `${lineLeft + previewW / 2}px`;
+      moveSession.wrapBadge.style.top = `${Math.max(58, lineY - 6)}px`;
+      return;
+    }
+
+    if (wrapMode === 'left' || wrapMode === 'right') {
+      let wrapBlock = blocks[0];
+      let bestDist = Infinity;
+      for (const blk of blocks) {
+        const r = blk.getBoundingClientRect();
+        const dist = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+        if (dist < bestDist) {
+          bestDist = dist;
+          wrapBlock = blk;
+          if (dist === 0) break;
+        }
+      }
+      const br = wrapBlock.getBoundingClientRect();
+      const previewW = Math.round(contentWidth * 0.45);
+      const lineLeft = wrapMode === 'left' ? contentLeft : contentLeft + contentWidth - previewW;
+      const lineY = br.top;
+      moveSession.targetBlock = wrapBlock;
+      moveSession.placeAfter = false;
+      moveSession.dropLine.style.display = 'block';
+      moveSession.dropLine.style.left = `${lineLeft}px`;
+      moveSession.dropLine.style.width = `${previewW}px`;
+      moveSession.dropLine.style.top = `${lineY - 1}px`;
+      moveSession.wrapBadge.style.display = 'block';
+      moveSession.wrapBadge.style.left = `${lineLeft + previewW / 2}px`;
+      moveSession.wrapBadge.style.top = `${Math.max(58, lineY - 6)}px`;
+      return;
+    }
+
+    let bestBlock = blocks[blocks.length - 1];
+    let after = true;
+    let lineY = bestBlock.getBoundingClientRect().bottom;
+    for (const blk of blocks) {
+      const r = blk.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      if (clientY < mid) {
+        bestBlock = blk;
+        after = false;
+        lineY = r.top;
+        break;
+      }
+      bestBlock = blk;
+      after = true;
+      lineY = r.bottom;
+    }
+    moveSession.targetBlock = bestBlock;
+    moveSession.placeAfter = after;
+    moveSession.dropLine.style.display = 'block';
+    moveSession.dropLine.style.left = `${contentLeft}px`;
+    moveSession.dropLine.style.width = `${contentWidth}px`;
+    moveSession.dropLine.style.top = `${lineY - 1}px`;
+    moveSession.wrapBadge.style.display = 'block';
+    moveSession.wrapBadge.style.left = `${contentLeft + contentWidth / 2}px`;
+    moveSession.wrapBadge.style.top = `${Math.max(58, lineY - 6)}px`;
+  };
+
   imgActionsPill.addEventListener('click', (e) => {
     const fig = getHoveredFigure?.();
     if (!fig) return;
     const wrapBtn = e.target.closest('[data-img-wrap]');
     if (wrapBtn) {
-      const nextWrap = wrapBtn.dataset.imgWrap;
-      const prevWrap = fig.dataset.wrap || 'none';
-      if (nextWrap === 'none') {
-        fig.removeAttribute('data-wrap');
-      } else {
-        fig.dataset.wrap = nextWrap;
-        const curW = Number(fig.dataset.width) || 100;
-        if (prevWrap === 'none' && curW > 65) {
-          fig.dataset.width = '45';
-          fig.style.width = '45%';
-        }
-      }
+      applyFigureWrapMode(fig, wrapBtn.dataset.imgWrap);
       syncWrapButtons(fig);
       emitChange();
       return;
@@ -393,8 +569,145 @@ export function bindImageLayoutController({
     }
   };
 
+  const onContextMenu = (e) => {
+    const fig = e.target.closest('figure.text-image-wrap');
+    if (!fig || !editable.contains(fig)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cancelTouchLongPress();
+    resizeSession = null;
+    cleanupMoveSession();
+    imgActionsPill.classList.add('hidden');
+    selectFigure(fig);
+    onContextOcrFigure?.(fig, {
+      left: e.clientX,
+      right: e.clientX,
+      top: e.clientY,
+      bottom: e.clientY,
+    });
+  };
+
+  const onWheel = (e) => {
+    if (!e.ctrlKey) return;
+    const fig = e.target.closest('figure.text-image-wrap');
+    if (!fig || !editable.contains(fig)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    imgActionsPill.classList.add('hidden');
+    selectFigure(fig);
+
+    const isWrapped = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right';
+    const maxPct = isWrapped ? 65 : 100;
+    if (!wheelPinchState || wheelPinchState.fig !== fig) {
+      clearWheelPinchState(false);
+      const { startPct } = measureFigureResizeContext(fig);
+      wheelPinchState = {
+        fig,
+        floatPct: Math.max(20, Math.min(maxPct, startPct)),
+        timer: null,
+      };
+    }
+    const rawDy = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
+    const clampedDy = Math.max(-60, Math.min(60, rawDy));
+    const nextRaw = Math.max(20, Math.min(maxPct, wheelPinchState.floatPct - clampedDy * 0.35));
+    wheelPinchState.floatPct = nextRaw;
+    const pct = Math.round(nextRaw);
+    fig.dataset.width = String(pct);
+    fig.style.width = `${nextRaw.toFixed(2)}%`;
+    fig.classList.add('is-resizing');
+    ensureResizeBadge(fig, pct);
+    if (wheelPinchState.timer) clearTimeout(wheelPinchState.timer);
+    wheelPinchState.timer = setTimeout(() => {
+      clearWheelPinchState(true);
+    }, 350);
+  };
+
+  const onGestureStart = (e) => {
+    const fig = e.target.closest?.('figure.text-image-wrap');
+    if (!fig || !editable.contains(fig)) return;
+    e.preventDefault();
+    imgActionsPill.classList.add('hidden');
+    selectFigure(fig);
+    const { startPct, initW } = measureFigureResizeContext(fig);
+    fig.classList.add('is-resizing');
+    ensureResizeBadge(fig, initW);
+    gesturePinchState = { fig, startPct, lastPct: initW };
+  };
+
+  const onGestureChange = (e) => {
+    if (!gesturePinchState) return;
+    e.preventDefault();
+    const { fig, startPct } = gesturePinchState;
+    const isWrapped = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right';
+    const rawPct = computePinchImageWidthPct(startPct, e.scale || 1, isWrapped);
+    const pct = Math.round(rawPct);
+    gesturePinchState.lastPct = pct;
+    fig.dataset.width = String(pct);
+    fig.style.width = `${rawPct.toFixed(2)}%`;
+    ensureResizeBadge(fig, pct);
+  };
+
+  const onGestureEnd = () => {
+    if (!gesturePinchState) return;
+    const { fig, lastPct } = gesturePinchState;
+    gesturePinchState = null;
+    fig.dataset.width = String(lastPct);
+    fig.style.width = `${lastPct}%`;
+    fig.classList.remove('is-resizing');
+    fig.querySelector('.text-img-size-badge')?.remove();
+    emitChange({ immediateHistory: false });
+  };
+
   const onPointerDown = (e) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === 'touch') {
+      const touchFig = e.target.closest('figure.text-image-wrap');
+      if (touchFig && editable.contains(touchFig)) {
+        activeTouches.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY, fig: touchFig });
+        if (activeTouches.size >= 2) {
+          cancelTouchLongPress();
+          resizeSession = null;
+          cleanupMoveSession();
+          const pts = [...activeTouches.values()];
+          const fig = pts[0].fig;
+          selectFigure(fig);
+          imgActionsPill.classList.add('hidden');
+          const startDist = Math.max(24, Math.hypot(pts[1].clientX - pts[0].clientX, pts[1].clientY - pts[0].clientY));
+          const { startPct, initW } = measureFigureResizeContext(fig);
+          fig.classList.add('is-resizing');
+          touchPinchSession = {
+            fig,
+            startDist,
+            startPct,
+            lastPct: initW,
+            badge: ensureResizeBadge(fig, initW),
+          };
+          e.preventDefault();
+          return;
+        }
+        if (!e.target.closest('.text-img-move-handle, .text-img-resize-handle')) {
+          cancelTouchLongPress();
+          const sx = e.clientX;
+          const sy = e.clientY;
+          const pid = e.pointerId;
+          touchLongPress = {
+            pointerId: pid,
+            fig: touchFig,
+            startX: sx,
+            startY: sy,
+            timer: setTimeout(() => {
+              touchLongPress = null;
+              if (resizeSession && !resizeSession.started) resizeSession = null;
+              suppressImgClickUntil = Date.now() + 400;
+              imgActionsPill.classList.add('hidden');
+              selectFigure(touchFig);
+              onContextOcrFigure?.(touchFig, { left: sx, right: sx, top: sy, bottom: sy });
+            }, TOUCH_LONG_PRESS_OCR_MS),
+          };
+        }
+      }
+    }
+
+    if (e.button !== 0 && e.pointerType !== 'touch') return;
 
     const mh = e.target.closest('.text-img-move-handle');
     if (mh) {
@@ -402,20 +715,8 @@ export function bindImageLayoutController({
       if (!fig) return;
       e.preventDefault();
       e.stopPropagation();
-      selectFigure(fig);
-      const dropLine = document.createElement('div');
-      dropLine.className = 'note-drop-line';
-      document.body.appendChild(dropLine);
-      fig.classList.add('is-moving-source');
-      moveSession = {
-        fig,
-        dropLine,
-        targetBlock: null,
-        placeAfter: false,
-        moved: false,
-        startY: e.clientY,
-      };
-      imgActionsPill.classList.add('hidden');
+      cancelTouchLongPress();
+      startMoveSession(fig, e.clientX, e.clientY, false);
       return;
     }
 
@@ -425,6 +726,7 @@ export function bindImageLayoutController({
       if (!fig) return;
       e.preventDefault();
       e.stopPropagation();
+      cancelTouchLongPress();
       selectFigure(fig);
       try {
         rh.setPointerCapture?.(e.pointerId);
@@ -435,6 +737,7 @@ export function bindImageLayoutController({
       resizeSession = {
         fig,
         handle: rh,
+        fromHandle: true,
         pointerId: e.pointerId,
         badge,
         downX: e.clientX,
@@ -453,12 +756,13 @@ export function bindImageLayoutController({
 
     const fig = e.target.closest('figure.text-image-wrap');
     if (fig && editable.contains(fig)) {
-      e.preventDefault();
+      if (e.pointerType !== 'touch') e.preventDefault();
       selectFigure(fig);
       const { contentWidth, startPct, initW } = measureFigureResizeContext(fig);
       resizeSession = {
         fig,
         handle: fig,
+        fromHandle: false,
         pointerId: e.pointerId,
         badge: null,
         downX: e.clientX,
@@ -475,13 +779,57 @@ export function bindImageLayoutController({
   };
 
   const onPointerMove = (e) => {
+    if (e.pointerType === 'touch' && activeTouches.has(e.pointerId)) {
+      const rec = activeTouches.get(e.pointerId);
+      rec.clientX = e.clientX;
+      rec.clientY = e.clientY;
+      if (touchLongPress && touchLongPress.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - touchLongPress.startX, e.clientY - touchLongPress.startY) > 8) {
+          cancelTouchLongPress();
+        }
+      }
+      if (touchPinchSession && activeTouches.size >= 2) {
+        e.preventDefault();
+        const pts = [...activeTouches.values()];
+        const dist = Math.max(12, Math.hypot(pts[1].clientX - pts[0].clientX, pts[1].clientY - pts[0].clientY));
+        const { fig, startDist, startPct } = touchPinchSession;
+        const isWrapped = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right';
+        const rawPct = computePinchImageWidthPct(startPct, dist / startDist, isWrapped);
+        const pct = Math.round(rawPct);
+        touchPinchSession.lastPct = pct;
+        fig.dataset.width = String(pct);
+        fig.style.width = `${rawPct.toFixed(2)}%`;
+        if (touchPinchSession.badge) touchPinchSession.badge.textContent = `${pct}%`;
+        return;
+      }
+    }
+
     if (resizeSession) {
       if (e.pointerId !== undefined && resizeSession.pointerId !== undefined && e.pointerId !== resizeSession.pointerId) {
         return;
       }
       if (!resizeSession.started) {
-        const dist = Math.hypot(e.clientX - resizeSession.downX, e.clientY - resizeSession.downY);
+        const dx0 = e.clientX - resizeSession.downX;
+        const dy0 = e.clientY - resizeSession.downY;
+        const absDx = Math.abs(dx0);
+        const absDy = Math.abs(dy0);
+        const dist = Math.hypot(dx0, dy0);
         if (dist < IMAGE_DRAG_DEADZONE_PX) return;
+        if (!resizeSession.fromHandle && absDx < 8 && absDy >= 12 && absDy > absDx * 1.45) {
+          cancelTouchLongPress();
+          const movingFig = resizeSession.fig;
+          const sx = resizeSession.downX;
+          const sy = resizeSession.downY;
+          resizeSession = null;
+          startMoveSession(movingFig, sx, sy, true);
+          e.preventDefault();
+          updateMoveSessionAt(e.clientX, e.clientY);
+          return;
+        }
+        if (!resizeSession.fromHandle && absDx < absDy * 0.7 && absDx < 8) {
+          return;
+        }
+        cancelTouchLongPress();
         resizeSession.started = true;
         resizeSession.anchorX = e.clientX;
         resizeSession.anchorY = e.clientY;
@@ -507,41 +855,32 @@ export function bindImageLayoutController({
       if (resizeSession.badge) resizeSession.badge.textContent = `${pct}%`;
       return;
     }
+
     if (moveSession) {
       e.preventDefault();
-      if (Math.abs(e.clientY - moveSession.startY) > 4) moveSession.moved = true;
-      const blocks = [...editable.children].filter((el) => el !== moveSession.fig);
-      const edRect = editable.getBoundingClientRect();
-      if (!blocks.length) {
-        moveSession.dropLine.style.display = 'none';
-        return;
-      }
-      let bestBlock = blocks[blocks.length - 1];
-      let after = true;
-      let lineY = bestBlock.getBoundingClientRect().bottom;
-      for (const blk of blocks) {
-        const r = blk.getBoundingClientRect();
-        const mid = r.top + r.height / 2;
-        if (e.clientY < mid) {
-          bestBlock = blk;
-          after = false;
-          lineY = r.top;
-          break;
-        }
-        bestBlock = blk;
-        after = true;
-        lineY = r.bottom;
-      }
-      moveSession.targetBlock = bestBlock;
-      moveSession.placeAfter = after;
-      moveSession.dropLine.style.display = 'block';
-      moveSession.dropLine.style.left = `${edRect.left}px`;
-      moveSession.dropLine.style.width = `${edRect.width}px`;
-      moveSession.dropLine.style.top = `${lineY - 1}px`;
+      updateMoveSessionAt(e.clientX, e.clientY);
     }
   };
 
   const onPointerUp = (e) => {
+    if (e && e.pointerType === 'touch') {
+      if (touchLongPress && touchLongPress.pointerId === e.pointerId) {
+        cancelTouchLongPress();
+      }
+      activeTouches.delete(e.pointerId);
+      if (touchPinchSession && activeTouches.size < 2) {
+        const ps = touchPinchSession;
+        touchPinchSession = null;
+        ps.fig.dataset.width = String(ps.lastPct);
+        ps.fig.style.width = `${ps.lastPct}%`;
+        ps.fig.classList.remove('is-resizing');
+        ps.badge?.remove();
+        suppressImgClickUntil = Date.now() + 280;
+        emitChange({ immediateHistory: false });
+        return;
+      }
+    }
+
     if (resizeSession) {
       if (e && e.pointerId !== undefined && resizeSession.pointerId !== undefined && e.pointerId !== resizeSession.pointerId) {
         return;
@@ -564,20 +903,28 @@ export function bindImageLayoutController({
         onSelectFigure?.(session.fig);
       }
     }
+
     if (moveSession) {
-      const { fig, dropLine, targetBlock, placeAfter, moved } = moveSession;
-      dropLine.remove();
-      fig.classList.remove('is-moving-source');
-      moveSession = null;
+      const prev = cleanupMoveSession();
       suppressImgClickUntil = Date.now() + 280;
-      if (moved && targetBlock && editable.contains(targetBlock)) {
-        if (placeAfter) targetBlock.after(fig);
-        else targetBlock.before(fig);
+      if (prev && prev.moved) {
+        const { fig, targetBlock, placeAfter, wrapMode } = prev;
+        const appliedWrap = applyFigureWrapMode(fig, wrapMode);
+        if (targetBlock && editable.contains(targetBlock)) {
+          if (appliedWrap === 'left' || appliedWrap === 'right') {
+            targetBlock.before(fig);
+          } else if (placeAfter) {
+            targetBlock.after(fig);
+          } else {
+            targetBlock.before(fig);
+          }
+        }
         if (editable.lastElementChild === fig) {
           const p = document.createElement('p');
           p.innerHTML = '<br>';
           fig.after(p);
         }
+        syncWrapButtons(fig);
         emitChange();
       }
     }
@@ -591,6 +938,11 @@ export function bindImageLayoutController({
 
   document.addEventListener('pointerdown', onDocPointerDown, true);
   editable.addEventListener('pointerdown', onPointerDown);
+  editable.addEventListener('contextmenu', onContextMenu);
+  editable.addEventListener('wheel', onWheel, { passive: false });
+  editable.addEventListener('gesturestart', onGestureStart);
+  editable.addEventListener('gesturechange', onGestureChange);
+  editable.addEventListener('gestureend', onGestureEnd);
   editable.addEventListener('dragstart', onDragStart);
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
@@ -602,8 +954,17 @@ export function bindImageLayoutController({
     syncWrapButtons,
     shouldSuppressImageClick: () => Date.now() < suppressImgClickUntil,
     destroy() {
+      cancelTouchLongPress();
+      clearWheelPinchState(false);
+      cleanupMoveSession();
+      activeTouches.clear();
       document.removeEventListener('pointerdown', onDocPointerDown, true);
       editable.removeEventListener('pointerdown', onPointerDown);
+      editable.removeEventListener('contextmenu', onContextMenu);
+      editable.removeEventListener('wheel', onWheel);
+      editable.removeEventListener('gesturestart', onGestureStart);
+      editable.removeEventListener('gesturechange', onGestureChange);
+      editable.removeEventListener('gestureend', onGestureEnd);
       editable.removeEventListener('dragstart', onDragStart);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
