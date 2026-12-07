@@ -77,8 +77,8 @@ class TestV440PureLocalAi(unittest.TestCase):
         offline_ai.unload_offline_models()
 
     def test_01_zero_remote_ocr_or_voice_endpoints_in_runnote_and_web(self) -> None:
-        self.assertEqual(runnote.__version__, "4.5.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.5.0")
+        self.assertEqual(runnote.__version__, "4.6.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.6.0")
 
         forbidden_tokens = (
             ".".join(("43", "155", "231", "14")),
@@ -107,7 +107,7 @@ class TestV440PureLocalAi(unittest.TestCase):
                     self.assertNotIn(tok, text, f"Forbidden remote OCR/Voice token {tok!r} found in {fp}")
 
     def test_02_legacy_config_enc_builtin_and_custom_upgrade_to_offline(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             data_dir = Path(tmp) / "RunNoteConfig"
             vm = VaultManager(data_dir, kdf_params=FAST_KDF)
             vm.init_vault("password", "UpgradePass440")
@@ -165,7 +165,7 @@ class TestV440PureLocalAi(unittest.TestCase):
             self.assertEqual(disk_cfg_b["voice"], {"mode": "offline"})
 
     def test_03_out_of_the_box_pure_local_ocr_pdf_voice_translate_and_intact_sync_relay(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             base = Path(tmp)
             vm = VaultManager(base / "FreshVault", kdf_params=FAST_KDF)
             vm.init_vault("local", "")
