@@ -1088,7 +1088,7 @@ export function createEditor(container, note, ctx) {
           commitHistoryNow();
           ctx.onChange(getContent());
           await ctx.onFlushSave?.();
-          const rep = await ctx.api.replace_note_asset(note.id, oldAssetId, warpedUrl, 'image/jpeg');
+          const rep = await ctx.api.replace_note_asset(note.id, oldAssetId, warpedUrl, 'image/png');
           if (rep?.ok && rep.newAssetId) {
             fig.dataset.assetId = rep.newAssetId;
             const imgEl = fig.querySelector('img');
