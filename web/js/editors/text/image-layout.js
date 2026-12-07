@@ -31,7 +31,7 @@ export function applyFigureWrapMode(fig, nextWrap) {
 export function computePinchImageWidthPct(startPct, scaleRatio, isWrapped = false) {
   const maxPct = isWrapped ? 65 : 100;
   const base = Math.max(20, Math.min(maxPct, Number.isFinite(Number(startPct)) ? Number(startPct) : 100));
-  const ratio = Number.isFinite(Number(scaleRatio)) && scaleRatio > 0 ? Number(scaleRatio) : 1;
+  const ratio = Number.isFinite(Number(scaleRatio)) && Number(scaleRatio) > 0 ? Number(scaleRatio) : 1;
   return Math.max(20, Math.min(maxPct, base * ratio));
 }
 
