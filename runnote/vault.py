@@ -202,6 +202,11 @@ class VaultManager:
 
         return migrate_ocr_config_dict(loaded_ocr)
 
+    def _migrate_voice_config_dict(self, loaded_voice: Any) -> tuple[dict[str, Any], bool]:
+        from .voice_client import migrate_voice_config_dict
+
+        return migrate_voice_config_dict(loaded_voice)
+
     def _ensure_index_sort_orders(self) -> bool:
         """Ensure every index entry has numeric sortOrder & sync summary fields."""
         changed = False
@@ -376,8 +381,11 @@ class VaultManager:
                 merged = default_config()
                 if isinstance(loaded_cfg, dict):
                     loaded_ocr = loaded_cfg.get("ocr")
+                    loaded_voice = loaded_cfg.get("voice")
                     merged.update(loaded_cfg)
-                    merged["ocr"], cfg_migrated = self._migrate_ocr_config_dict(loaded_ocr)
+                    merged["ocr"], ocr_mig = self._migrate_ocr_config_dict(loaded_ocr)
+                    merged["voice"], voice_mig = self._migrate_voice_config_dict(loaded_voice)
+                    cfg_migrated = ocr_mig or voice_mig
                 self._config = merged
             except VaultCorruptionError:
                 self._config = default_config()
@@ -614,20 +622,9 @@ class VaultManager:
     def get_config(self) -> dict[str, Any]:
         self._require_unlocked()
         cfg = copy.deepcopy(self._config)
-        ocr_cfg = cfg.get("ocr")
-        if isinstance(ocr_cfg, dict):
-            from .ocr_client import is_builtin_ocr_host
-
-            h = str(ocr_cfg.get("host") or "").strip()
-            if h and is_builtin_ocr_host(h):
-                ocr_cfg["host"] = ""
-        voice_cfg = cfg.get("voice")
-        if isinstance(voice_cfg, dict):
-            from .voice_client import is_builtin_voice_host
-
-            vh = str(voice_cfg.get("host") or "").strip()
-            if vh and is_builtin_voice_host(vh):
-                voice_cfg["host"] = ""
+        ocr_cfg = cfg.get("ocr") if isinstance(cfg.get("ocr"), dict) else {}
+        cfg["ocr"] = {"mode": "offline", "autoIndex": bool(ocr_cfg.get("autoIndex", True))}
+        cfg["voice"] = {"mode": "offline"}
         return cfg
 
     @_synchronized
@@ -672,20 +669,27 @@ class VaultManager:
     @_synchronized
     def save_ocr_config(
         self,
-        host: str = "",
+        host: Any = "",
         port: int | str | None = None,
-        auto_index: bool = True,
+        auto_index: bool | None = None,
         mode: str = "",
         scheme: str = "",
     ) -> dict[str, Any]:
         self._require_unlocked()
         from .ocr_client import normalize_ocr_config_for_save
 
+        eff_auto = auto_index
+        if eff_auto is None:
+            if isinstance(host, dict) and "autoIndex" in host:
+                eff_auto = bool(host.get("autoIndex"))
+            elif isinstance(host, bool):
+                eff_auto = host
+
         self._config["ocr"] = normalize_ocr_config_for_save(
             self._config.get("ocr"),
-            host=host,
+            host=host if isinstance(host, str) else "",
             port=port,
-            auto_index=auto_index,
+            auto_index=eff_auto,
             mode=mode,
             scheme=scheme,
         )
@@ -705,23 +709,10 @@ class VaultManager:
         if isinstance(cfg.get("ocr"), dict):
             ocr_in = cfg["ocr"]
             cur = self.get_ocr_public_config()
-            self.save_ocr_config(
-                host=ocr_in.get("host", ocr_in.get("endpoint", cur["host"])),
-                port=ocr_in.get("port", cur["port"]),
-                auto_index=ocr_in.get("autoIndex", cur["autoIndex"]),
-                mode=ocr_in.get("mode", ""),
-                scheme=ocr_in.get("scheme", ""),
-            )
+            self.save_ocr_config(auto_index=ocr_in.get("autoIndex", cur["autoIndex"]))
             persisted = True
         if isinstance(cfg.get("voice"), dict):
-            v_in = cfg["voice"]
-            v_cur = self.get_voice_public_config()
-            self.save_voice_config(
-                host=v_in.get("host", v_cur["host"]),
-                port=v_in.get("port", v_cur["port"]),
-                mode=v_in.get("mode", "" if "host" in v_in else v_cur["mode"]),
-                scheme=v_in.get("scheme", ""),
-            )
+            self.save_voice_config()
             persisted = True
         if not persisted:
             self._persist_config()
@@ -1556,7 +1547,6 @@ class VaultManager:
     @_synchronized
     def restore_backup(self, src_path: str | Path) -> dict[str, Any]:
         staged_files = validate_and_stage_restore_archive(self.data_dir, src_path)
-
         self._ensure_dirs()
         if self.exists:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
