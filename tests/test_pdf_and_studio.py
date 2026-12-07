@@ -326,8 +326,11 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
         finally:
             mgr.close_all()
 
+    def tearDown(self) -> None:
+        offline_ai._ocr_provider_override = None
+
     def test_replace_note_asset_immutability_and_api_roundtrip(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             vm = VaultManager(data_dir=Path(tmp) / "vault", kdf_params=FAST_KDF)
             vm.init_vault("local")
             api = RunNoteApi(vm)
