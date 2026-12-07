@@ -313,6 +313,11 @@ def reconstruct_table_and_formulas(
             "text": "",
             "richHtml": "",
         }
+    from .ocr_smart_format import proofread_ocr_line
+
+    for b in norm_boxes:
+        if b["text"] and not is_math_formula_text(b["text"]):
+            b["text"] = proofread_ocr_line(b["text"])
 
     v_rules, _h_rules = _detect_ruled_separators(image_bytes)
     rows = _group_boxes_into_rows(norm_boxes)

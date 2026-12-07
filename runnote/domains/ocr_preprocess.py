@@ -104,6 +104,8 @@ def sniff_supported_magic(data: bytes) -> bool:
         )
     ):
         return True
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return True
     return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
 
@@ -153,6 +155,24 @@ def _composite_to_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB") if img.mode != "RGB" else img
 
 
+def _frame_gradient_energy(rgb_img: Image.Image) -> float:
+    """Estimate text/edge sharpness energy on a downsampled grayscale view of an RGB frame."""
+    arr = np.asarray(rgb_img, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return 0.0
+    sy = max(1, arr.shape[0] // 256)
+    sx = max(1, arr.shape[1] // 256)
+    sub = arr[::sy, ::sx]
+    g = (
+        0.299 * sub[:, :, 0].astype(np.float32)
+        + 0.587 * sub[:, :, 1].astype(np.float32)
+        + 0.114 * sub[:, :, 2].astype(np.float32)
+    )
+    dx_e = float(np.mean(np.abs(np.diff(g, axis=1)))) if g.shape[1] > 1 else 0.0
+    dy_e = float(np.mean(np.abs(np.diff(g, axis=0)))) if g.shape[0] > 1 else 0.0
+    return dx_e + dy_e
+
+
 def decode_image_bytes(data: bytes) -> Image.Image:
     """Safely decode raw image bytes into an EXIF-oriented white-composited RGB PIL image."""
     if not data:
@@ -168,10 +188,29 @@ def decode_image_bytes(data: bytes) -> Image.Image:
                 or (raw_img.width * raw_img.height) > 40_000_000
             ):
                 raise InvalidImageError("图像尺寸过大")
-            raw_img.load()
-            with contextlib.suppress(Exception):
-                ImageOps.exif_transpose(raw_img, in_place=True)
-            rgb = _composite_to_rgb(raw_img)
+            n_frames = int(getattr(raw_img, "n_frames", 1) or 1)
+            if n_frames > 1:
+                cand_indices = sorted({0, n_frames // 4, n_frames // 2, (3 * n_frames) // 4, n_frames - 1})
+                best_rgb: Image.Image | None = None
+                best_energy = -1.0
+                for f_idx in cand_indices:
+                    with contextlib.suppress(EOFError):
+                        raw_img.seek(f_idx)
+                        cand_rgb = _composite_to_rgb(raw_img.copy())
+                        energy = _frame_gradient_energy(cand_rgb)
+                        if best_rgb is None or energy > best_energy:
+                            best_rgb = cand_rgb
+                            best_energy = energy
+                if best_rgb is not None:
+                    rgb = best_rgb
+                else:
+                    raw_img.seek(0)
+                    rgb = _composite_to_rgb(raw_img.copy())
+            else:
+                raw_img.load()
+                with contextlib.suppress(Exception):
+                    ImageOps.exif_transpose(raw_img, in_place=True)
+                rgb = _composite_to_rgb(raw_img)
     except InvalidImageError:
         raise
     except (
@@ -325,3 +364,40 @@ def prepare_bgr_image(
 
     padded = cv2.copyMakeBorder(resized, pad, pad, pad, pad, borderType=cv2.BORDER_CONSTANT, value=(255, 255, 255))
     return PreparedImage(padded, orig_w, orig_h, crop_x, crop_y, crop_w, crop_h, scale_x, scale_y, pad, pad)
+
+
+def format_fallback_ocr_output(
+    lines: Sequence[str],
+    boxes: Sequence[dict[str, object]],
+    width: int,
+    height: int,
+) -> tuple[str, list[str], list[dict[str, object]]]:
+    """Proofread and reflow fallback WinRT/Vision OCR output using 2D boxes when available."""
+    from .ocr_orient_order import sort_lines_reading_order
+    from .ocr_smart_format import proofread_ocr_line, proofread_ocr_text
+
+    p_lines = [proofread_ocr_line(str(ln)) for ln in lines if str(ln).strip()]
+    p_boxes = [
+        {**bx, "text": proofread_ocr_line(str(bx.get("text") or ""))}
+        for bx in boxes
+        if str(bx.get("text") or "").strip()
+    ]
+    if len(p_boxes) >= 2 and any(float(b.get("w", 0)) > 0 and float(b.get("h", 0)) > 0 for b in p_boxes):  # type: ignore[arg-type]
+        pw, ph = float(max(1, width or 1000)), float(max(1, height or 1000))
+        lrs: list[LineResult] = []
+        for b in p_boxes:
+            x1 = float(b.get("x", 0.0)) * pw  # type: ignore[arg-type]
+            y1 = float(b.get("y", 0.0)) * ph  # type: ignore[arg-type]
+            bw = max(1.0, float(b.get("w", 0.0)) * pw)  # type: ignore[arg-type]
+            bh = max(1.0, float(b.get("h", 0.0)) * ph)  # type: ignore[arg-type]
+            lrs.append(
+                LineResult(
+                    text=str(b["text"]),
+                    score=1.0,
+                    box=[[x1, y1], [x1 + bw, y1], [x1 + bw, y1 + bh], [x1, y1 + bh]],
+                    rect=[int(x1), int(y1), max(1, int(bw)), max(1, int(bh))],
+                )
+            )
+        _, txt = sort_lines_reading_order(lrs)
+        return txt, [ln for ln in txt.splitlines() if ln.strip()] or p_lines, p_boxes
+    return proofread_ocr_text("\n".join(p_lines).strip()), p_lines, p_boxes

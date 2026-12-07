@@ -19,7 +19,7 @@ import onnxruntime as ort
 from .ocr_layout_api import formula_to_latex, is_math_formula_text, reconstruct_table_and_formulas
 from .ocr_orient_order import _estimate_skew_theta, _projected_span, join_row_segments, make_ort_session, sort_lines_reading_order, xy_cut_column_blocks
 from .ocr_preprocess import LineResult, maybe_invert_dark_mode
-from .ocr_smart_format import reflow_column_blocks
+from .ocr_smart_format import proofread_ocr_line, reflow_column_blocks
 
 _LAYOUT_IMG_SIZE = (800, 608)
 _LAYOUT_STRIDES = (8, 16, 32, 64)
@@ -58,6 +58,8 @@ class _HtmlTableGridParser(HTMLParser):
         txt = re.sub(r"\s+", " ", "".join(self._buf)).strip()
         if is_math_formula_text(txt):
             txt = formula_to_latex(txt, display=False)
+        elif txt:
+            txt = proofread_ocr_line(txt)
         while len(self.raw_rows) <= self._r:
             self.raw_rows.append([])
         self.raw_rows[self._r].append((txt, self._cs, self._rs))
