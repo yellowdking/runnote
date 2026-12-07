@@ -1,7 +1,10 @@
 /**
  * 润记 (RunNote) — 反向链接底栏 & 拓扑/导图节点挂载伴生组件 (`web/js/editors/node-links-companion.js`)
- * 零侵入伴生挂载：不修改任何 iOS 共享画布文件 (`mindmap-editor.js` / `topology-editor.js`)。
+ * 零侵入伴生挂载：不修改任何 iOS 共享画布文件 (`mindmap-editor.js` / `topology-editor.js` / `sketch-editor.js`)。
  */
+
+import { mountSemanticRelatedBar } from '../semantic_related.js';
+import { mountSketchSmartCompanion } from './sketch-smart-companion.js';
 
 export function extractCompanionNodes(noteType, content, icons) {
   if (!content || typeof content !== 'object') return [];
@@ -129,6 +132,7 @@ export function mountNodeLinksCompanion(stageEl, opts) {
     onNodeLinksUpdated,
     onNotesChanged,
     onOpenNote,
+    onReloadSketch,
   } = opts;
 
   let destroyed = false;
@@ -558,8 +562,54 @@ export function mountNodeLinksCompanion(stageEl, opts) {
   renderMountCompanion();
   refresh();
 
+  const relatedCtrl = mountSemanticRelatedBar(stageEl, {
+    api,
+    icons,
+    escapeHtml,
+    notify,
+    getNote,
+    onFlushSave,
+    onOpenNote,
+    onLinkInserted: () => refresh(),
+  });
+
+  const sketchSmartCtrl = mountSketchSmartCompanion(stageEl, {
+    api,
+    icons,
+    escapeHtml,
+    notify,
+    getNote,
+    getLiveContent,
+    onApplySketchContent: async (nextContent) => {
+      const cur = getNote?.();
+      if (!cur) return;
+      await onReloadSketch?.(cur.id, nextContent);
+    },
+    onCreateTextFromHandwriting: async (title, text) => {
+      const cur = getNote?.();
+      const paras = String(text || '')
+        .split(/\r?\n/)
+        .map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`)
+        .join('');
+      const res = await api.create_note({
+        type: 'text',
+        title: title || '手写笔记',
+        notebookId: cur?.notebookId || 'nb-default',
+        content: { html: paras || '<p><br></p>', markdown: String(text || ''), embeds: [] },
+      });
+      if (res?.ok && res.note) {
+        await onNotesChanged?.();
+        onOpenNote?.(res.note.id, cur ? { fromNoteId: cur.id, fromTitle: cur.title } : null);
+        notify?.('已转为图文', 'info');
+      }
+    },
+  });
+
   return {
-    refresh,
+    refresh() {
+      refresh();
+      relatedCtrl?.refresh?.();
+    },
     syncCanvasNodes() {
       if (mountPanelOpen && !pickingForNodeId) renderMountCompanion();
     },
@@ -568,6 +618,8 @@ export function mountNodeLinksCompanion(stageEl, opts) {
       destroyed = true;
       window.removeEventListener('compositionend', onCompEnd, true);
       stageEl.removeEventListener('pointerup', onCanvasActivity);
+      relatedCtrl?.destroy?.();
+      sketchSmartCtrl?.destroy?.();
       backlinksBar.remove();
       mountRoot?.remove();
     },

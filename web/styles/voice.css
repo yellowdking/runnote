@@ -314,3 +314,21 @@
   border-color: var(--accent-primary, #2E6F5E);
   color: #fff;
 }
+
+.voice-speaker-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.voice-speaker-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(75, 139, 120, 0.14);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}

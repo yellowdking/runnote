@@ -304,6 +304,7 @@ export function openSearchModal() {
         <button type="button" class="search-scope-pill" data-scope="voice">语音</button>
         <button type="button" class="search-scope-pill" data-scope="attachment">附件</button>
         <button type="button" class="search-scope-pill" data-scope="ocr">图片</button>
+        <button type="button" class="search-scope-pill" data-scope="image_semantic">搜图</button>
       </div>
       <div id="sm-results" class="search-results"></div>
     </div>
@@ -328,7 +329,7 @@ export function openSearchModal() {
   };
 
   const sourceBadgeLabel = (src) =>
-    src === 'attachment' ? '附件' : src === 'ocr' ? '图片' : src === 'voice' ? '语音' : '';
+    src === 'image_semantic' ? '画面' : src === 'attachment' ? '附件' : src === 'ocr' ? '图片' : src === 'voice' ? '语音' : '';
 
   const renderResults = () => {
     if (!backdrop.isConnected) return;
