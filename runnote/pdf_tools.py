@@ -479,10 +479,18 @@ def _normalize_header_key(text: str, page_num: int = 0, *, keep_leading_num: boo
         m_lead = re.match(r"^(\d{1,5})\s+(.+)$", s)
         if m_lead and not re.match(r"^(?:章|节|篇|部分|讲|课|单元|附录)", m_lead.group(2)):
             s = m_lead.group(2)
+        elif page_num > 0 and s.startswith(str(page_num)):
+            rest = s[len(str(page_num)) :].lstrip()
+            if rest and _CJK_RE.match(rest[0]) and not re.match(r"^(?:章|节|篇|部分|讲|课|单元|附录)", rest):
+                s = rest
     m_trail = re.match(r"^(.+?)\s+(\d{1,5})$", s)
     if m_trail and not re.search(r"\b(?:chapter|chap|section|sec|part|vol|no|unit|lesson)\.?$", m_trail.group(1), re.IGNORECASE):
         if page_num <= 0 or abs(int(m_trail.group(2)) - page_num) <= 30 or len(m_trail.group(1)) >= 4:
             s = m_trail.group(1)
+    elif page_num > 0 and s.endswith(str(page_num)) and len(s) > len(str(page_num)):
+        head = s[: -len(str(page_num))].rstrip()
+        if head and _CJK_RE.match(head[-1]):
+            s = head
     return s.strip()
 
 
@@ -500,15 +508,16 @@ def dedupe_headers(header_items: list[tuple[int, str]]) -> tuple[str, list[str]]
         if m_lead:
             lead_nums[pi] = m_lead.group(1)
 
-    spans: list[list[Any]] = []  # [start_p, end_p, key, display]
+    spans: list[list[Any]] = []  # [start_p, end_p, cmp_key, display]
     for pi, cleaned in cleaned_list:
         cur_lead = lead_nums.get(pi)
         same_adj_lead = bool(cur_lead and (lead_nums.get(pi - 1) == cur_lead or lead_nums.get(pi + 1) == cur_lead))
-        key = _normalize_header_key(cleaned, pi, keep_leading_num=same_adj_lead) or cleaned
-        if spans and spans[-1][2] == key and pi == spans[-1][1] + 1:
+        disp = _normalize_header_key(cleaned, pi, keep_leading_num=same_adj_lead) or cleaned
+        cmp_key = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", disp).lower()
+        if spans and spans[-1][2] == cmp_key and pi == spans[-1][1] + 1:
             spans[-1][1] = pi
         else:
-            spans.append([pi, pi, key, key])
+            spans.append([pi, pi, cmp_key, disp])
 
     plain_lines: list[str] = []
     quote_lines: list[str] = []
@@ -961,6 +970,7 @@ class PdfSessionManager:
     ) -> dict[str, Any]:
         """Execute multi-zone OCR across selected pages locally via `pypdfium2` + `offline_ai`."""
         del host, port, mode
+        from .domains import offline_ai
         from .domains.offline_ai import offline_ocr_recognize_bytes
 
         sess = self._get_session(session_id)
@@ -981,49 +991,101 @@ class PdfSessionManager:
         header_pages: list[tuple[int, str]] = []
         footer_pages: list[tuple[int, str]] = []
 
+        use_ppocr_pdf = (
+            offline_ai._ocr_provider_override is None
+            and offline_ocr_recognize_bytes is getattr(offline_ai, "_DEFAULT_OFFLINE_OCR_FN", None)
+            and offline_ai.ocr_models_ready()
+        )
+
         try:
             done_count = 0
-            for p1 in selected_pages:
-                if job.cancelled.is_set():
-                    job.status = "cancelled"
-                    return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
+            if use_ppocr_pdf:
+                from .domains.ocr_ppocr import ppocr_recognize_pdf_page_zones
 
-                raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, p1, max_side=2000)
-                is_foldout = expect_portrait and (w_pt > h_pt * 1.05)
+                mdir = offline_ai.resolve_offline_models_dir()
+                sess_ref = self._acquire_session(session_id)
+                try:
+                    doc = self._open_pdfium_doc(sess_ref)
+                    try:
+                        for p1 in selected_pages:
+                            if job.cancelled.is_set():
+                                job.status = "cancelled"
+                                return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
+                            page = doc[p1 - 1]
+                            try:
+                                w_pt, h_pt = page.get_size()
+                                is_foldout = expect_portrait and (w_pt > h_pt * 1.05)
+                                z_map: dict[str, tuple[float, float, float, float]] = {}
+                                if z_main is not None:
+                                    em = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                                    z_map["main"] = (em.x, em.y, em.w, em.h)
+                                if z_header is not None:
+                                    eh = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                                    z_map["header"] = (eh.x, eh.y, eh.w, eh.h)
+                                if z_footer is not None:
+                                    ef = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                                    z_map["footer"] = (ef.x, ef.y, ef.w, ef.h)
+                                z_out = ppocr_recognize_pdf_page_zones(page, mdir, page_num=p1, zones=z_map)
+                            finally:
+                                page.close()
+                            if "main" in z_out:
+                                main_txt_pages.append((p1, z_out["main"][0]))
+                                main_md_pages.append((p1, z_out["main"][1]))
+                            if "header" in z_out:
+                                header_pages.append((p1, z_out["header"][0]))
+                            if "footer" in z_out:
+                                footer_pages.append((p1, z_out["footer"][0]))
+                            done_count += 1
+                            job.done_pages = done_count
+                            if on_progress:
+                                on_progress(done_count, len(selected_pages))
+                    finally:
+                        doc.close()
+                finally:
+                    self._release_session(sess_ref)
+            else:
+                for p1 in selected_pages:
+                    if job.cancelled.is_set():
+                        job.status = "cancelled"
+                        return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
 
-                if z_main is not None:
-                    eff_m = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                    crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
-                    r_txt = offline_ocr_recognize_bytes(crop_png, mime_type="image/png")
-                    if not r_txt.get("ok"):
-                        job.status = "failed"
-                        return r_txt
-                    m_txt = m_md = str(r_txt.get("text") or "")
-                    main_txt_pages.append((p1, m_txt))
-                    main_md_pages.append((p1, m_md))
+                    raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, p1, max_side=2800)
+                    is_foldout = expect_portrait and (w_pt > h_pt * 1.05)
 
-                if z_header is not None:
-                    eff_h = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                    crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
-                    r_h = offline_ocr_recognize_bytes(crop_h, mime_type="image/png")
-                    if not r_h.get("ok"):
-                        job.status = "failed"
-                        return r_h
-                    header_pages.append((p1, str(r_h.get("text") or "")))
+                    if z_main is not None:
+                        eff_m = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                        crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
+                        r_txt = offline_ocr_recognize_bytes(crop_png, mime_type="image/png")
+                        if not r_txt.get("ok"):
+                            job.status = "failed"
+                            return r_txt
+                        m_txt = str(r_txt.get("text") or "")
+                        m_md = str(r_txt.get("markdown") or m_txt)
+                        main_txt_pages.append((p1, m_txt))
+                        main_md_pages.append((p1, m_md))
 
-                if z_footer is not None:
-                    eff_f = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                    crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
-                    r_f = offline_ocr_recognize_bytes(crop_f, mime_type="image/png")
-                    if not r_f.get("ok"):
-                        job.status = "failed"
-                        return r_f
-                    footer_pages.append((p1, str(r_f.get("text") or "")))
+                    if z_header is not None:
+                        eff_h = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                        crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
+                        r_h = offline_ocr_recognize_bytes(crop_h, mime_type="image/png")
+                        if not r_h.get("ok"):
+                            job.status = "failed"
+                            return r_h
+                        header_pages.append((p1, str(r_h.get("text") or "")))
 
-                done_count += 1
-                job.done_pages = done_count
-                if on_progress:
-                    on_progress(done_count, len(selected_pages))
+                    if z_footer is not None:
+                        eff_f = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                        crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
+                        r_f = offline_ocr_recognize_bytes(crop_f, mime_type="image/png")
+                        if not r_f.get("ok"):
+                            job.status = "failed"
+                            return r_f
+                        footer_pages.append((p1, str(r_f.get("text") or "")))
+
+                    done_count += 1
+                    job.done_pages = done_count
+                    if on_progress:
+                        on_progress(done_count, len(selected_pages))
 
             stitched_main_txt = stitch_text_pages(main_txt_pages)
             stitched_main_md = stitch_text_pages(main_md_pages) if main_md_pages else stitched_main_txt
@@ -1052,4 +1114,5 @@ def extract_pdf_text(raw_bytes: bytes, max_chars: int = 8000) -> str:
 
     meta = extract_pdf_metadata_and_text(raw_bytes, max_chars=max(1, int(max_chars or 8000)))
     return str(meta.get("previewText") or "").strip()[: max(1, int(max_chars or 8000))]
+
 
