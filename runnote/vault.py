@@ -1547,6 +1547,7 @@ class VaultManager:
     @_synchronized
     def restore_backup(self, src_path: str | Path) -> dict[str, Any]:
         staged_files = validate_and_stage_restore_archive(self.data_dir, src_path)
+
         self._ensure_dirs()
         if self.exists:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
