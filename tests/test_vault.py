@@ -53,7 +53,7 @@ class TestCryptoPrimitives(unittest.TestCase):
 
 class TestPortableVault(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.data_dir = self.root / "RunNoteConfig"
 
@@ -958,8 +958,8 @@ class TestPortableVault(unittest.TestCase):
         from runnote.vault_codec import html_to_markdown, markdown_to_html
         from scripts.build_portable import read_app_version
 
-        self.assertEqual(runnote.__version__, "4.3.0")
-        self.assertEqual(read_app_version(), "4.3.0")
+        self.assertEqual(runnote.__version__, "4.3.1")
+        self.assertEqual(read_app_version(), "4.3.1")
 
         # 1. Canonical GFM pipe table <-> HTML round-trip
         canonical_md = "| Col1 | Col2 |\n| --- | --- |\n| Val1 | Val2 |"

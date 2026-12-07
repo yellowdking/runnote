@@ -41,8 +41,11 @@ from runnote.domains.offline_ai import (
     offline_translate_text,
     offline_voice_ping,
     resolve_offline_models_dir,
+    unload_offline_engines,
     unload_offline_models,
+    warmup_offline_voice_async,
 )
+from runnote import voice_client
 from runnote.ocr_client import make_tiny_png
 from runnote.vault import VaultManager
 from scripts import build_portable
@@ -478,8 +481,84 @@ class V360OfflineAiTests(unittest.TestCase):
             self.assertIn(">自定义中继</button>", js_src)
             for forbidden in ("Paraformer", "NLLB", "Silero", "CTranslate2", "ONNX", "WinRT"):
                 self.assertNotIn(forbidden, js_src)
-        self.assertIn("下载离线包", voice_js)
+        self.assertNotIn("下载离线包", voice_js)
+        self.assertNotIn("btn-set-voice-dl", voice_js)
+        self.assertNotIn("voice-hub preload", voice_js)
+        self.assertNotIn("voice-hub preload", voice_client.VOICE_DEPLOY_CMD)
         self.assertNotIn("btn-set-relay-offline", ocr_js)  # Sync stays 2 pills
+
+        # Verify release.yml uploads only self-contained RunNote-windows-x64.zip (no bare RunNote.exe asset)
+        wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("path: dist/RunNote-windows-x64.zip", wf_yml)
+        self.assertNotIn("dist/RunNote.exe\n            dist/RunNote-windows-x64.zip", wf_yml)
+        self.assertNotIn("test -f RunNote.exe", wf_yml)
+
+    def test_07_direct_background_warmup_and_resident_engine_retention(self) -> None:
+        models_dir = _populate_dummy_models(self.root / "models_warmup")
+        asr_loaded_evt = mock.MagicMock()
+        fake_rec = types.SimpleNamespace(id="resident_asr")
+        fake_tr = types.SimpleNamespace(id="resident_mt")
+        fake_tok = types.SimpleNamespace(id="resident_tok")
+
+        fake_sherpa = types.SimpleNamespace(
+            OfflineRecognizer=types.SimpleNamespace(
+                from_sense_voice=lambda **_kw: (asr_loaded_evt(), fake_rec)[1],
+            ),
+        )
+        offline_ai._mt_factory_override = lambda _d: (fake_tr, fake_tok)
+
+        # 1. Suppressed under --self-test or RUNNOTE_SELF_TEST=1
+        with mock.patch.dict(os.environ, {"RUNNOTE_SELF_TEST": "1"}):
+            self.assertFalse(warmup_offline_voice_async(models_dir))
+        with mock.patch.object(sys, "argv", ["RunNote", "--self-test"]):
+            self.assertFalse(warmup_offline_voice_async(models_dir))
+
+        # 2. Missing models returns False cleanly
+        self.assertFalse(warmup_offline_voice_async(self.root / "nonexistent_models"))
+
+        # 3. Spawns daemon thread 'runnote-offline-voice-warmup', loads ASR + MT, and keeps them resident
+        with mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa}):
+            started = warmup_offline_voice_async(models_dir)
+            self.assertTrue(started)
+            th = offline_ai._warmup_thread
+            self.assertIsNotNone(th)
+            self.assertEqual(th.name, "runnote-offline-voice-warmup")
+            self.assertTrue(th.daemon)
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive())
+
+            # Engines are now directly resident in memory with no idle auto-unload timer
+            self.assertIs(offline_ai._asr_cache["recognizer"], fake_rec)
+            self.assertIs(offline_ai._mt_cache["translator"], fake_tr)
+            self.assertIs(offline_ai._mt_cache["tokenizer"], fake_tok)
+            self.assertIsNone(offline_ai._idle_timer)
+            self.assertFalse( hasattr(offline_ai, "IDLE_UNLOAD_SECONDS") )
+
+            # Calling warmup again when already resident is a no-op returning False
+            self.assertFalse(warmup_offline_voice_async(models_dir))
+            self.assertEqual(asr_loaded_evt.call_count, 1)
+
+            # Explicit unload_offline_engines() clears resident caches cleanly
+            unload_offline_engines()
+            self.assertIsNone(offline_ai._asr_cache["recognizer"])
+            self.assertIsNone(offline_ai._mt_cache["translator"])
+
+        # 4. RunNoteApi startup and voice_save_config(mode='offline') trigger warmup_offline_voice_async()
+        vm = VaultManager(self.root / "WarmupVault", kdf_params=FAST_KDF)
+        vm.init_vault("local", "")
+        with (
+            mock.patch("runnote.domains.offline_ai.warmup_offline_voice_async", return_value=True) as m_init_wu,
+            mock.patch("runnote.domains.ai_services_api.warmup_offline_voice_async", return_value=True) as m_save_wu,
+        ):
+            api = RunNoteApi(vm)
+            try:
+                m_init_wu.assert_called_once_with()
+                api.voice_save_config(mode="builtin")
+                m_save_wu.assert_not_called()
+                api.voice_save_config(mode="offline")
+                m_save_wu.assert_called_once_with()
+            finally:
+                api.shutdown()
 
 
 if __name__ == "__main__":
