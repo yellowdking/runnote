@@ -351,7 +351,7 @@ class TestQRAndHelpers(unittest.TestCase):
 
 class TestSyncEngineMocked(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.vault_raw = VaultManager(Path(self._tmp.name) / "RunNoteData", kdf_params=FAST_KDF)
         self.vault_raw.init_vault(mode="password", password="test-password-1234")
         self.vault = _SyncVaultWrapper(self.vault_raw)
@@ -1063,7 +1063,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
     """Real binary verification against vendor/synctool (v0.5.0)."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.vault_raw = VaultManager(Path(self._tmp.name) / "RunNoteData", kdf_params=FAST_KDF)
         self.vault_raw.init_vault(mode="password", password="real-bin-password")
         self.vault = _SyncVaultWrapper(self.vault_raw)
