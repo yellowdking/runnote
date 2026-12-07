@@ -364,7 +364,7 @@ class V400LinksAndGraphTests(unittest.TestCase):
             REPO_ROOT / "web" / "js" / "graph_view.js",
             REPO_ROOT / "web" / "js" / "app.js",
             REPO_ROOT / "web" / "js" / "bridge.js",
-            REPO_ROOT / "web" / "styles/app.css" if False else REPO_ROOT / "web" / "styles" / "app.css",
+            REPO_ROOT / "web" / "styles" / "app.css",
             Path(__file__).resolve(),
         ]
         for fp in checked_files:
