@@ -91,7 +91,7 @@ def _populate_dummy_models(base_dir: Path) -> Path:
 
 class V360OfflineAiTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name).resolve()
         unload_offline_models()
 

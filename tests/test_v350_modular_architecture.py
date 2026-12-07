@@ -56,7 +56,7 @@ FAST_KDF = {
 
 class V350ModularArchitectureTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.vm = VaultManager(self.root / "RunNoteConfig", kdf_params=FAST_KDF)
         self.vm.init_vault("password", "ModPass350")
@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "4.5.0")
+        self.assertEqual(parsed_json["appVersion"], "4.6.0")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"

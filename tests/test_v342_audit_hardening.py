@@ -109,7 +109,7 @@ def _build_ole2_single_stream(stream_name: str, payload: bytes) -> bytes:
 
 class V342AuditHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.vm = VaultManager(self.root / "RunNoteConfig", kdf_params=FAST_KDF)
         self.vm.init_vault("password", "AuditPass42")
