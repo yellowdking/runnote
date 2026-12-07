@@ -666,8 +666,8 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.4.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.4.0")
+        self.assertEqual(runnote.__version__, "4.5.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.5.0")
         self.assertTrue(
             issubclass(
                 RunNoteApi,
@@ -687,12 +687,12 @@ class V430SixModulesTests(unittest.TestCase):
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
             self.assertEqual(actual, expected_sha, f"Modified vendored file {rel_path}!")
 
-        # 2. Verify Python 3.13 cross-platform wheel rule in requirements.txt & CI cache key v2
+        # 2. Verify Python 3.13 cross-platform wheel rule in requirements.txt & CI cache key v3
         req_txt = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
-        self.assertNotIn("onnxruntime", req_txt)
+        self.assertIn("onnxruntime>=1.20.0,<1.23.0", req_txt)
         self.assertNotIn("sentencepiece", req_txt)
         wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertEqual(wf_yml.count("key: offline-models-v2"), 3)
+        self.assertEqual(wf_yml.count("key: offline-models-v3"), 3)
         self.assertNotIn("offline-models-v1", wf_yml)
 
         # 3. Verify modular line & byte caps + pure LF line endings
