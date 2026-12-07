@@ -21,6 +21,7 @@ ASR_FILES: tuple[str, ...] = ("model.int8.onnx", "tokens.txt", "silero_vad.int8.
 DIARIZATION_FILES: tuple[str, ...] = ("segmentation.int8.onnx", "embedding.onnx")
 DENOISER_FILES: tuple[str, ...] = ("gtcrn_simple.onnx",)
 TTS_FILES: tuple[str, ...] = ("model.int8.onnx", "voices.bin", "tokens.txt", "lexicon-us-en.txt", "lexicon-zh.txt", "phone-zh.fst", "date-zh.fst", "number-zh.fst")
+OCR_FILES: tuple[str, ...] = ("PP-OCRv6_det_medium.onnx", "PP-OCRv6_rec_medium.onnx", "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", "rapid_orientation.onnx", "layout_cdla.onnx", "slanet-plus.onnx")
 NLLB_LANG_MAP: dict[str, str] = {"zh": "zho_Hans", "en": "eng_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang"}
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
@@ -28,34 +29,17 @@ _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]")
 _HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])|(?<=\.)\s+")
 
-_WINRT_OCR_PS_SCRIPT = r"""
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]; $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]; $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
-$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $eng) { foreach ($tag in @('zh-Hans-CN', 'zh-CN', 'en-US')) { try { $l = New-Object Windows.Globalization.Language($tag); if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($l)) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($l); if ($eng) { break } } } catch {} } }
-if ($null -eq $eng) { Write-Output '{"ok":false,"code":"OCR_UNAVAILABLE"}'; exit 0 }
-if ($env:RUNNOTE_OCR_PROBE_ONLY -eq '1') { Write-Output '{"ok":true}'; exit 0 }
-$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function Await-Op($op, [Type]$t) { $k = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $k.Wait(-1) | Out-Null; return $k.Result }
-$file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:RUNNOTE_OCR_IMAGE_PATH)) ([Windows.Storage.StorageFile])
-$stream = Await-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-try {
-  $dec = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); $pw = [double][Math]::Max(1, $dec.PixelWidth); $ph = [double][Math]::Max(1, $dec.PixelHeight)
-  $res = Await-Op ($eng.RecognizeAsync((Await-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])))) ([Windows.Media.Ocr.OcrResult]); $lines = @(); $boxes = @()
-  foreach ($ln in $res.Lines) {
-    $wArr = @($ln.Words); $lines += ,@($wArr | ForEach-Object { [string]$_.Text }); $cur = $null
-    foreach ($w in $wArr) {
-      $r = $w.BoundingRect; $t = [string]$w.Text
-      if ($null -eq $cur) { $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } }
-      elseif (($r.X - $cur.r) -le [Math]::Max(14.0, ($cur.b - $cur.y) * 1.15)) { $cur.t += $t; if (($r.X + $r.Width) -gt $cur.r) { $cur.r = [double]($r.X + $r.Width) }; if ($r.Y -lt $cur.y) { $cur.y = [double]$r.Y }; if (($r.Y + $r.Height) -gt $cur.b) { $cur.b = [double]($r.Y + $r.Height) } }
-      else { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) }; $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } }
-    }
-    if ($null -ne $cur) { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) } }
-  }
-  ConvertTo-Json @{ ok = $true; width = [int]$pw; height = [int]$ph; lines = $lines; boxes = $boxes } -Compress -Depth 5
-} finally { if ($null -ne $stream) { $stream.Dispose() } }
-""".strip()
+_WINRT_OCR_PS_SCRIPT = "\n".join([
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Runtime.WindowsRuntime",
+    "$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]; $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]; $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]; $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]",
+    "$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); if ($null -eq $eng) { foreach ($tag in @('zh-Hans-CN', 'zh-CN', 'en-US')) { try { $l = New-Object Windows.Globalization.Language($tag); if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($l)) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($l); if ($eng) { break } } } catch {} } }",
+    "if ($null -eq $eng) { Write-Output '{\"ok\":false,\"code\":\"OCR_UNAVAILABLE\"}'; exit 0 }; if ($env:RUNNOTE_OCR_PROBE_ONLY -eq '1') { Write-Output '{\"ok\":true}'; exit 0 }",
+    "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; function Await-Op($op, [Type]$t) { $k = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $k.Wait(-1) | Out-Null; return $k.Result }",
+    "$file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:RUNNOTE_OCR_IMAGE_PATH)) ([Windows.Storage.StorageFile]); $stream = Await-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])",
+    "try { $dec = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); $pw = [double][Math]::Max(1, $dec.PixelWidth); $ph = [double][Math]::Max(1, $dec.PixelHeight); $res = Await-Op ($eng.RecognizeAsync((Await-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])))) ([Windows.Media.Ocr.OcrResult]); $lines = @(); $boxes = @()",
+    "  foreach ($ln in $res.Lines) { $wArr = @($ln.Words); $lines += ,@($wArr | ForEach-Object { [string]$_.Text }); $cur = $null; foreach ($w in $wArr) { $r = $w.BoundingRect; $t = [string]$w.Text; if ($null -eq $cur) { $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } } elseif (($r.X - $cur.r) -le [Math]::Max(14.0, ($cur.b - $cur.y) * 1.15)) { $cur.t += $t; if (($r.X + $r.Width) -gt $cur.r) { $cur.r = [double]($r.X + $r.Width) }; if ($r.Y -lt $cur.y) { $cur.y = [double]$r.Y }; if (($r.Y + $r.Height) -gt $cur.b) { $cur.b = [double]($r.Y + $r.Height) } } else { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) }; $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } } }; if ($null -ne $cur) { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) } } }",
+    "  ConvertTo-Json @{ ok = $true; width = [int]$pw; height = [int]$ph; lines = $lines; boxes = $boxes } -Compress -Depth 5 } finally { if ($null -ne $stream) { $stream.Dispose() } }",
+])
 
 _ENGINE_LOCK = threading.RLock()
 _asr_cache: dict[str, Any] = {"dir": None, "recognizer": None, "vad_path": None}
@@ -97,6 +81,9 @@ def denoiser_models_ready(models_dir: Path | str | None = None) -> bool:
 def tts_models_ready(models_dir: Path | str | None = None) -> bool:
     return _sub_ready(models_dir, "tts", TTS_FILES)
 
+def ocr_models_ready(models_dir: Path | str | None = None) -> bool:
+    return _sub_ready(models_dir, "ocr", OCR_FILES)
+
 def _download_file(url: str, dest: Path, timeout: float = 180.0) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "RunNote-OfflineProvisioner/4.3"}
@@ -119,7 +106,8 @@ def _download_file(url: str, dest: Path, timeout: float = 180.0) -> Path:
     raise RuntimeError(f"下载离线模型失败: {dest.name}") from last_exc
 
 def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
-    """Provision SenseVoice ASR + VAD + Diarization + GTCRN Denoiser + Kokoro TTS + NLLB-600M int8."""
+    """Provision SenseVoice ASR + VAD + Diarization + GTCRN + Kokoro TTS + NLLB-600M + PP-OCRv6 suite."""
+    from .ocr_orient_order import provision_ocr_models
     from .voice_plus_api import extract_tar_bz2_selected, provision_v430_speech_models
     base_dir = Path(target_dir) if target_dir is not None else resolve_offline_models_dir()
     try:
@@ -139,6 +127,7 @@ def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
         dest = nllb_dir / fn
         if not dest.is_file() or dest.stat().st_size <= 0:
             _download_file(f"{NLLB_BASE_URL}/{fn}", dest, timeout=600.0)
+    provision_ocr_models(base_dir)
     return base_dir
 
 def unload_offline_models() -> None:
@@ -150,7 +139,7 @@ def unload_offline_models() -> None:
         had = _asr_cache["recognizer"] is not None or _mt_cache["translator"] is not None
         _asr_cache.update({"dir": None, "recognizer": None, "vad_path": None})
         _mt_cache.update({"dir": None, "translator": None, "tokenizer": None})
-    for mod_fn in (("voice_plus_api", "unload_voice_plus_engines"), ("tts_api", "unload_tts_engine")):
+    for mod_fn in (("voice_plus_api", "unload_voice_plus_engines"), ("tts_api", "unload_tts_engine"), ("ocr_ppocr", "unload_ppocr_engine")):
         with contextlib.suppress(Exception):
             getattr(__import__(f"{__package__}.{mod_fn[0]}", fromlist=[mod_fn[1]]), mod_fn[1])()
     if had:
@@ -167,17 +156,25 @@ def warmup_offline_voice_async(models_dir: Path | str | None = None, *, force: b
     if not force and (os.environ.get("RUNNOTE_SELF_TEST", "").strip() == "1" or "--self-test" in sys.argv or (models_dir is None and "unittest" in sys.modules)):
         return False
     mdir = Path(models_dir) if models_dir is not None else resolve_offline_models_dir()
-    if not offline_models_ready(mdir):
+    has_voice, has_ocr = offline_models_ready(mdir), ocr_models_ready(mdir)
+    if not has_voice and not has_ocr:
         return False
+    from .ocr_ppocr import is_ppocr_loaded, warmup_ppocr_engine
     with _ENGINE_LOCK:
-        if _asr_cache["recognizer"] is not None and _asr_cache["dir"] == (mdir / "asr") and _mt_cache["translator"] is not None and _mt_cache["dir"] == (mdir / "nllb"):
+        v_ok = (not has_voice) or (_asr_cache["recognizer"] is not None and _asr_cache["dir"] == (mdir / "asr") and _mt_cache["translator"] is not None and _mt_cache["dir"] == (mdir / "nllb"))
+        o_ok = (not has_ocr) or is_ppocr_loaded(mdir)
+        if v_ok and o_ok:
             return False
         if _warmup_thread is not None and _warmup_thread.is_alive():
             return True
         def _load_worker(d: Path) -> None:
-            for loader in (_get_asr_engine, _get_mt_engine):
+            if has_voice:
+                for loader in (_get_asr_engine, _get_mt_engine):
+                    with contextlib.suppress(Exception):
+                        loader(d)
+            if has_ocr:
                 with contextlib.suppress(Exception):
-                    loader(d)
+                    warmup_ppocr_engine(d)
         _warmup_thread = threading.Thread(target=_load_worker, args=(mdir,), name="runnote-offline-voice-warmup", daemon=True)
         _warmup_thread.start()
         return True
@@ -208,8 +205,8 @@ def _run_win32_powershell_ocr(image_path: Path | None, *, probe_only: bool = Fal
 def offline_ocr_ping() -> dict[str, Any]:
     global _win32_ocr_ready_cache
     t0 = time.perf_counter()
-    if _ocr_provider_override is not None:
-        return {"ok": True, "latencyMs": 1, "statusText": "已就绪"}
+    if _ocr_provider_override is not None or ocr_models_ready():
+        return {"ok": True, "latencyMs": max(1, int(round((time.perf_counter() - t0) * 1000))), "statusText": "已就绪"}
     if sys.platform == "win32":
         if _win32_ocr_ready_cache is None:
             with contextlib.suppress(Exception):
@@ -270,16 +267,21 @@ def _ocr_single_image_detailed(image_bytes: bytes, mime_type: str = "image/png")
                 tmp_path.write_bytes(b"\x00" * min(len(out_bytes), 65536))
             tmp_path.unlink(missing_ok=True)
 
-def _ocr_single_image_bytes(image_bytes: bytes, mime_type: str = "image/png") -> tuple[bool, list[str], str]:
-    ok, lines, _b, _w, _h, err = _ocr_single_image_detailed(image_bytes, mime_type)
-    return ok, lines, err
-
-def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png") -> dict[str, Any]:
+def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png", *, fmt: str = "text", want_structured: bool = False) -> dict[str, Any]:
     if not isinstance(image_bytes, (bytes, bytearray, memoryview)) or len(image_bytes) == 0:
         return {"ok": False, "code": "INVALID_IMAGE", "error": "图片数据无效"}
     raw, t0 = bytes(image_bytes), time.perf_counter()
     if _ocr_provider_override is not None:
         return _ocr_provider_override(raw, mime_type)
+    mdir = resolve_offline_models_dir()
+    if ocr_models_ready(mdir):
+        from .ocr_ppocr import InvalidImageError, ppocr_recognize_bytes
+        try:
+            return ppocr_recognize_bytes(raw, mdir, fmt=fmt, want_structured=want_structured)
+        except InvalidImageError as exc:
+            return {"ok": False, "code": "INVALID_IMAGE", "error": str(exc) or "图片数据无效"}
+        except Exception:
+            return {"ok": False, "code": "OCR_ERROR", "error": "本地识别失败"}
     if "pdf" in (mime_type or "").lower() or raw[:5] == b"%PDF-":
         try:
             import pypdfium2 as pdfium
@@ -291,8 +293,7 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
                     w_pt, h_pt = page.get_size()
                     bmp = page.render(scale=max(0.5, min(3.5, 2000.0 / max(w_pt, h_pt, 1.0))), rev_byteorder=True)
                     png_b = encode_rgb_png(bytes(bmp.buffer), int(bmp.width), int(bmp.height), int(bmp.stride))
-                    bmp.close()
-                    page.close()
+                    bmp.close(), page.close()
                     ok_p, p_lines, p_boxes, _pw, _ph, err_p = _ocr_single_image_detailed(png_b, "image/png")
                     if not ok_p:
                         return {"ok": False, "code": "OCR_ERROR", "error": err_p or "本地识别失败"}
@@ -309,6 +310,8 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
     if not ok:
         return {"ok": False, "code": "OCR_UNAVAILABLE" if "不可用" in err_msg else "OCR_ERROR", "error": err_msg}
     return {"ok": True, "text": "\n".join(lines).strip(), "lines": [{"text": ln} for ln in lines], "boxes": boxes, "width": w, "height": h, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
+
+_DEFAULT_OFFLINE_OCR_FN = offline_ocr_recognize_bytes
 
 def offline_voice_ping(models_dir: Path | str | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -392,11 +395,7 @@ def offline_transcribe_bytes(audio_bytes: bytes, lang: str = "zh", *, diarize: b
         except Exception:
             return {"ok": False, "code": "VOICE_ERROR", "error": "语音转文字失败"}
     norm_segs = [
-        {"start": round(float(s.get("start", 0.0)), 3), "end": round(float(s.get("end", 0.0)), 3),
-         "startMs": max(0, int(round(float(s.get("start", 0.0)) * 1000))),
-         "endMs": max(0, int(round(float(s.get("end", 0.0)) * 1000))), "text": str(s.get("text") or "").strip(),
-         **({"speaker": str(s["speaker"])} if s.get("speaker") else {}),
-         **({"speakerId": int(s["speakerId"])} if s.get("speakerId") is not None else {})}
+        {"start": round(float(s.get("start", 0.0)), 3), "end": round(float(s.get("end", 0.0)), 3), "startMs": max(0, int(round(float(s.get("start", 0.0)) * 1000))), "endMs": max(0, int(round(float(s.get("end", 0.0)) * 1000))), "text": str(s.get("text") or "").strip(), **({"speaker": str(s["speaker"])} if s.get("speaker") else {}), **({"speakerId": int(s["speakerId"])} if s.get("speakerId") is not None else {})}
         for s in raw_segs if str(s.get("text") or "").strip()
     ]
     if diarize and norm_segs:

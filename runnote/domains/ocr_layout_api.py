@@ -415,7 +415,10 @@ class OcrLayoutApiMixin:
             except Exception as exc:
                 return _err(f"图片数据无效：{exc}", code="INVALID_ARGUMENT")
 
-        ocr_res = offline_ocr_recognize_bytes(raw_bytes, mime_type=mime)
+        try:
+            ocr_res = offline_ocr_recognize_bytes(raw_bytes, mime_type=mime, fmt="markdown", want_structured=True)
+        except TypeError:
+            ocr_res = offline_ocr_recognize_bytes(raw_bytes, mime_type=mime)
         if not ocr_res.get("ok") and hasattr(self, "_ocr_recognize_bytes_and_index"):
             with contextlib.suppress(Exception):
                 fallback_res = self._ocr_recognize_bytes_and_index(raw_bytes, mime, update_index=False, fmt="markdown")
@@ -425,16 +428,30 @@ class OcrLayoutApiMixin:
         if not ocr_res.get("ok"):
             return _err(str(ocr_res.get("error") or "识别失败"), code=str(ocr_res.get("code") or "OCR_ERROR"))
 
-        raw_boxes = list(ocr_res.get("boxes") or [])
-        if not raw_boxes:
-            raw_lines = ocr_res.get("lines") or [ln for ln in str(ocr_res.get("text") or "").splitlines() if ln.strip()]
-            n_l = max(1, len(raw_lines))
-            for idx, item in enumerate(raw_lines):
-                txt = str(item.get("text") if isinstance(item, dict) else item).strip()
-                if txt:
-                    raw_boxes.append({"text": txt, "x": 0.05, "y": (idx + 0.5) / (n_l + 1), "w": 0.9, "h": 0.6 / (n_l + 1)})
-
-        structured = reconstruct_table_and_formulas(raw_boxes, image_bytes=raw_bytes)
+        nn_struct = ocr_res.get("structured") if isinstance(ocr_res.get("structured"), dict) else None
+        if nn_struct is not None and (nn_struct.get("hasTable") or nn_struct.get("formulas")):
+            structured = {
+                "hasTable": bool(nn_struct.get("hasTable")),
+                "tableHtml": str(nn_struct.get("tableHtml") or ""),
+                "tableMarkdown": str(nn_struct.get("tableMarkdown") or ""),
+                "formulas": list(nn_struct.get("formulas") or []),
+                "text": str(nn_struct.get("text") or ocr_res.get("plainText") or ocr_res.get("text") or "").strip(),
+                "richHtml": str(nn_struct.get("richHtml") or ""),
+            }
+        else:
+            raw_boxes = list(ocr_res.get("boxes") or [])
+            if not raw_boxes:
+                src_txt = str(ocr_res.get("plainText") or ocr_res.get("text") or "")
+                raw_lines = ocr_res.get("lines") or [ln for ln in src_txt.splitlines() if ln.strip()]
+                n_l = max(1, len(raw_lines))
+                for idx, item in enumerate(raw_lines):
+                    txt = str(item.get("text") if isinstance(item, dict) else item).strip()
+                    if txt:
+                        raw_boxes.append({"text": txt, "x": 0.05, "y": (idx + 0.5) / (n_l + 1), "w": 0.9, "h": 0.6 / (n_l + 1)})
+            structured = reconstruct_table_and_formulas(raw_boxes, image_bytes=raw_bytes)
+            if nn_struct is not None and not structured["hasTable"] and nn_struct.get("richHtml"):
+                structured["text"] = str(nn_struct.get("text") or structured["text"]).strip()
+                structured["richHtml"] = str(nn_struct["richHtml"])
         if not structured["text"] and ocr_res.get("text"):
             structured["text"] = str(ocr_res["text"]).strip()
         if not structured["richHtml"] and structured["text"]:
