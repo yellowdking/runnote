@@ -56,4 +56,4 @@ python -m unittest discover -s tests -v
 ```powershell
 python scripts/build_portable.py
 ```
-构建脚本会自动拉取 `synctool.exe` 并打包进单文件 `dist/RunNote.exe`（同时生成 `dist/RunNote-windows-x64.zip`）。
+构建脚本会自动拉取 `synctool.exe` 并打包进单文件 `dist/RunNote.exe`（同时生成便携压缩包 `dist/RunNote-windows-x64.zip` 与安装包 `dist/RunNote-windows-x64-setup.exe`）。
