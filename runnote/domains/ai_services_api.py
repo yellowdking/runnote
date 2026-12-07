@@ -392,7 +392,13 @@ class AiServicesApiMixin:
 
         base_off = max(0, int(offset_ms or 0))
         shifted = [
-            {"startMs": int(s["startMs"]) + base_off, "endMs": int(s["endMs"]) + base_off, "text": s["text"]}
+            {
+                "startMs": int(s["startMs"]) + base_off,
+                "endMs": int(s["endMs"]) + base_off,
+                "text": s["text"],
+                **({"speaker": str(s["speaker"])} if s.get("speaker") else {}),
+                **({"speakerId": int(s["speakerId"])} if s.get("speakerId") is not None else {}),
+            }
             for s in (res.get("segments") or [])
         ]
         txt = str(res.get("text") or "").strip()

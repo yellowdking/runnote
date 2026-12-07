@@ -23,7 +23,7 @@ _GIF_FIG_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _MD_INLINE_ASSET_RE = re.compile(
-    r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96})\)",
+    r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96}|video://[A-Za-z0-9_-]{1,96})\)",
     re.IGNORECASE,
 )
 
@@ -239,6 +239,40 @@ def _register_builtin_blocks() -> None:
         _, v_cnt = extract_text_voice_clips_search(content)
         return f"[语音 · {v_cnt}段]" if v_cnt > 0 else ""
 
+    def _video_search(content: dict[str, Any], _h: str, _m: str) -> list[str]:
+        parts: list[str] = []
+        for v in content.get("videoAttachments") or []:
+            if not isinstance(v, dict):
+                continue
+            for k in ("fileName", "title", "transcript"):
+                if str(v.get(k) or "").strip():
+                    parts.append(str(v[k]).strip())
+            for m in v.get("markers") or []:
+                if isinstance(m, dict) and str(m.get("text") or m.get("label") or "").strip():
+                    parts.append(str(m.get("text") or m.get("label")).strip())
+            for s in (v.get("segments") or v.get("transcriptSegments") or []):
+                if isinstance(s, dict):
+                    spk = str(s.get("speaker") or "").strip()
+                    txt = str(s.get("text") or "").strip()
+                    if spk:
+                        parts.append(spk)
+                    if txt:
+                        parts.append(txt)
+        return parts
+
+    def _video_assets(content: dict[str, Any], _h: str, _m: str) -> list[str]:
+        out: list[str] = []
+        for v in content.get("videoAttachments") or []:
+            if isinstance(v, dict):
+                for k in ("assetId", "posterAssetId"):
+                    if v.get(k):
+                        out.append(str(v[k]))
+        return out
+
+    def _video_fallback(content: dict[str, Any], _h: str, _m: str) -> str:
+        vids = [v for v in (content.get("videoAttachments") or []) if isinstance(v, dict)]
+        return f"[视频 · {len(vids)}]" if vids else ""
+
     def _gif_assets(_c: dict[str, Any], html_str: str, md_str: str) -> list[str]:
         return [*_GIF_FIG_RE.findall(html_str), *_GIF_ALT_RE.findall(md_str)]
 
@@ -255,6 +289,9 @@ def _register_builtin_blocks() -> None:
     )
     attachment_block_registry.register(
         BlockExtractorDescriptor("voice", _voice_search, _voice_assets, _voice_fallback, priority=20, builtin=True)
+    )
+    attachment_block_registry.register(
+        BlockExtractorDescriptor("videoAttachments", _video_search, _video_assets, _video_fallback, priority=22, builtin=True)
     )
     attachment_block_registry.register(
         BlockExtractorDescriptor("table", lambda _c, _h, _m: [], lambda _c, _h, _m: [], None, priority=30, builtin=True)

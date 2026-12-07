@@ -1,20 +1,28 @@
-"""Built-in offline AI engine: WinRT/Vision OCR, Paraformer ASR, and NLLB 4-lang MT (`runnote/domains/offline_ai.py`)."""
+"""Built-in offline AI engine: WinRT/Vision OCR, SenseVoice ASR, Diarization/Denoise/TTS & NLLB MT (`runnote/domains/offline_ai.py`)."""
 
 from __future__ import annotations
 
-import array, contextlib, gc, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time, urllib.request, wave
+import contextlib, gc, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from pathlib import Path
 from typing import Any, Callable
+from .voice_plus_api import decode_audio_to_16k_mono
 
 ROOT = Path(__file__).resolve().parents[2]
 IDLE_UNLOAD_SECONDS = 180.0
-PARAFORMER_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2"
+SENSEVOICE_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
+PARAFORMER_ARCHIVE_URL = SENSEVOICE_ARCHIVE_URL
 SILERO_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx"
+PYANNOTE_SEG_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+SPEAKER_EMBED_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+GTCRN_DENOISER_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+KOKORO_TTS_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
 NLLB_BASE_URL = "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main"
 NLLB_FILES: tuple[str, ...] = ("config.json", "model.bin", "shared_vocabulary.txt", "tokenizer.json")
 ASR_FILES: tuple[str, ...] = ("model.int8.onnx", "tokens.txt", "silero_vad.int8.onnx")
+DIARIZATION_FILES: tuple[str, ...] = ("segmentation.int8.onnx", "embedding.onnx")
+DENOISER_FILES: tuple[str, ...] = ("gtcrn_simple.onnx",)
+TTS_FILES: tuple[str, ...] = ("model.int8.onnx", "voices.bin", "tokens.txt", "lexicon-us-en.txt", "lexicon-zh.txt", "phone-zh.fst", "date-zh.fst", "number-zh.fst")
 NLLB_LANG_MAP: dict[str, str] = {"zh": "zho_Hans", "en": "eng_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang"}
-
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff]")
@@ -22,13 +30,9 @@ _HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])|(?<=\.)\s+")
 
 _WINRT_OCR_PS_SCRIPT = r"""
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-$null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]; $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]; $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
 $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $eng) { foreach ($tag in @('zh-Hans-CN', 'zh-CN', 'en-US')) { try { $l = New-Object Windows.Globalization.Language($tag); if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($l)) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($l); if ($eng) { break } } } catch {} } }
 if ($null -eq $eng) { Write-Output '{"ok":false,"code":"OCR_UNAVAILABLE"}'; exit 0 }
@@ -38,10 +42,19 @@ function Await-Op($op, [Type]$t) { $k = $asTask.MakeGenericMethod($t).Invoke($nu
 $file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:RUNNOTE_OCR_IMAGE_PATH)) ([Windows.Storage.StorageFile])
 $stream = Await-Op ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 try {
-  $dec = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $res = Await-Op ($eng.RecognizeAsync((Await-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])))) ([Windows.Media.Ocr.OcrResult])
-  $lines = @(); foreach ($ln in $res.Lines) { $lines += ,@($ln.Words | ForEach-Object { [string]$_.Text }) }
-  ConvertTo-Json @{ ok = $true; lines = $lines } -Compress -Depth 4
+  $dec = Await-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); $pw = [double][Math]::Max(1, $dec.PixelWidth); $ph = [double][Math]::Max(1, $dec.PixelHeight)
+  $res = Await-Op ($eng.RecognizeAsync((Await-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])))) ([Windows.Media.Ocr.OcrResult]); $lines = @(); $boxes = @()
+  foreach ($ln in $res.Lines) {
+    $wArr = @($ln.Words); $lines += ,@($wArr | ForEach-Object { [string]$_.Text }); $cur = $null
+    foreach ($w in $wArr) {
+      $r = $w.BoundingRect; $t = [string]$w.Text
+      if ($null -eq $cur) { $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } }
+      elseif (($r.X - $cur.r) -le [Math]::Max(14.0, ($cur.b - $cur.y) * 1.15)) { $cur.t += $t; if (($r.X + $r.Width) -gt $cur.r) { $cur.r = [double]($r.X + $r.Width) }; if ($r.Y -lt $cur.y) { $cur.y = [double]$r.Y }; if (($r.Y + $r.Height) -gt $cur.b) { $cur.b = [double]($r.Y + $r.Height) } }
+      else { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) }; $cur = @{ t = @($t); x = [double]$r.X; y = [double]$r.Y; r = [double]($r.X + $r.Width); b = [double]($r.Y + $r.Height) } }
+    }
+    if ($null -ne $cur) { $boxes += @{ words = $cur.t; x = [Math]::Round($cur.x / $pw, 5); y = [Math]::Round($cur.y / $ph, 5); w = [Math]::Round(($cur.r - $cur.x) / $pw, 5); h = [Math]::Round(($cur.b - $cur.y) / $ph, 5) } }
+  }
+  ConvertTo-Json @{ ok = $true; width = [int]$pw; height = [int]$ph; lines = $lines; boxes = $boxes } -Compress -Depth 5
 } finally { if ($null -ne $stream) { $stream.Dispose() } }
 """.strip()
 
@@ -51,7 +64,6 @@ _mt_cache: dict[str, Any] = {"dir": None, "translator": None, "tokenizer": None}
 _last_used_mono: float = 0.0
 _idle_timer: threading.Timer | None = None
 _win32_ocr_ready_cache: bool | None = None
-
 _ocr_provider_override: Callable[[bytes, str], dict[str, Any]] | None = None
 _asr_provider_override: Callable[[list[float], int], tuple[str, list[dict[str, Any]]]] | None = None
 _mt_factory_override: Callable[[Path], tuple[Any, Any]] | None = None
@@ -64,7 +76,6 @@ def _user_cache_models_dir() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "runnote" / "offline_models"
 
 def resolve_offline_models_dir() -> Path:
-    """Resolve offline ASR/MT model directory in strict priority order."""
     if env_dir := os.environ.get("RUNNOTE_MODELS_DIR", "").strip():
         return Path(env_dir).expanduser()
     exe_dir = Path(sys.executable).resolve().parent
@@ -73,13 +84,25 @@ def resolve_offline_models_dir() -> Path:
             return cand.resolve() if ".." in str(cand) or cand.name == "models" and cand.parent.name == "Resources" else cand
     return _user_cache_models_dir()
 
+def _sub_ready(mdir: Path | str | None, sub: str, files: tuple[str, ...]) -> bool:
+    d = Path(mdir) if mdir is not None else resolve_offline_models_dir()
+    return all((d / sub / fn).is_file() and (d / sub / fn).stat().st_size > 0 for fn in files)
+
 def offline_models_ready(models_dir: Path | str | None = None) -> bool:
-    mdir = Path(models_dir) if models_dir is not None else resolve_offline_models_dir()
-    return all((mdir / sub / fn).is_file() and (mdir / sub / fn).stat().st_size > 0 for sub, files in (("asr", ASR_FILES), ("nllb", NLLB_FILES)) for fn in files)
+    return _sub_ready(models_dir, "asr", ASR_FILES) and _sub_ready(models_dir, "nllb", NLLB_FILES)
+
+def diarization_models_ready(models_dir: Path | str | None = None) -> bool:
+    return _sub_ready(models_dir, "diarization", DIARIZATION_FILES)
+
+def denoiser_models_ready(models_dir: Path | str | None = None) -> bool:
+    return _sub_ready(models_dir, "denoiser", DENOISER_FILES)
+
+def tts_models_ready(models_dir: Path | str | None = None) -> bool:
+    return _sub_ready(models_dir, "tts", TTS_FILES)
 
 def _download_file(url: str, dest: Path, timeout: float = 180.0) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "RunNote-OfflineProvisioner/3.6"}
+    headers = {"User-Agent": "RunNote-OfflineProvisioner/4.3"}
     if (token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")) and "github.com" in url:
         headers["Authorization"] = f"Bearer {token}"
     last_exc: Exception | None = None
@@ -99,7 +122,8 @@ def _download_file(url: str, dest: Path, timeout: float = 180.0) -> Path:
     raise RuntimeError(f"下载离线模型失败: {dest.name}") from last_exc
 
 def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
-    """Download and unpack Paraformer-zh-small int8 + Silero VAD + NLLB-600M int8 models if missing."""
+    """Provision SenseVoice ASR + VAD + Diarization + GTCRN Denoiser + Kokoro TTS + NLLB-600M int8."""
+    from .voice_plus_api import extract_tar_bz2_selected, provision_v430_speech_models
     base_dir = Path(target_dir) if target_dir is not None else resolve_offline_models_dir()
     try:
         base_dir.mkdir(parents=True, exist_ok=True)
@@ -110,22 +134,10 @@ def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
     asr_dir.mkdir(parents=True, exist_ok=True)
     nllb_dir.mkdir(parents=True, exist_ok=True)
     if not ((asr_dir / "model.int8.onnx").is_file() and (asr_dir / "tokens.txt").is_file()):
-        archive_tmp = asr_dir / f".paraformer.{os.getpid()}.tar.bz2"
-        try:
-            _download_file(PARAFORMER_ARCHIVE_URL, archive_tmp, timeout=240.0)
-            with tarfile.open(archive_tmp, "r:bz2") as tf:
-                for member in tf.getmembers():
-                    leaf = Path(member.name).name if member.isfile() else ""
-                    if leaf in ("model.int8.onnx", "tokens.txt") and (src_f := tf.extractfile(member)) is not None:
-                        tmp_out = asr_dir / f".{leaf}.{os.getpid()}.tmp"
-                        with src_f, open(tmp_out, "wb") as dst_f:
-                            shutil.copyfileobj(src_f, dst_f, length=256 * 1024)
-                        os.replace(tmp_out, asr_dir / leaf)
-        finally:
-            with contextlib.suppress(OSError):
-                archive_tmp.unlink(missing_ok=True)
+        extract_tar_bz2_selected(_download_file, SENSEVOICE_ARCHIVE_URL, asr_dir, {"model.int8.onnx": "model.int8.onnx", "tokens.txt": "tokens.txt"})
     if not (asr_dir / "silero_vad.int8.onnx").is_file():
         _download_file(SILERO_VAD_URL, asr_dir / "silero_vad.int8.onnx", timeout=120.0)
+    provision_v430_speech_models(base_dir, _download_file)
     for fn in NLLB_FILES:
         dest = nllb_dir / fn
         if not dest.is_file() or dest.stat().st_size <= 0:
@@ -133,7 +145,6 @@ def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
     return base_dir
 
 def unload_offline_models() -> None:
-    """Release cached ASR & MT engines from memory."""
     global _idle_timer
     with _ENGINE_LOCK:
         if _idle_timer is not None:
@@ -142,6 +153,12 @@ def unload_offline_models() -> None:
         had = _asr_cache["recognizer"] is not None or _mt_cache["translator"] is not None
         _asr_cache.update({"dir": None, "recognizer": None, "vad_path": None})
         _mt_cache.update({"dir": None, "translator": None, "tokenizer": None})
+    with contextlib.suppress(Exception):
+        from .voice_plus_api import unload_voice_plus_engines
+        unload_voice_plus_engines()
+    with contextlib.suppress(Exception):
+        from .tts_api import unload_tts_engine
+        unload_tts_engine()
     if had:
         gc.collect()
 
@@ -171,10 +188,7 @@ def _find_macos_vision_helper() -> Path | None:
 def _run_win32_powershell_ocr(image_path: Path | None, *, probe_only: bool = False) -> dict[str, Any]:
     env = {**os.environ, "RUNNOTE_OCR_PROBE_ONLY": "1" if probe_only else "0", "RUNNOTE_OCR_IMAGE_PATH": str(image_path or "")}
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _WINRT_OCR_PS_SCRIPT],
-        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35.0, creationflags=flags,
-    )
+    proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _WINRT_OCR_PS_SCRIPT], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35.0, creationflags=flags)
     raw_out = (proc.stdout or "").strip()
     if proc.returncode != 0 or not raw_out:
         return {"ok": False, "code": "OCR_ERROR", "error": "本地识别失败"}
@@ -182,7 +196,6 @@ def _run_win32_powershell_ocr(image_path: Path | None, *, probe_only: bool = Fal
     return data if isinstance(data, dict) else {"ok": False, "code": "OCR_ERROR", "error": "本地识别失败"}
 
 def offline_ocr_ping() -> dict[str, Any]:
-    """Zero-network readiness check for local OS-native OCR engine."""
     global _win32_ocr_ready_cache
     t0 = time.perf_counter()
     if _ocr_provider_override is not None:
@@ -199,7 +212,16 @@ def offline_ocr_ping() -> dict[str, Any]:
         return {"ok": True, "latencyMs": max(1, int(round((time.perf_counter() - t0) * 1000))), "statusText": "已就绪"}
     return {"ok": False, "code": "OCR_UNAVAILABLE", "error": "本地识别不可用"}
 
-def _ocr_single_image_bytes(image_bytes: bytes, mime_type: str = "image/png") -> tuple[bool, list[str], str]:
+def _norm_boxes(raw_boxes: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for b in raw_boxes or []:
+        if isinstance(b, dict):
+            txt = str(b.get("text") or "").strip() or (_join_ocr_words([str(w) for w in b["words"]]) if isinstance(b.get("words"), list) else "")
+            if txt:
+                out.append({"text": txt, "x": float(b.get("x", 0.0)), "y": float(b.get("y", 0.0)), "w": float(b.get("w", 0.0)), "h": float(b.get("h", 0.0))})
+    return out
+
+def _ocr_single_image_detailed(image_bytes: bytes, mime_type: str = "image/png") -> tuple[bool, list[str], list[dict[str, Any]], int, int, str]:
     ext, m_low, out_bytes = ".png", (mime_type or "").lower(), bytes(image_bytes)
     if "jpeg" in m_low or "jpg" in m_low or out_bytes[:2] == b"\xff\xd8":
         ext = ".jpg"
@@ -220,25 +242,29 @@ def _ocr_single_image_bytes(image_bytes: bytes, mime_type: str = "image/png") ->
         if sys.platform == "win32":
             res = _run_win32_powershell_ocr(tmp_path)
             if not res.get("ok"):
-                return False, [], str(res.get("error") or "本地识别不可用")
-            return True, [ln for ln in (_join_ocr_words(it if isinstance(it, list) else [str(it)]) for it in (res.get("lines") or [])) if ln], ""
+                return False, [], [], 0, 0, str(res.get("error") or "本地识别不可用")
+            lns = [ln for ln in (_join_ocr_words(it if isinstance(it, list) else [str(it)]) for it in (res.get("lines") or [])) if ln]
+            return True, lns, _norm_boxes(res.get("boxes")), int(res.get("width") or 0), int(res.get("height") or 0), ""
         if sys.platform == "darwin" and (helper := _find_macos_vision_helper()) is not None:
             proc = subprocess.run([str(helper), str(tmp_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35.0)
             if proc.returncode != 0:
-                return False, [], "本地识别失败"
+                return False, [], [], 0, 0, "本地识别失败"
             parsed = json.loads((proc.stdout or "{}").strip() or "{}")
-            return True, [str(x).strip() for x in (parsed.get("lines") or []) if str(x).strip()], ""
-        return False, [], "本地识别不可用"
+            return True, [str(x).strip() for x in (parsed.get("lines") or []) if str(x).strip()], _norm_boxes(parsed.get("boxes")), int(parsed.get("width") or 0), int(parsed.get("height") or 0), ""
+        return False, [], [], 0, 0, "本地识别不可用"
     except Exception:
-        return False, [], "本地识别失败"
+        return False, [], [], 0, 0, "本地识别失败"
     finally:
         with contextlib.suppress(OSError):
             if tmp_path.is_file():
                 tmp_path.write_bytes(b"\x00" * min(len(out_bytes), 65536))
             tmp_path.unlink(missing_ok=True)
 
+def _ocr_single_image_bytes(image_bytes: bytes, mime_type: str = "image/png") -> tuple[bool, list[str], str]:
+    ok, lines, _b, _w, _h, err = _ocr_single_image_detailed(image_bytes, mime_type)
+    return ok, lines, err
+
 def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png") -> dict[str, Any]:
-    """Recognize text locally from image or PDF bytes with zero network calls."""
     if not isinstance(image_bytes, (bytes, bytearray, memoryview)) or len(image_bytes) == 0:
         return {"ok": False, "code": "INVALID_IMAGE", "error": "图片数据无效"}
     raw, t0 = bytes(image_bytes), time.perf_counter()
@@ -248,7 +274,7 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
         try:
             import pypdfium2 as pdfium
             from ..pdf_tools import encode_rgb_png
-            doc, page_texts, all_lines = pdfium.PdfDocument(raw), [], []
+            doc, page_texts, all_lines, all_boxes = pdfium.PdfDocument(raw), [], [], []
             try:
                 for idx in range(len(doc)):
                     page = doc[idx]
@@ -257,63 +283,24 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
                     png_b = encode_rgb_png(bytes(bmp.buffer), int(bmp.width), int(bmp.height), int(bmp.stride))
                     bmp.close()
                     page.close()
-                    ok_p, p_lines, err_p = _ocr_single_image_bytes(png_b, "image/png")
+                    ok_p, p_lines, p_boxes, _pw, _ph, err_p = _ocr_single_image_detailed(png_b, "image/png")
                     if not ok_p:
                         return {"ok": False, "code": "OCR_ERROR", "error": err_p or "本地识别失败"}
                     if p_lines:
                         page_texts.append("\n".join(p_lines))
                         all_lines.extend({"text": ln, "page": idx + 1} for ln in p_lines)
+                        all_boxes.extend({**bx, "page": idx + 1} for bx in p_boxes)
             finally:
                 doc.close()
-            return {"ok": True, "text": "\n\n".join(page_texts).strip(), "lines": all_lines, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
+            return {"ok": True, "text": "\n\n".join(page_texts).strip(), "lines": all_lines, "boxes": all_boxes, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
         except Exception:
             return {"ok": False, "code": "OCR_ERROR", "error": "本地识别失败"}
-    ok, lines, err_msg = _ocr_single_image_bytes(raw, mime_type)
+    ok, lines, boxes, w, h, err_msg = _ocr_single_image_detailed(raw, mime_type)
     if not ok:
         return {"ok": False, "code": "OCR_UNAVAILABLE" if "不可用" in err_msg else "OCR_ERROR", "error": err_msg}
-    return {"ok": True, "text": "\n".join(lines).strip(), "lines": [{"text": ln} for ln in lines], "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
-
-def _decode_wav_stdlib(audio_bytes: bytes) -> list[float]:
-    with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-        n_ch, sw, rate, raw = max(1, wf.getnchannels()), wf.getsampwidth(), wf.getframerate(), wf.readframes(wf.getnframes())
-    if sw == 1:
-        mono_all = [(b - 128) / 128.0 for b in raw]
-    elif sw in (2, 4):
-        arr = array.array("h" if sw == 2 else "i")
-        arr.frombytes(raw[: (len(raw) // sw) * sw])
-        if sys.byteorder != "little":
-            arr.byteswap()
-        scale = 32768.0 if sw == 2 else 2147483648.0
-        mono_all = [v / scale for v in arr]
-    elif sw == 3:
-        mono_all = [int.from_bytes(raw[i : i + 3], "little", signed=True) / 8388608.0 for i in range(0, (len(raw) // 3) * 3, 3)]
-    else:
-        raise ValueError("不支持的 WAV 位深")
-    mono = [sum(mono_all[i * n_ch : (i + 1) * n_ch]) / n_ch for i in range(len(mono_all) // n_ch)] if n_ch > 1 else mono_all
-    if rate <= 0 or not mono or rate == 16000:
-        return mono
-    out_len, last = max(1, int(round(len(mono) * 16000.0 / rate))), len(mono) - 1
-    return [mono[lo] * (1.0 - (pos - lo)) + mono[min(last, lo + 1)] * (pos - lo) for idx in range(out_len) for pos in (idx * (rate / 16000.0),) for lo in (min(last, int(pos)),)]
-
-def decode_audio_to_16k_mono(audio_bytes: bytes) -> list[float]:
-    """Decode `.wav` via stdlib or `.m4a/.webm/.ogg/.mp3` via PyAV to 16kHz float32 mono PCM."""
-    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        with contextlib.suppress(Exception):
-            return _decode_wav_stdlib(audio_bytes)
-    import av  # type: ignore
-    samples: list[float] = []
-    with av.open(io.BytesIO(audio_bytes)) as container:
-        resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
-        for frame in container.decode(audio=0):
-            out_frames = resampler.resample(frame)
-            for of in (out_frames if isinstance(out_frames, list) else ([out_frames] if out_frames else [])):
-                samples.extend(of.to_ndarray()[0].tolist())
-        for of in resampler.resample(None) or []:
-            samples.extend(of.to_ndarray()[0].tolist())
-    return samples
+    return {"ok": True, "text": "\n".join(lines).strip(), "lines": [{"text": ln} for ln in lines], "boxes": boxes, "width": w, "height": h, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
 
 def offline_voice_ping(models_dir: Path | str | None = None) -> dict[str, Any]:
-    """Zero-network readiness check for local offline ASR + NLLB translation models."""
     t0 = time.perf_counter()
     if _asr_provider_override is not None or _mt_factory_override is not None or offline_models_ready(models_dir):
         return {"ok": True, "latencyMs": max(1, int(round((time.perf_counter() - t0) * 1000))), "statusText": "已就绪"}
@@ -322,13 +309,16 @@ def offline_voice_ping(models_dir: Path | str | None = None) -> dict[str, Any]:
 def _get_asr_engine(models_dir: Path) -> tuple[Any, Path]:
     import sherpa_onnx  # type: ignore
     asr_dir = models_dir / "asr"
+    m_str, t_str = str(asr_dir / "model.int8.onnx"), str(asr_dir / "tokens.txt")
     with _ENGINE_LOCK:
         if _asr_cache["recognizer"] is None or _asr_cache["dir"] != asr_dir:
-            _asr_cache["recognizer"] = sherpa_onnx.OfflineRecognizer.from_paraformer(
-                paraformer=str(asr_dir / "model.int8.onnx"), tokens=str(asr_dir / "tokens.txt"),
-                num_threads=2, sample_rate=16000, feature_dim=80, decoding_method="greedy_search",
-            )
-            _asr_cache.update({"vad_path": asr_dir / "silero_vad.int8.onnx", "dir": asr_dir})
+            rec = None
+            if callable(from_sv := getattr(sherpa_onnx.OfflineRecognizer, "from_sense_voice", None)):
+                with contextlib.suppress(Exception):
+                    rec = from_sv(model=m_str, tokens=t_str, use_itn=True, num_threads=2)
+            if rec is None:
+                rec = sherpa_onnx.OfflineRecognizer.from_paraformer(paraformer=m_str, tokens=t_str, num_threads=2, sample_rate=16000, feature_dim=80, decoding_method="greedy_search")
+            _asr_cache.update({"recognizer": rec, "vad_path": asr_dir / "silero_vad.int8.onnx", "dir": asr_dir})
         _touch_engine_activity()
         return _asr_cache["recognizer"], _asr_cache["vad_path"]
 
@@ -339,8 +329,7 @@ def _decode_stream_text(recognizer: Any, samples_slice: Any) -> str:
     res_obj = getattr(stream, "result", None) or (recognizer.get_result(stream) if hasattr(recognizer, "get_result") else "")
     return str(getattr(res_obj, "text", res_obj) or "").strip()
 
-def offline_transcribe_bytes(audio_bytes: bytes, lang: str = "zh") -> dict[str, Any]:
-    """Offline Mandarin speech-to-text with VAD segmentation and zero network sockets."""
+def offline_transcribe_bytes(audio_bytes: bytes, lang: str = "zh", *, diarize: bool = True) -> dict[str, Any]:
     if not audio_bytes:
         return {"ok": False, "code": "BAD_REQUEST", "error": "音频内容为空"}
     t0 = time.perf_counter()
@@ -348,7 +337,7 @@ def offline_transcribe_bytes(audio_bytes: bytes, lang: str = "zh") -> dict[str, 
         samples = decode_audio_to_16k_mono(bytes(audio_bytes))
     except Exception:
         return {"ok": False, "code": "VOICE_ERROR", "error": "音频解码失败"}
-    dur_sec = len(samples) / 16000.0
+    dur_sec, mdir = len(samples) / 16000.0, None
     if not samples:
         return {"ok": True, "text": "", "segments": [], "durationSec": 0.0, "durationMs": 0, "elapsedMs": 1}
     if _asr_provider_override is not None:
@@ -395,13 +384,17 @@ def offline_transcribe_bytes(audio_bytes: bytes, lang: str = "zh") -> dict[str, 
     norm_segs = [
         {"start": round(float(s.get("start", 0.0)), 3), "end": round(float(s.get("end", 0.0)), 3),
          "startMs": max(0, int(round(float(s.get("start", 0.0)) * 1000))),
-         "endMs": max(0, int(round(float(s.get("end", 0.0)) * 1000))), "text": str(s.get("text") or "").strip()}
+         "endMs": max(0, int(round(float(s.get("end", 0.0)) * 1000))), "text": str(s.get("text") or "").strip(),
+         **({"speaker": str(s["speaker"])} if s.get("speaker") else {}),
+         **({"speakerId": int(s["speakerId"])} if s.get("speakerId") is not None else {})}
         for s in raw_segs if str(s.get("text") or "").strip()
     ]
+    if diarize and norm_segs:
+        from .voice_plus_api import assign_speakers_to_segments
+        norm_segs = assign_speakers_to_segments(samples, 16000, norm_segs, models_dir=mdir)
     return {"ok": True, "text": str(full_text or "").strip(), "segments": norm_segs, "durationSec": round(dur_sec, 3), "durationMs": max(0, int(round(dur_sec * 1000))), "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
 
 def detect_script_lang(text: str) -> str:
-    """Auto-detect dominant language script among `zh`, `en`, `ja`, `ko`."""
     hangul, kana, han = len(_HANGUL_RE.findall(text)), len(_KANA_RE.findall(text)), len(_HAN_RE.findall(text))
     if hangul > 0 and hangul >= kana:
         return "ko"
@@ -436,7 +429,6 @@ def _get_mt_engine(models_dir: Path) -> tuple[Any, Any]:
         return _mt_cache["translator"], _mt_cache["tokenizer"]
 
 def offline_translate_text(text: str, target_lang: str, source_lang: str = "auto") -> dict[str, Any]:
-    """Translate text locally across `zh/en/ja/ko` using CTranslate2 NLLB-200 int8 + `tokenizers`."""
     clean_text, tgt = (text or "").strip(), (target_lang or "").strip().lower()
     if not clean_text:
         return {"ok": False, "code": "BAD_REQUEST", "error": "待翻译内容为空"}
