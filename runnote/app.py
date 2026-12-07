@@ -297,7 +297,10 @@ def _bring_window_to_front(window) -> None:
 def run_self_test() -> int:
     """Headless startup & packaging self-test (imports, vault crypto roundtrip, synctool probe)."""
     import cryptography  # noqa: F401
+    import cv2  # noqa: F401
+    import onnxruntime  # noqa: F401
     import pypdfium2 as pdfium  # noqa: F401
+    import rapidocr  # noqa: F401
     import webview  # noqa: F401
 
     from . import (  # noqa: F401
