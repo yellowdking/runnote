@@ -51,36 +51,63 @@ VISION_OCR_SWIFT_SOURCE = """import Foundation
 import Vision
 import ImageIO
 
-struct OcrOut: Codable { let ok: Bool; let lines: [String] }
-guard CommandLine.arguments.count > 1 else {
-    print("{\\"ok\\":false,\\"lines\\":[]}")
+struct OcrBox: Codable { let text: String; let x: Double; let y: Double; let w: Double; let h: Double }
+struct OcrOut: Codable { let ok: Bool; let width: Int; let height: Int; let lines: [String]; let boxes: [OcrBox]; let labels: [String] }
+let rawArgs = Array(CommandLine.arguments.dropFirst())
+let classifyOnly = rawArgs.contains("--classify")
+let pathArgs = rawArgs.filter { !$0.hasPrefix("--") }
+guard let imgPath = pathArgs.first else {
+    print("{\\"ok\\":false,\\"width\\":0,\\"height\\":0,\\"lines\\":[],\\"boxes\\":[],\\"labels\\":[]}")
     exit(1)
 }
-let fileURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let fileURL = URL(fileURLWithPath: imgPath)
 guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
       let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-    print("{\\"ok\\":false,\\"lines\\":[]}")
+    print("{\\"ok\\":false,\\"width\\":0,\\"height\\":0,\\"lines\\":[],\\"boxes\\":[],\\"labels\\":[]}")
     exit(2)
 }
+let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+if classifyOnly {
+    var clsLabels: [String] = []
+    let clsReq = VNClassifyImageRequest { request, _ in
+        guard let obs = request.results as? [VNClassificationObservation] else { return }
+        for item in obs where item.confidence >= 0.12 {
+            clsLabels.append(item.identifier)
+            if clsLabels.count >= 16 { break }
+        }
+    }
+    do {
+        try handler.perform([clsReq])
+        let data = try JSONEncoder().encode(OcrOut(ok: true, width: cgImg.width, height: cgImg.height, lines: [], boxes: [], labels: clsLabels))
+        if let jsonStr = String(data: data, encoding: .utf8) { print(jsonStr) }
+        exit(0)
+    } catch {
+        print("{\\"ok\\":false,\\"width\\":0,\\"height\\":0,\\"lines\\":[],\\"boxes\\":[],\\"labels\\":[]}")
+        exit(3)
+    }
+}
 var recognized: [String] = []
+var outBoxes: [OcrBox] = []
 let req = VNRecognizeTextRequest { request, _ in
     guard let obs = request.results as? [VNRecognizedTextObservation] else { return }
     for item in obs {
         if let top = item.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty {
             recognized.append(top)
+            let bb = item.boundingBox
+            let topY = max(0.0, min(1.0, Double(1.0 - bb.origin.y - bb.size.height)))
+            outBoxes.append(OcrBox(text: top, x: Double(bb.origin.x), y: topY, w: Double(bb.size.width), h: Double(bb.size.height)))
         }
     }
 }
 req.recognitionLevel = .accurate
 req.usesLanguageCorrection = true
 req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
 do {
     try handler.perform([req])
-    let data = try JSONEncoder().encode(OcrOut(ok: true, lines: recognized))
+    let data = try JSONEncoder().encode(OcrOut(ok: true, width: cgImg.width, height: cgImg.height, lines: recognized, boxes: outBoxes, labels: []))
     if let jsonStr = String(data: data, encoding: .utf8) { print(jsonStr) }
 } catch {
-    print("{\\"ok\\":false,\\"lines\\":[]}")
+    print("{\\"ok\\":false,\\"width\\":0,\\"height\\":0,\\"lines\\":[],\\"boxes\\":[],\\"labels\\":[]}")
     exit(3)
 }
 """

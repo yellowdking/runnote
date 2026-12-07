@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/offline_models
-          key: offline-models-v1
+          key: offline-models-v2
 
       - name: Fetch synctool binary & offline AI models
         shell: pwsh
@@ -48,7 +48,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool.exe'"
-          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import denoiser_models_ready, diarization_models_ready, ensure_offline_models, offline_models_ready, tts_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m) and diarization_models_ready(m) and denoiser_models_ready(m) and tts_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/offline_models
-          key: offline-models-v1
+          key: offline-models-v2
 
       - name: Fetch synctool binary & offline AI models
         shell: bash
@@ -121,7 +121,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool'"
-          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import denoiser_models_ready, diarization_models_ready, ensure_offline_models, offline_models_ready, tts_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m) and diarization_models_ready(m) and denoiser_models_ready(m) and tts_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: bash
@@ -226,7 +226,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/offline_models
-          key: offline-models-v1
+          key: offline-models-v2
 
       - name: Fetch synctool binary & offline AI models
         shell: bash
@@ -234,7 +234,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -c "from scripts.build_portable import ensure_synctool_binary; p = ensure_synctool_binary(); assert p and p.is_file(), 'Failed to fetch synctool'"
-          python -c "from pathlib import Path; from runnote.domains.offline_ai import ensure_offline_models, offline_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m), 'Failed to fetch offline models'"
+          python -c "from pathlib import Path; from runnote.domains.offline_ai import denoiser_models_ready, diarization_models_ready, ensure_offline_models, offline_models_ready, tts_models_ready; m = ensure_offline_models(Path('vendor/offline_models')); assert offline_models_ready(m) and diarization_models_ready(m) and denoiser_models_ready(m) and tts_models_ready(m), 'Failed to fetch offline models'"
 
       - name: Run unit & integration tests
         shell: bash
