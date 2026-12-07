@@ -948,19 +948,19 @@ class PdfSessionManager:
         self,
         session_id: str,
         *,
-        host: str,
-        port: int,
-        z_main: NormalizedRect | None,
-        z_header: NormalizedRect | None,
-        z_footer: NormalizedRect | None,
+        host: str = "",
+        port: int = 0,
+        z_main: NormalizedRect | None = None,
+        z_header: NormalizedRect | None = None,
+        z_footer: NormalizedRect | None = None,
         mirror_even: bool = False,
         page_spec: str = "",
         job_id: str = "",
-        mode: str = "",
+        mode: str = "offline",
         on_progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
-        """Execute multi-zone OCR across selected pages using `v0.6.0` `zones_v1` or local crop fallback."""
-        from . import ocr_client
+        """Execute multi-zone OCR across selected pages locally via `pypdfium2` + `offline_ai`."""
+        del host, port, mode
         from .domains.offline_ai import offline_ocr_recognize_bytes
 
         sess = self._get_session(session_id)
@@ -969,10 +969,7 @@ class PdfSessionManager:
         if not active_zones:
             raise ValueError("请至少启用一个识图区域")
 
-        is_offline = str(mode or "").strip().lower() == "offline"
         job = self.start_job(job_id, len(selected_pages))
-        caps = set() if is_offline else ocr_client.ocr_capabilities(host, port)
-        has_zones_v1 = (not is_offline) and ("zones_v1" in caps)
 
         # Determine portrait majority for landscape foldout guard
         sel_sizes = [sess.page_sizes[p - 1] for p in selected_pages if 1 <= p <= len(sess.page_sizes)]
@@ -985,154 +982,48 @@ class PdfSessionManager:
         footer_pages: list[tuple[int, str]] = []
 
         try:
-            if has_zones_v1:
-                batches = self.build_subpdf_batches(session_id, selected_pages)
-                done_count = 0
-                for batch_pages, payload_bytes, mime in batches:
-                    if job.cancelled.is_set():
-                        job.status = "cancelled"
-                        return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
+            done_count = 0
+            for p1 in selected_pages:
+                if job.cancelled.is_set():
+                    job.status = "cancelled"
+                    return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
 
-                    pmap_tok = format_page_spec_unreserved(batch_pages)
-                    res = ocr_client.ocr_recognize_zones_bytes(
-                        payload_bytes,
-                        mime=mime,
-                        host=host,
-                        port=port,
-                        page_map=pmap_tok,
-                        z_main=z_main.to_query_token() if z_main else "",
-                        z_header=z_header.to_query_token() if z_header else "",
-                        z_footer=z_footer.to_query_token() if z_footer else "",
-                        mirror=mirror_even,
-                        include_markdown=(z_main is not None),
-                    )
-                    if not res.get("ok"):
+                raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, p1, max_side=2000)
+                is_foldout = expect_portrait and (w_pt > h_pt * 1.05)
+
+                if z_main is not None:
+                    eff_m = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                    crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
+                    r_txt = offline_ocr_recognize_bytes(crop_png, mime_type="image/png")
+                    if not r_txt.get("ok"):
                         job.status = "failed"
-                        return res
+                        return r_txt
+                    m_txt = m_md = str(r_txt.get("text") or "")
+                    main_txt_pages.append((p1, m_txt))
+                    main_md_pages.append((p1, m_md))
 
-                    zones_obj = res.get("zones") if isinstance(res.get("zones"), dict) else {}
-                    m_zone = zones_obj.get("main") if isinstance(zones_obj.get("main"), dict) else {}
-                    h_zone = zones_obj.get("header") if isinstance(zones_obj.get("header"), dict) else {}
-                    f_zone = zones_obj.get("footer") if isinstance(zones_obj.get("footer"), dict) else {}
+                if z_header is not None:
+                    eff_h = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                    crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
+                    r_h = offline_ocr_recognize_bytes(crop_h, mime_type="image/png")
+                    if not r_h.get("ok"):
+                        job.status = "failed"
+                        return r_h
+                    header_pages.append((p1, str(r_h.get("text") or "")))
 
-                    # Prefer per-page array when provided by server; otherwise use batch block anchored at start/end page
-                    if isinstance(m_zone.get("pages"), list) and m_zone["pages"]:
-                        for item in m_zone["pages"]:
-                            if isinstance(item, dict):
-                                pn = int(item.get("page") or batch_pages[0])
-                                pt = str(item.get("text") or "")
-                                pm = str(item.get("markdown") or pt)
-                                main_txt_pages.append((pn, pt))
-                                main_md_pages.append((pn, pm))
-                    elif z_main is not None:
-                        b_txt = str(m_zone.get("text") if "text" in m_zone else res.get("text") or "")
-                        b_md = str(m_zone.get("markdown") if "markdown" in m_zone else res.get("markdown") or b_txt)
-                        # Store under last page of contiguous batch so next batch `batch_pages[-1] + 1` stitches cleanly!
-                        anchor_p = batch_pages[-1]
-                        main_txt_pages.append((anchor_p, b_txt))
-                        main_md_pages.append((anchor_p, b_md))
+                if z_footer is not None:
+                    eff_f = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
+                    crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
+                    r_f = offline_ocr_recognize_bytes(crop_f, mime_type="image/png")
+                    if not r_f.get("ok"):
+                        job.status = "failed"
+                        return r_f
+                    footer_pages.append((p1, str(r_f.get("text") or "")))
 
-                    if z_header is not None:
-                        if isinstance(h_zone.get("pages"), list) and h_zone["pages"]:
-                            for item in h_zone["pages"]:
-                                if isinstance(item, dict):
-                                    header_pages.append((int(item.get("page") or batch_pages[0]), str(item.get("text") or "")))
-                        elif h_zone.get("text"):
-                            # Parse `[P1-5] Title` lines returned by server or record per batch pages
-                            raw_ht = str(h_zone.get("text") or "")
-                            parsed_any = False
-                            for ln in raw_ht.splitlines():
-                                m = re.match(r"^\[P(\d+)(?:-(\d+))?\]\s*(.+)$", ln.strip())
-                                if m:
-                                    p_a = int(m.group(1))
-                                    p_b = int(m.group(2) or p_a)
-                                    for pp in range(p_a, p_b + 1):
-                                        header_pages.append((pp, m.group(3)))
-                                    parsed_any = True
-                            if not parsed_any:
-                                for pp in batch_pages:
-                                    header_pages.append((pp, raw_ht))
-
-                    if z_footer is not None:
-                        if isinstance(f_zone.get("pages"), list) and f_zone["pages"]:
-                            for item in f_zone["pages"]:
-                                if isinstance(item, dict):
-                                    footer_pages.append((int(item.get("page") or batch_pages[0]), str(item.get("text") or "")))
-                        elif f_zone.get("text"):
-                            raw_ft = str(f_zone.get("text") or "")
-                            for ln in raw_ft.splitlines():
-                                m = re.match(r"^\[P(\d+)\]\s*(.+)$", ln.strip())
-                                if m:
-                                    footer_pages.append((int(m.group(1)), m.group(2)))
-                                elif ln.strip():
-                                    footer_pages.append((batch_pages[0], ln.strip()))
-
-                    done_count += len(batch_pages)
-                    job.done_pages = done_count
-                    if on_progress:
-                        on_progress(done_count, len(selected_pages))
-            else:
-                # Automatic backward-compatible fallback for older custom v0.5.0 servers:
-                # Render upright 2000px RGB bitmap per page and serially crop active zones
-                done_count = 0
-                for p1 in selected_pages:
-                    if job.cancelled.is_set():
-                        job.status = "cancelled"
-                        return {"ok": False, "error": "已取消", "code": "CANCELLED", "cancelled": True}
-
-                    raw_rgb, w_px, h_px, stride, w_pt, h_pt = self.render_page_rgb(session_id, p1, max_side=2000)
-                    is_foldout = expect_portrait and (w_pt > h_pt * 1.05)
-
-                    if z_main is not None:
-                        eff_m = z_main.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                        crop_png = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_m)
-                        if is_offline:
-                            r_txt = offline_ocr_recognize_bytes(crop_png, mime_type="image/png")
-                            if not r_txt.get("ok"):
-                                job.status = "failed"
-                                return r_txt
-                            m_txt = m_md = str(r_txt.get("text") or "")
-                        else:
-                            r_txt = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="text")
-                            if not r_txt.get("ok"):
-                                job.status = "failed"
-                                return r_txt
-                            r_md = ocr_client.ocr_recognize_bytes(crop_png, mime="image/png", host=host, port=port, fmt="markdown")
-                            m_txt = str(r_txt.get("text") or "")
-                            m_md = str(r_md.get("text") or m_txt) if r_md.get("ok") else m_txt
-                        main_txt_pages.append((p1, m_txt))
-                        main_md_pages.append((p1, m_md))
-
-                    if z_header is not None:
-                        eff_h = z_header.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                        crop_h = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_h)
-                        r_h = (
-                            offline_ocr_recognize_bytes(crop_h, mime_type="image/png")
-                            if is_offline
-                            else ocr_client.ocr_recognize_bytes(crop_h, mime="image/png", host=host, port=port, fmt="text")
-                        )
-                        if not r_h.get("ok"):
-                            job.status = "failed"
-                            return r_h
-                        header_pages.append((p1, str(r_h.get("text") or "")))
-
-                    if z_footer is not None:
-                        eff_f = z_footer.effective_for_page(p1, mirror_even, is_landscape_foldout=is_foldout)
-                        crop_f = crop_rgb_buffer_to_png(raw_rgb, w_px, h_px, stride, eff_f)
-                        r_f = (
-                            offline_ocr_recognize_bytes(crop_f, mime_type="image/png")
-                            if is_offline
-                            else ocr_client.ocr_recognize_bytes(crop_f, mime="image/png", host=host, port=port, fmt="text")
-                        )
-                        if not r_f.get("ok"):
-                            job.status = "failed"
-                            return r_f
-                        footer_pages.append((p1, str(r_f.get("text") or "")))
-
-                    done_count += 1
-                    job.done_pages = done_count
-                    if on_progress:
-                        on_progress(done_count, len(selected_pages))
+                done_count += 1
+                job.done_pages = done_count
+                if on_progress:
+                    on_progress(done_count, len(selected_pages))
 
             stitched_main_txt = stitch_text_pages(main_txt_pages)
             stitched_main_md = stitch_text_pages(main_md_pages) if main_md_pages else stitched_main_txt
@@ -1161,4 +1052,3 @@ def extract_pdf_text(raw_bytes: bytes, max_chars: int = 8000) -> str:
 
     meta = extract_pdf_metadata_and_text(raw_bytes, max_chars=max(1, int(max_chars or 8000)))
     return str(meta.get("previewText") or "").strip()[: max(1, int(max_chars or 8000))]
-
