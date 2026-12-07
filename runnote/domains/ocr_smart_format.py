@@ -287,36 +287,42 @@ def _proofread_plain_chunk(chunk: str, *, pair_quotes: bool = True) -> str:
             s = pat.sub(rep, s)
 
     if has_hanzi:
-        # Remove single spurious OCR space between CJK / fullwidth CJK punctuation (preserving 2+ space table gaps & chapter titles)
-        s = re.sub(r"(?m)^(#*\s*第[一二三四五六七八九十百零\d]+[章节篇部分条]) (?=[\u4e00-\u9fff])", lambda m: m.group(1) + "\x01", s)
-        s = re.sub(r"(?<=[\u4e00-\u9fff])(?<! ) (?! )(?=[\u4e00-\u9fff，。！？；：、“”‘’）》】」』])", "", s)
-        s = re.sub(r"(?<=[，。！？；：、“‘（《【「『])(?<! ) (?! )(?=[\u4e00-\u9fff])", "", s)
-        s = re.sub(r"(?<=[”’）》】」』])(?<! ) (?! )(?=[，。！？；：、。])", "", s)
-        s = s.replace("\x01", " ")
+        # 1. CJK parentheses & brackets FIRST so trailing ASCII punctuation sees ）/】
+        s = re.sub(r"(?<![A-Za-z0-9_])\(([^()\n]*[\u4e00-\u9fff][^()\n]*)\)", r"（\1）", s)
+        s = re.sub(r"(?<![!\[A-Za-z0-9_])\[([^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*)\](?![\(\]])", r"【\1】", s)
 
-        # Ellipsis & em-dash before single period
+        # 2. Ellipsis & em-dash before single period
         s = re.sub(r"(?<=[\u4e00-\u9fff])(?:\.{3,}|。{3,}|·{3,})", "……", s)
         s = re.sub(r"(?:\.{3,}|。{3,}|·{3,})(?=[\u4e00-\u9fff])", "……", s)
         s = re.sub(r"(?<=[\u4e00-\u9fff])--(?=[\u4e00-\u9fff])", "——", s)
 
-        # Period & trailing o/O/0 misread recovery
+        # 3. Period & trailing o/O/0 misread recovery
         s = re.sub(r"(?<=[\u4e00-\u9fff])[.．](?![0-9A-Za-z_])", "。", s)
-        s = re.sub(r"(?<=[\u4e00-\u9fff][”’）》】」\"'])[.](?![0-9A-Za-z_])", "。", s)
+        s = re.sub(r"(?<=[”’）》】」])[.．](?![0-9A-Za-z_])", "。", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff][\"'])[.](?![0-9A-Za-z_])", "。", s)
         s = re.sub(r"(?<=[\u4e00-\u9fff])[oO](?=(?:[”’）》】\"']\s*)?(?:$|\n)|[”’\"'][，、；！？])", "。", s)
         s = re.sub(r"(?<=[\u4e00-\u9fff])[·•](?=(?:[”’）》】\"']\s*)?(?:$|\n))", "。", s)
         s = re.sub(r"(?<=[\u4e00-\u9fff][”’）》】」])0(?=[ \t]*(?:$|\n))", "。", s)
         s = re.sub(r"(?<=[\u4e00-\u9fff]{2})(?<![零一二三四五六七八九十百千万第号版代型等于为从至到比占达超近约满破])0(?=[”’][ \t]*(?:$|\n))", "。", s)
 
-        # Comma, colon, semicolon, question, exclamation, parentheses in CJK context
+        # 4. Comma, colon, semicolon, question, exclamation in CJK context
         for pat_s, rep_s in (
-            (r"(?<=[\u4e00-\u9fff]),(?=[\u4e00-\u9fff“”‘’\"'\s]|$)", "，"), (r"(?<=[\u4e00-\u9fff][”’）》】]),", "，"),
-            (r"(?<=[\u4e00-\u9fff]);", "；"), (r"(?<=[\u4e00-\u9fff][”’）》】]);", "；"),
-            (r"(?<=[\u4e00-\u9fff]):(?!//)", "："), (r"(?<=[\u4e00-\u9fff][”’）》】]):(?!//)", "："),
-            (r"(?<=[\u4e00-\u9fff])\?", "？"), (r"(?<=[\u4e00-\u9fff][”’）》】])\?", "？"),
-            (r"(?<=[\u4e00-\u9fff])!", "！"), (r"(?<=[\u4e00-\u9fff][”’）》】])!", "！"),
+            (r"(?<=[\u4e00-\u9fff]),(?=[\u4e00-\u9fff0-9A-Za-z“”‘’\"'（【《\s]|$)", "，"), (r"(?<=[”’）》】」]),", "，"),
+            (r"(?<=[0-9A-Za-z%]),[ ]?(?=[\u4e00-\u9fff“‘])", "，"),
+            (r"(?<=[\u4e00-\u9fff]);", "；"), (r"(?<=[”’）》】」]);", "；"),
+            (r"(?<=[\u4e00-\u9fff]):(?!//)", "："), (r"(?<=[”’）》】」]):(?!//)", "："),
+            (r"(?<=[\u4e00-\u9fff])\?", "？"), (r"(?<=[”’）》】」])\?", "？"),
+            (r"(?<=[\u4e00-\u9fff])!", "！"), (r"(?<=[”’）》】」])!", "！"),
         ):
             s = re.sub(pat_s, rep_s, s)
-        s = re.sub(r"(?<![A-Za-z0-9_])\(([^()\n]*[\u4e00-\u9fff][^()\n]*)\)", r"（\1）", s)
+
+        # 5. Remove single spurious OCR space between CJK / fullwidth CJK punctuation (preserving 2+ space table gaps & chapter titles)
+        s = re.sub(r"(?m)^(#*\s*第[一二三四五六七八九十百零\d]+[章节篇部分条]) (?=[\u4e00-\u9fff])", lambda m: m.group(1) + "\x01", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])(?<! ) (?! )(?=[\u4e00-\u9fff，。！？；：、“”‘’（《【）》】」』])", "", s)
+        s = re.sub(r"(?<=[，。！？；：、“‘（《【「『])(?<! ) (?! )(?=[\u4e00-\u9fff])", "", s)
+        s = re.sub(r"(?<=[，、])(?<! ) (?! )(?=[0-9“‘（《【])", "", s)
+        s = re.sub(r"(?<=[”’）》】」』])(?<! ) (?! )(?=[，。！？；：、\u4e00-\u9fff])", "", s)
+        s = s.replace("\x01", " ")
 
         # Numeric/unit lookalikes & Chinese year
         for _ in range(2):
@@ -388,10 +394,7 @@ def _has_unclosed_cjk_open(txt: str) -> bool:
 
 
 def reflow_column_blocks(
-    rows: Sequence[Sequence[LineResult]],
-    *,
-    join_row_fn: Callable[[Sequence[LineResult]], str],
-    span_fn: Callable[[LineResult], tuple[float, float, float, float, float]],
+    rows: Sequence[Sequence[LineResult]], *, join_row_fn: Callable[[Sequence[LineResult]], str], span_fn: Callable[[LineResult], tuple[float, float, float, float, float]],
 ) -> list[tuple[str, str, float, int]]:
     """Reflow visual rows within a single reading-order column into semantic blocks `(kind, text, y_top, lines_merged)`."""
     row_infos: list[dict[str, Any]] = []
@@ -481,10 +484,7 @@ def format_reflowed_column_text(blocks_with_meta: Sequence[tuple[str, str, float
 
 
 def reflow_and_proofread_columns(
-    columns: Sequence[Sequence[Sequence[LineResult]]],
-    *,
-    join_row_fn: Callable[[Sequence[LineResult]], str],
-    span_fn: Callable[[LineResult], tuple[float, float, float, float, float]],
+    columns: Sequence[Sequence[Sequence[LineResult]]], *, join_row_fn: Callable[[Sequence[LineResult]], str], span_fn: Callable[[LineResult], tuple[float, float, float, float, float]],
 ) -> str:
     """Reflow each XY-cut column independently and join columns with double newline."""
     col_texts: list[str] = []

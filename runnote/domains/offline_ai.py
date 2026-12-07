@@ -236,11 +236,8 @@ def _ocr_single_image_detailed(image_bytes: bytes, mime_type: str = "image/png")
         ext = ".bmp"
     elif out_bytes[:8] != b"\x89PNG\r\n\x1a\n":
         with contextlib.suppress(Exception):
-            from PIL import Image  # type: ignore
-            with Image.open(io.BytesIO(out_bytes)) as im:
-                buf = io.BytesIO()
-                im.convert("RGB").save(buf, format="PNG")
-                out_bytes, ext = buf.getvalue(), ".png"
+            from .ocr_preprocess import decode_image_bytes
+            buf = io.BytesIO(); decode_image_bytes(out_bytes).save(buf, format="PNG"); out_bytes, ext = buf.getvalue(), ".png"
     fd, tmp_str = tempfile.mkstemp(prefix=f"RunNote_ocr_{os.getpid()}_", suffix=ext)
     tmp_path = Path(tmp_str)
     try:
@@ -282,6 +279,7 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
             return {"ok": False, "code": "INVALID_IMAGE", "error": str(exc) or "图片数据无效"}
         except Exception:
             return {"ok": False, "code": "OCR_ERROR", "error": "本地识别失败"}
+    from .ocr_preprocess import format_fallback_ocr_output
     if "pdf" in (mime_type or "").lower() or raw[:5] == b"%PDF-":
         try:
             import pypdfium2 as pdfium
@@ -294,13 +292,14 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
                     bmp = page.render(scale=max(0.5, min(3.5, 2000.0 / max(w_pt, h_pt, 1.0))), rev_byteorder=True)
                     png_b = encode_rgb_png(bytes(bmp.buffer), int(bmp.width), int(bmp.height), int(bmp.stride))
                     bmp.close(), page.close()
-                    ok_p, p_lines, p_boxes, _pw, _ph, err_p = _ocr_single_image_detailed(png_b, "image/png")
+                    ok_p, p_lines, p_boxes, pw, ph, err_p = _ocr_single_image_detailed(png_b, "image/png")
                     if not ok_p:
                         return {"ok": False, "code": "OCR_ERROR", "error": err_p or "本地识别失败"}
                     if p_lines:
-                        page_texts.append("\n".join(p_lines))
-                        all_lines.extend({"text": ln, "page": idx + 1} for ln in p_lines)
-                        all_boxes.extend({**bx, "page": idx + 1} for bx in p_boxes)
+                        p_txt, clean_lns, clean_bxs = format_fallback_ocr_output(p_lines, p_boxes, pw, ph)
+                        page_texts.append(p_txt)
+                        all_lines.extend({"text": ln, "page": idx + 1} for ln in clean_lns)
+                        all_boxes.extend({**bx, "page": idx + 1} for bx in clean_bxs)
             finally:
                 doc.close()
             return {"ok": True, "text": "\n\n".join(page_texts).strip(), "lines": all_lines, "boxes": all_boxes, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
@@ -309,7 +308,8 @@ def offline_ocr_recognize_bytes(image_bytes: bytes, mime_type: str = "image/png"
     ok, lines, boxes, w, h, err_msg = _ocr_single_image_detailed(raw, mime_type)
     if not ok:
         return {"ok": False, "code": "OCR_UNAVAILABLE" if "不可用" in err_msg else "OCR_ERROR", "error": err_msg}
-    return {"ok": True, "text": "\n".join(lines).strip(), "lines": [{"text": ln} for ln in lines], "boxes": boxes, "width": w, "height": h, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
+    txt_out, clean_lns, clean_bxs = format_fallback_ocr_output(lines, boxes, w, h)
+    return {"ok": True, "text": txt_out, "lines": [{"text": ln} for ln in clean_lns], "boxes": clean_bxs, "width": w, "height": h, "elapsedMs": max(1, int(round((time.perf_counter() - t0) * 1000)))}
 
 _DEFAULT_OFFLINE_OCR_FN = offline_ocr_recognize_bytes
 
