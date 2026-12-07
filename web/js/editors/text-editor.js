@@ -8,10 +8,12 @@ import { inlineBlockRegistry } from '../core/registry.js';
 import { openPdfZoneModal, openPerspectiveCropModal } from '../ocr_studio.js';
 import {
   bindImageLayoutController,
+  computeInitialImageWidthPct,
   decorateFigureControls,
   formatImageAltMeta,
   openZoomLightbox,
   parseImageAltMeta,
+  probeImageNaturalWidth,
   readFileAsDataUrl,
   stripTransientMediaDom,
   transcodeFileToPngDataUrl,
@@ -230,8 +232,8 @@ function markdownToHtml(md = '') {
         const assetId = assetImgMatch[2].toLowerCase();
         const wrapAttr = parsedImg.wrap !== 'none' ? ` data-wrap="${parsedImg.wrap}"` : '';
         out.push(
-          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="${parsedImg.width}"${wrapAttr}>` +
-            `<img data-asset-id="${assetId}" alt="${altText}" />` +
+          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="${parsedImg.width}" style="width:${parsedImg.width}%"${wrapAttr}>` +
+            `<img data-asset-id="${assetId}" alt="${altText}" draggable="false" />` +
             `</figure>`
         );
       } else {
@@ -315,6 +317,7 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('alt');
         allowedAttrs.add('data-asset-id');
         allowedAttrs.add('src');
+        allowedAttrs.add('draggable');
       } else if (tag === 'figure') {
         allowedAttrs.add('data-asset-id');
         allowedAttrs.add('data-width');
@@ -403,6 +406,8 @@ function sanitizeHtml(html = '') {
           }
         } else if (name === 'contenteditable') {
           if (val !== 'false') node.removeAttribute('contenteditable');
+        } else if (name === 'draggable') {
+          if (val !== 'false') node.removeAttribute('draggable');
         } else if (name === 'align') {
           const cleanAlign = val.trim().toLowerCase();
           if (['left', 'center', 'right'].includes(cleanAlign)) {
@@ -418,7 +423,18 @@ function sanitizeHtml(html = '') {
       }
       if (tag === 'figure' && (node.classList.contains('text-image-wrap') || node.classList.contains('rn-image-block'))) {
         node.classList.add('text-image-wrap');
+        node.classList.remove('is-selected', 'is-resizing', 'is-moving-source');
         node.setAttribute('contenteditable', 'false');
+        const wrapVal = node.getAttribute('data-wrap');
+        const rawW = Number(node.getAttribute('data-width'));
+        const effW =
+          Number.isFinite(rawW) && rawW >= 20 && rawW <= 100
+            ? Math.round(rawW)
+            : wrapVal === 'left' || wrapVal === 'right'
+              ? 45
+              : 100;
+        node.setAttribute('data-width', String(effW));
+        node.setAttribute('style', `width:${effW}%`);
       }
       if (tag === 'div' && node.getAttribute('data-voice-id')) {
         node.classList.add('rn-voice-block');
@@ -449,6 +465,9 @@ function sanitizeHtml(html = '') {
       if (tag === 'img' && !node.getAttribute('src') && !node.getAttribute('data-asset-id')) {
         node.remove();
         continue;
+      }
+      if (tag === 'img') {
+        node.setAttribute('draggable', 'false');
       }
 
       walk(node);
@@ -728,6 +747,7 @@ export function createEditor(container, note, ctx) {
   const imgActionsPill = document.createElement('div');
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
+    <button type="button" class="text-tool-btn" data-img-act="preview"><span>预览</span></button>
     <button type="button" class="text-tool-btn" data-img-wrap="none">不环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
@@ -1214,7 +1234,7 @@ export function createEditor(container, note, ctx) {
   imgActionsPill.addEventListener('click', (e) => {
     const act = e.target.closest('[data-img-act]')?.dataset.imgAct;
     if (!act || !hoveredFigure) return;
-    if (act === 'zoom') {
+    if (act === 'preview' || act === 'zoom') {
       openLightbox(hoveredFigure.querySelector('img')?.getAttribute('src'));
     } else if (act === 'crop') {
       runCropOnFigure(hoveredFigure);
@@ -2217,7 +2237,10 @@ export function createEditor(container, note, ctx) {
         return;
       }
       const assetId = assetRes.assetId;
-      const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="100"><img src="${gifDataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="动图" /></figure><p><br></p>`;
+      const natW = await probeImageNaturalWidth(gifDataUrl);
+      if (destroyed) return;
+      const initW = computeInitialImageWidthPct(natW, editable.clientWidth || 716);
+      const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="${initW}" style="width:${initW}%"><img src="${gifDataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="动图" draggable="false" /></figure><p><br></p>`;
       editable.focus();
       document.execCommand('insertHTML', false, html);
       decorateFigureControls(editable);
@@ -2249,7 +2272,10 @@ export function createEditor(container, note, ctx) {
       return;
     }
     const assetId = assetRes.assetId;
-    const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="100"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" /></figure><p><br></p>`;
+    const natW = await probeImageNaturalWidth(dataUrl);
+    if (destroyed) return;
+    const initW = computeInitialImageWidthPct(natW, editable.clientWidth || 716);
+    const html = `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${escapeHtml(assetId)}" data-width="${initW}" style="width:${initW}%"><img src="${dataUrl}" data-asset-id="${escapeHtml(assetId)}" alt="图片" draggable="false" /></figure><p><br></p>`;
     editable.focus();
     document.execCommand('insertHTML', false, html);
     decorateFigureControls(editable);
@@ -2297,6 +2323,7 @@ export function createEditor(container, note, ctx) {
     clearHoveredFigure: () => {
       hoveredFigure = null;
     },
+    onSelectFigure: (fig) => showImgActionsFor(fig),
     emitChange,
   });
 
@@ -2518,11 +2545,19 @@ export function createEditor(container, note, ctx) {
       emitChange();
       return;
     }
+    const fig = e.target.closest('.text-image-wrap');
+    if (fig && !imageLayoutCtrl.shouldSuppressImageClick()) {
+      imageLayoutCtrl.selectFigure?.(fig);
+      showImgActionsFor(fig);
+    }
+    tableToolsCtrl.updateTableBar();
+  };
+
+  const onEditableDblClick = (e) => {
     const img = e.target.closest('.text-image-wrap img');
     if (img && !imageLayoutCtrl.shouldSuppressImageClick()) {
       openLightbox(img.getAttribute('src'));
     }
-    tableToolsCtrl.updateTableBar();
   };
 
   const onEditableMouseOver = (e) => {
@@ -2569,6 +2604,7 @@ export function createEditor(container, note, ctx) {
   editable.addEventListener('keydown', handleMarkdownShortcuts);
   editable.addEventListener('paste', handlePaste);
   editable.addEventListener('click', onEditableClick);
+  editable.addEventListener('dblclick', onEditableDblClick);
   editable.addEventListener('mouseover', onEditableMouseOver);
   editable.addEventListener('mouseout', onEditableMouseOut);
   editable.addEventListener('input', onInput);
@@ -2758,6 +2794,7 @@ export function createEditor(container, note, ctx) {
       editable.removeEventListener('keydown', handleMarkdownShortcuts);
       editable.removeEventListener('paste', handlePaste);
       editable.removeEventListener('click', onEditableClick);
+      editable.removeEventListener('dblclick', onEditableDblClick);
       editable.removeEventListener('mouseover', onEditableMouseOver);
       editable.removeEventListener('mouseout', onEditableMouseOut);
       editable.removeEventListener('input', onInput);
