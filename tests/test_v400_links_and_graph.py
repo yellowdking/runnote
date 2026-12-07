@@ -319,8 +319,8 @@ class V400LinksAndGraphTests(unittest.TestCase):
         self.assertEqual(locked_res["code"], "VAULT_LOCKED")
 
     def test_05_ios_vendored_untouched_domain_line_caps_pure_lf_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.4.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.4.0")
+        self.assertEqual(runnote.__version__, "4.5.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.5.0")
         self.assertTrue(issubclass(RunNoteApi, LinksApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched (exact SHA-256 + iOS bundle manifest if sibling repo exists)
@@ -364,7 +364,7 @@ class V400LinksAndGraphTests(unittest.TestCase):
             REPO_ROOT / "web" / "js" / "graph_view.js",
             REPO_ROOT / "web" / "js" / "app.js",
             REPO_ROOT / "web" / "js" / "bridge.js",
-            REPO_ROOT / "web" / "styles" / "app.css",
+            REPO_ROOT / "web" / "styles/app.css" if False else REPO_ROOT / "web" / "styles" / "app.css",
             Path(__file__).resolve(),
         ]
         for fp in checked_files:
