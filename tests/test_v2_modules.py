@@ -275,7 +275,7 @@ class TestWindowsTray(unittest.TestCase):
         from runnote.api import RunNoteApi
         from runnote.vault import VaultManager
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             vm = VaultManager(data_dir=Path(tmpdir) / "RunNoteConfig", kdf_params={"algorithm": "argon2id", "memory_cost": 8192, "iterations": 1, "lanes": 1, "key_len": 32})
             vm.init_vault("password", "WinSizePass!")
             vm.save_config({"windowWidth": 1440, "windowHeight": 900})

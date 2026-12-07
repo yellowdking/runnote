@@ -36,7 +36,7 @@ def _iso_at(epoch_sec: float) -> str:
 
 class TestV210Features(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.base = Path(self._tmp.name)
         self.vault = VaultManager(self.base / "RunNoteConfig", kdf_params=FAST_KDF)
         self.vault.init_vault("password", "pass1234")
