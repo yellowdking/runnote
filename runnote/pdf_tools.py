@@ -1052,3 +1052,4 @@ def extract_pdf_text(raw_bytes: bytes, max_chars: int = 8000) -> str:
 
     meta = extract_pdf_metadata_and_text(raw_bytes, max_chars=max(1, int(max_chars or 8000)))
     return str(meta.get("previewText") or "").strip()[: max(1, int(max_chars or 8000))]
+
