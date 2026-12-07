@@ -347,7 +347,7 @@ export function warpPerspectiveToDataUrl(
  if (!warpWebGLTo2d(srcCanvas, fctx, H)) warpCpuBilinear(srcCanvas, fctx, outW, outH, H);
  if (enhance) applyContinuousEnhancement(fctx, outW, outH);
  try {
-  return finalCanvas.toDataURL('image/jpeg', 0.9);
+  return finalCanvas.toDataURL('image/png');
  } finally {
   srcCanvas.width = 0;
   srcCanvas.height = 0;
@@ -444,7 +444,7 @@ export async function openPerspectiveCropModal({
   boxEl.style.height = `${Math.round(ih * fit)}px`;
  };
  const refreshStageImage = () => {
-  imgView.src = stageImgCanvas.toDataURL('image/jpeg', 0.88);
+  imgView.src = stageImgCanvas.toDataURL('image/png');
   layoutStageBox();
   renderQuadOverlay();
  };
