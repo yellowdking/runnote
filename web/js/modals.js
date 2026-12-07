@@ -6,11 +6,7 @@ import {
   bindSettingsSyncRelayControls,
   renderOcrSettingGroupHtml,
 } from './ocr_settings.js';
-import {
-  VOICE_ICON_SVG,
-  bindVoiceSettingsControls,
-  renderVoiceSettingGroupHtml,
-} from './editors/voice-editor.js';
+import { VOICE_ICON_SVG } from './editors/voice-editor.js';
 
 let $ = (id) => document.getElementById(id);
 let state = null;
@@ -566,7 +562,6 @@ export function openSettingsModal(focusPassword = false) {
         </div>
 
         ${renderOcrSettingGroupHtml(state.ocrConfig, escapeHtml)}
-        ${renderVoiceSettingGroupHtml()}
 
         <div class="setting-group">
           <div class="setting-group-title">${icons.ui('backup', 15)}<span>同步与备份</span></div>
@@ -640,7 +635,6 @@ export function openSettingsModal(focusPassword = false) {
     relayDeployCmd,
   });
   bindOcrSettingsControls({ $, state, escapeHtml, notify });
-  bindVoiceSettingsControls({ $, state, notify });
 
   idleSelect.addEventListener('change', async () => {
     if (state.status?.authMode !== 'password') {
