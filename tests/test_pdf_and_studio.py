@@ -1,38 +1,26 @@
-"""Unit & integration tests for RunNote Desktop v2.0.0:
+"""Unit & integration tests for PDF Studio, perspective math, cross-page stitching, and asset replacement:
 - Heckbert `3x3` projective homography & Zhang-He 2-VP physical aspect ratio recovery
 - `pypdfium2` multi-page PDF preview, `/Rotate 90`, lossless sub-PDF batching, zero Windows file locks
-- `ocr-hub v0.6.0` RFC-3986 unreserved `zones_v1` query signing, cross-batch CJK/EN stitching, header dedupe, footer filter & `v0.5.0` fallback
+- Pure-local multi-zone PDF cropping & OCR (`offline_ai`), cross-page CJK/EN stitching, header dedupe, footer filter
 - `replace_note_asset` immutable SHA-256 replacement & history preservation
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import io
-import json
 import math
-import secrets
 import tempfile
-import threading
-import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from runnote.api import RunNoteApi
-from runnote.ocr_client import (
-    OHP_VERSION,
-    clear_session_cache,
-    compute_handshake_proof,
-    derive_session_key,
-    ocr_capabilities,
-    ocr_recognize_zones_bytes,
-)
+from runnote.domains import offline_ai
+from runnote.ocr_client import clear_session_cache, recognize_pdf_zones
 from runnote.pdf_tools import (
     NormalizedRect,
     PdfSessionManager,
@@ -52,142 +40,6 @@ from runnote.pdf_tools import (
 from runnote.vault import VaultManager
 
 FAST_KDF = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1, "hash_len": 32}
-
-
-class _MockV06OcrHandler(BaseHTTPRequestHandler):
-    server_secret = b"v200-test-ohp-server-secret-32b!"
-    advertise_zones_v1 = True
-    captured_paths: list[str] = []
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        return
-
-    @classmethod
-    def _sign_ticket(cls, exp: int, c_nonce: str, s_nonce: str, ip: str) -> str:
-        payload = f"v1.{exp}.{c_nonce}.{s_nonce}"
-        mac = hmac.new(cls.server_secret, f"{payload}|{ip}".encode("utf-8"), hashlib.sha256).hexdigest()
-        return f"{payload}.{mac}"
-
-    def _verify_ohp(self, body: bytes) -> bool:
-        ticket = self.headers.get("X-OCR-Ticket", "")
-        ts_s = self.headers.get("X-OCR-Timestamp", "")
-        nonce = self.headers.get("X-OCR-Nonce", "")
-        sig = self.headers.get("X-OCR-Signature", "")
-        if not (ticket and ts_s and nonce and sig):
-            return False
-        parts = ticket.split(".")
-        if len(parts) != 5:
-            return False
-        _, exp_s, c_nonce, s_nonce, mac = parts
-        expected_mac = hmac.new(
-            self.server_secret,
-            f"v1.{exp_s}.{c_nonce}.{s_nonce}|{self.client_address[0]}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        if not hmac.compare_digest(mac, expected_mac):
-            return False
-        skey = derive_session_key(c_nonce, s_nonce)
-        body_hash = hashlib.sha256(body).hexdigest()
-        canonical = f"{ts_s}\n{nonce}\n{self.command.upper()}\n{self.path}\n{body_hash}"
-        expected_sig = hmac.new(skey.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected_sig)
-
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/v1/models":
-            if not self._verify_ohp(b""):
-                self.send_response(401)
-                self.end_headers()
-                return
-            caps = ["zones_v1", "pages_v1", "dual_markdown"] if type(self).advertise_zones_v1 else []
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"default": "fast", "models": ["fast"], "capabilities": caps}).encode("utf-8"))
-            return
-        self.send_response(404)
-        self.end_headers()
-
-    def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length") or "0")
-        body = self.rfile.read(length) if length > 0 else b""
-        if self.path == "/v1/handshake":
-            data = json.loads(body.decode("utf-8"))
-            c_nonce = data["client_nonce"]
-            ts = int(data["ts"])
-            c_name = data.get("client", "ocr-hub-sdk/1")
-            if not hmac.compare_digest(self.headers.get("X-OCR-Proof", ""), compute_handshake_proof(ts, c_nonce, c_name)):
-                self.send_response(401)
-                self.end_headers()
-                return
-            now = int(time.time())
-            s_nonce = secrets.token_hex(16)
-            ticket = self._sign_ticket(now + 600, c_nonce, s_nonce, self.client_address[0])
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(
-                    {
-                        "protocol": OHP_VERSION,
-                        "ticket": ticket,
-                        "server_nonce": s_nonce,
-                        "server_time": now,
-                        "expires_in": 600,
-                    }
-                ).encode("utf-8")
-            )
-            return
-
-        if self.path.startswith("/v1/ocr"):
-            if not self._verify_ohp(body):
-                self.send_response(401)
-                self.end_headers()
-                return
-            type(self).captured_paths.append(self.path)
-            if "z_main=" in self.path or "page_map=" in self.path:
-                # Parse page_map to simulate per-page v0.6.0 structured output
-                from urllib.parse import parse_qs, urlsplit
-
-                qs = parse_qs(urlsplit(self.path).query)
-                pmap_raw = (qs.get("page_map") or ["1"])[0]
-                pages = parse_page_selection(pmap_raw, 500)
-                m_pages = []
-                h_pages = []
-                f_pages = []
-                for p in pages:
-                    if p == 10:
-                        txt = "第一行基准长度用于验证跨页宽度阈值判断逻辑正常\n第二行基准长度用于验证跨页宽度阈值判断逻辑正常\n这是一段跨越第十页末尾的连续中文句"
-                    elif p == 11:
-                        txt = "子，在第十一页开头无缝拼接完成。"
-                    else:
-                        txt = f"第{p}页独立段落内容。"
-                    m_pages.append({"page": p, "text": txt, "markdown": txt})
-                    h_pages.append({"page": p, "text": f"{p} 第三章 计算机网络"})
-                    f_pages.append({"page": p, "text": str(p) if p != 11 else "注1：RFC 3986 非保留字符说明"})
-                payload = {
-                    "text": "ok",
-                    "markdown": "ok",
-                    "zones": {
-                        "main": {"text": "", "markdown": "", "pages": m_pages},
-                        "header": {"text": "", "pages": h_pages},
-                        "footer": {"text": "", "pages": f_pages},
-                    },
-                }
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-                return
-
-            # Legacy v0.5.0 plain-text response
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write("旧版裁剪回退文本".encode("utf-8"))
-            return
-
-        self.send_response(404)
-        self.end_headers()
 
 
 def _make_multipage_pdf(num_pages: int = 12, rotate_page_2: bool = False) -> bytes:
@@ -215,7 +67,6 @@ class TestPerspectiveAndAspectMath(unittest.TestCase):
         self.assertEqual(ordered[3], (95.0, 870.0))   # BL
         self.assertTrue(is_quad_convex(ordered))
 
-        # Self-intersecting bowtie is rejected
         bowtie = [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)]
         self.assertFalse(is_quad_convex(bowtie))
 
@@ -228,9 +79,8 @@ class TestPerspectiveAndAspectMath(unittest.TestCase):
             self.assertAlmostEqual(sy, ey, places=9)
 
     def test_zhang_he_aspect_ratio_42deg_classroom_slide(self) -> None:
-        # Simulate a true 16:9 (W=1.6m, H=0.9m) classroom screen shot at 42 deg yaw, 18 deg pitch
         img_w, img_h = 4000.0, 3000.0
-        focal = 0.78 * max(img_w, img_h)  # 3120 px
+        focal = 0.78 * max(img_w, img_h)
         cx, cy = img_w / 2.0, img_h / 2.0
         yaw = math.radians(42.0)
         pitch = math.radians(18.0)
@@ -239,21 +89,19 @@ class TestPerspectiveAndAspectMath(unittest.TestCase):
         cp, sp = math.cos(pitch), math.sin(pitch)
 
         def _proj(wx: float, wy: float, wz: float) -> tuple[float, float]:
-            # Rotate around Y (yaw) then X (pitch), translate Z + 3.6m
             x1 = cyaw * wx + syaw * wz
             z1 = -syaw * wx + cyaw * wz
             y2 = cp * wy - sp * z1
             z2 = sp * wy + cp * z1 + 3.6
             return (cx + focal * (x1 / z2), cy + focal * (y2 / z2))
 
-        hw, hh = 0.8, 0.45  # 1.6 / 0.9 = 1.7778
+        hw, hh = 0.8, 0.45
         quad_2d = [
             _proj(-hw, -hh, 0.0),
             _proj(hw, -hh, 0.0),
             _proj(hw, hh, 0.0),
             _proj(-hw, hh, 0.0),
         ]
-        # Verify naive 2D Euclidean ratio is significantly distorted while Zhang-He recovers 16:9!
         naive_w = math.hypot(quad_2d[1][0] - quad_2d[0][0], quad_2d[1][1] - quad_2d[0][1]) + math.hypot(
             quad_2d[2][0] - quad_2d[3][0], quad_2d[2][1] - quad_2d[3][1]
         )
@@ -268,7 +116,6 @@ class TestPerspectiveAndAspectMath(unittest.TestCase):
         self.assertAlmostEqual(recover_physical_aspect_ratio(quad_2d, img_w, img_h, preset="4:3"), 4.0 / 3.0, places=5)
         self.assertAlmostEqual(recover_physical_aspect_ratio(quad_2d, img_w, img_h, preset="a4"), math.sqrt(2.0), places=5)
 
-        # Degenerate horizon / negative scale guard (k2 <= 0.05 or k3 <= 0.05) falls back to clamped Euclidean ratio
         degen_quad = [(100.0, 100.0), (900.0, 100.0), (110.0, 120.0), (100.0, 400.0)]
         degen_ratio = recover_physical_aspect_ratio(degen_quad, 1000.0, 800.0, preset="auto")
         self.assertGreaterEqual(degen_ratio, 0.15)
@@ -276,22 +123,12 @@ class TestPerspectiveAndAspectMath(unittest.TestCase):
 
 
 class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockV06OcrHandler)
-        cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
-
     def setUp(self) -> None:
         clear_session_cache()
-        _MockV06OcrHandler.advertise_zones_v1 = True
-        _MockV06OcrHandler.captured_paths = []
+        offline_ai._ocr_provider_override = None
+
+    def tearDown(self) -> None:
+        offline_ai._ocr_provider_override = None
 
     def test_page_selection_mirror_and_cross_page_stitching(self) -> None:
         self.assertEqual(parse_page_selection("1-3, 5, 8~10", 12), [1, 2, 3, 5, 8, 9, 10])
@@ -305,7 +142,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
         self.assertAlmostEqual(rect.effective_for_page(3, mirror_even=True).x, 0.08, places=6)
         self.assertAlmostEqual(rect.effective_for_page(2, mirror_even=True, is_landscape_foldout=True).x, 0.08, places=6)
 
-        # English hyphenation + CJK continuous join vs non-consecutive page gap (P2 -> P5)
         stitched_en = stitch_text_pages(
             [
                 (1, "The projective transfor-\nmation preserves straight-\nness of lines across pages\nin computer vision mod-"),
@@ -316,7 +152,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
         self.assertIn("models for classroom slides.", stitched_en)
         self.assertIn("\n\nChapter 2 starts after a gap.", stitched_en)
 
-        # Multi-page single-page median check + block-start guard across 5 pages
         multi_pages = [
             (1, "短标题\n短句\n短语"),
             (2, "这是一段每行都很长的标准教材排版正文第一行内容示例文字\n这是一段每行都很长的标准教材排版正文第二行内容示例文字\n这是一段每行都很长的标准教材排版正文第三行内容示例文字\n短尾行无句号"),
@@ -329,7 +164,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
         self.assertIn("继续延伸到下一页开头完成跨页无缝拼接且无句号结尾", stitched_multi)
         self.assertIn("\n\n    indented_code_block_never_merges()", stitched_multi)
 
-        # Header deduplication & bare footer filtering (including static section prefix "3 传输层" across P3-P5)
         hdr_txt, hdr_quotes = dedupe_headers([(1, "1 第一章 导论"), (2, "第一章 导论 2"), (3, "3 第一章 导论")])
         self.assertEqual(hdr_txt, "[P1-3] 第一章 导论")
         self.assertEqual(hdr_quotes, ["> 第一章 导论（P1-3）"])
@@ -352,7 +186,7 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
         self.assertIn("> 第一章 导论（P1-3）", merged["markdown"])
         self.assertIn("---\n\n[P2] ①", merged["markdown"])
 
-    def test_pypdfium_preview_rotate_subpdf_no_file_lock_and_v06_v05_modes(self) -> None:
+    def test_pypdfium_preview_rotate_subpdf_no_file_lock_and_local_zones_ocr(self) -> None:
         pdf_bytes = _make_multipage_pdf(15, rotate_page_2=True)
         with tempfile.TemporaryDirectory() as tmp:
             pdf_path = Path(tmp) / "textbook.pdf"
@@ -364,28 +198,43 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             self.assertEqual(opened["pageCount"], 15)
             self.assertTrue(opened["firstPage"]["dataUrl"].startswith("data:image/png;base64,"))
 
-            # Rotated page 2 (90 deg) has upright landscape dimensions (842 x 595 pt)
             p2 = mgr.render_page(sid, 2, max_side=842)
             self.assertGreater(p2["widthPx"], p2["heightPx"])
 
-            # Verify zero idle file lock on Windows: renaming/copying while session exists works!
+            # Verify zero idle file lock on Windows
             renamed_path = Path(tmp) / "textbook_unlocked_check.pdf"
             pdf_path.rename(renamed_path)
             renamed_path.rename(pdf_path)
 
-            # Sub-PDF batching splits 15 pages into [10, 5] lossless PDFs
             batches = mgr.build_subpdf_batches(sid, list(range(1, 16)))
             self.assertEqual([len(b[0]) for b in batches], [10, 5])
             self.assertTrue(all(b[1].startswith(b"%PDF-") for b in batches))
 
-            # Full end-to-end v0.6.0 zones_v1 recognition across batch boundary P10 -> P11!
-            caps = ocr_capabilities("127.0.0.1", self.port)
-            self.assertIn("zones_v1", caps)
+            # Simulate pure-local zone OCR across pages 9..12 (3 crops per page: main, header, footer)
+            pages_seq = [9, 10, 11, 12]
+            call_idx = 0
 
+            def _zone_provider(_png: bytes, _mime: str) -> dict:
+                nonlocal call_idx
+                p = pages_seq[(call_idx // 3) % len(pages_seq)]
+                zone_slot = call_idx % 3  # 0=main, 1=header, 2=footer
+                call_idx += 1
+                if zone_slot == 0:
+                    if p == 10:
+                        txt = "第一行基准长度用于验证跨页宽度阈值判断逻辑正常\n第二行基准长度用于验证跨页宽度阈值判断逻辑正常\n这是一段跨越第十页末尾的连续中文句"
+                    elif p == 11:
+                        txt = "子，在第十一页开头无缝拼接完成。"
+                    else:
+                        txt = f"第{p}页独立段落内容。"
+                elif zone_slot == 1:
+                    txt = f"{p} 第三章 计算机网络"
+                else:
+                    txt = str(p) if p != 11 else "注1：本地多选区切图说明"
+                return {"ok": True, "text": txt, "lines": [{"text": txt}], "elapsedMs": 1}
+
+            offline_ai._ocr_provider_override = _zone_provider
             z_res = mgr.recognize_zones(
                 sid,
-                host="127.0.0.1",
-                port=self.port,
                 z_main=NormalizedRect(0.05, 0.09, 0.90, 0.81),
                 z_header=NormalizedRect(0.05, 0.02, 0.90, 0.07),
                 z_footer=NormalizedRect(0.05, 0.90, 0.90, 0.08),
@@ -394,35 +243,23 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             )
             self.assertTrue(z_res["ok"])
             self.assertEqual(z_res["processedPages"], 4)
-            # P10 -> P11 crosses batch 1 (P9..P12 or if max_pages=2) - check CJK sentence stitched seamlessly!
             self.assertIn("连续中文句子，在第十一页开头无缝拼接完成。", z_res["main"]["text"])
             self.assertIn("[P9-12] 第三章 计算机网络", z_res["header"]["text"])
-            self.assertEqual(z_res["footer"]["text"], "[P11] 注1：RFC 3986 非保留字符说明")
+            self.assertEqual(z_res["footer"]["text"], "[P11] 注1：本地多选区切图说明")
 
-            # Verify every query string sent over OHP-v1 used ONLY RFC-3986 unreserved chars (zero `%` encoding!)
-            self.assertGreaterEqual(len(_MockV06OcrHandler.captured_paths), 1)
-            for req_path in _MockV06OcrHandler.captured_paths:
-                self.assertNotIn("%", req_path)
-                self.assertIn("z_main=0.0500_0.0900_0.9000_0.8100", req_path)
-                self.assertIn("mirror=1", req_path)
-
-            # Test automatic fallback when custom server is older v0.5.0 (no `zones_v1` capability)
-            clear_session_cache()
-            _MockV06OcrHandler.advertise_zones_v1 = False
-            v05_res = mgr.recognize_zones(
-                sid,
-                host="127.0.0.1",
-                port=self.port,
-                z_main=NormalizedRect(0.05, 0.09, 0.90, 0.81),
-                z_header=None,
-                z_footer=None,
-                mirror_even=False,
-                page_spec="1",
+            # Direct ocr_client.recognize_pdf_zones helper also works 100% locally
+            call_idx = 0
+            direct_res = recognize_pdf_zones(
+                pdf_bytes,
+                pages="9-12",
+                z_main="0.05_0.09_0.90_0.81",
+                z_header="0.05_0.02_0.90_0.07",
+                z_footer="0.05_0.90_0.90_0.08",
+                mirror=True,
             )
-            self.assertTrue(v05_res["ok"])
-            self.assertIn("旧版裁剪回退文本", v05_res["main"]["text"])
+            self.assertTrue(direct_res["ok"])
+            self.assertIn("连续中文句子，在第十一页开头无缝拼接完成。", direct_res["text"])
 
-            # Verify _jobs dictionary stays bounded (<= 16) across repeated finished jobs
             for j_idx in range(25):
                 st = mgr.start_job(f"job-{j_idx}", 3)
                 st.status = "completed"
@@ -430,7 +267,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             mgr.close_all()
 
     def test_open_bytes_spools_large_pdf_and_marks_failed_job_status(self) -> None:
-        from unittest import mock
         import runnote.pdf_tools as pdf_tools_mod
 
         pdf_bytes = _make_multipage_pdf(3)
@@ -451,15 +287,12 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             p2 = mgr.render_page(sid, 2, max_side=600)
             self.assertTrue(p2["dataUrl"].startswith("data:image/png;base64,"))
 
-            # Verify recognize_zones sets job status to 'failed' (never 'done') on error return or exception
             with mock.patch(
-                "runnote.ocr_client.ocr_recognize_zones_bytes",
-                return_value={"ok": False, "error": "模拟节点错误"},
+                "runnote.domains.offline_ai.offline_ocr_recognize_bytes",
+                return_value={"ok": False, "error": "模拟本地识别错误"},
             ):
                 err_res = mgr.recognize_zones(
                     sid,
-                    host="127.0.0.1",
-                    port=self.port,
                     z_main=NormalizedRect(0.1, 0.1, 0.8, 0.8),
                     z_header=None,
                     z_footer=None,
@@ -470,14 +303,12 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
             self.assertEqual(mgr.get_job("job-err-ret")["status"], "failed")
 
             with mock.patch(
-                "runnote.ocr_client.ocr_recognize_zones_bytes",
+                "runnote.domains.offline_ai.offline_ocr_recognize_bytes",
                 side_effect=RuntimeError("boom"),
             ):
                 with self.assertRaises(RuntimeError):
                     mgr.recognize_zones(
                         sid,
-                        host="127.0.0.1",
-                        port=self.port,
                         z_main=NormalizedRect(0.1, 0.1, 0.8, 0.8),
                         z_header=None,
                         z_footer=None,
@@ -518,25 +349,18 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
                         },
                     }
                 )
-                # Note: NO manual create_note_snapshot call here — replace_note_asset MUST force
-                # an automatic pre-replacement snapshot so old_aid.rna is preserved across prune!
                 rep = api.replace_note_asset(note["id"], old_aid, url_2, "image/png")
                 self.assertTrue(rep["ok"])
                 new_aid = rep["newAssetId"]
                 self.assertNotEqual(new_aid, old_aid)
 
-                # Verify automatic pre-replacement snapshot was written
                 snaps = vm.list_note_history(note["id"])
                 self.assertGreaterEqual(len(snaps), 1)
                 self.assertTrue(any(s.get("label") == "替换原图前" for s in snaps))
 
-                # Verify ocr_save_config clears _CAPABILITIES_CACHE
-                from runnote import ocr_client
-                ocr_client._CAPABILITIES_CACHE[("127.0.0.1", self.port)] = (9999999999.0, ("zones_v1",))
-                api.ocr_save_config({"mode": "custom", "customHost": "127.0.0.1", "customPort": self.port})
-                self.assertEqual(len(ocr_client._CAPABILITIES_CACHE), 0)
+                saved_cfg = api.ocr_save_config({"autoIndex": True})
+                self.assertEqual(saved_cfg["mode"], "offline")
 
-                # Both old_aid (for history rollback) and new_aid exist on disk!
                 self.assertTrue((vm.assets_dir / f"{old_aid}.rna").is_file())
                 self.assertTrue((vm.assets_dir / f"{new_aid}.rna").is_file())
 
@@ -548,7 +372,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
                 self.assertIn(new_aid, updated_note["syncMeta"]["ocrAssetIds"])
                 self.assertGreaterEqual(updated_note["syncMeta"]["rev"], 2)
 
-                # Subsequent editor save_note with stale client syncMeta preserves new_aid in ocrAssetIds!
                 stale_client_note = dict(note)
                 stale_client_note["content"] = dict(updated_note["content"])
                 stale_client_note["content"]["html"] += "<p>课后补充笔记</p>"
@@ -556,7 +379,6 @@ class TestPdfZonesStitchingAndAssetReplace(unittest.TestCase):
                 after_save = vm.get_note(note["id"])
                 self.assertIn(new_aid, after_save["syncMeta"]["ocrAssetIds"])
 
-                # Pruning orphan assets keeps BOTH old_aid (referenced in snapshot) and new_aid (live)!
                 self.assertEqual(vm.prune_orphan_assets(), 0)
                 self.assertTrue((vm.assets_dir / f"{old_aid}.rna").is_file())
                 self.assertTrue((vm.assets_dir / f"{new_aid}.rna").is_file())

@@ -73,17 +73,16 @@ class TestV310Features(unittest.TestCase):
             self.assertNotIn(old_sync_host, src, f"Plaintext old IP leaked in {src_path.name}")
             self.assertNotIn(cn_code, src, f"Plaintext passcode leaked in {src_path.name}")
 
-        # Default Sync & OCR statuses are 官方中继, disabled by default (默认不通，测试也不通)
+        # Default Sync status is 官方中继 (disabled by default), while OCR is pure local on-device ("offline")
         st0 = self.api.sync_get_status()
         self.assertEqual(st0["relayMode"], "builtin")
         self.assertEqual(st0["statusText"], "官方中继")
         self.assertEqual(self.api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
-        self.assertEqual(self.api.ocr_ping(), {"ok": False, "code": "OCR_DISABLED", "error": "连接失败"})
-        self.assertFalse(self.api.ocr_use_cn_relay("bad")["ok"])
-        ocr_cn = self.api.ocr_use_cn_relay(cn_code)
-        self.assertTrue(ocr_cn["ok"])
-        self.assertEqual(ocr_cn["mode"], "builtin_cn")
-        self.assertEqual(ocr_cn["statusText"], "真·官方中继")
+        ocr_cfg = self.api.ocr_get_config()
+        self.assertEqual(ocr_cfg["mode"], "offline")
+        self.assertTrue(ocr_cfg["configured"])
+        self.assertEqual(ocr_cfg["statusText"], "已就绪")
+        self.assertFalse(hasattr(self.api, "ocr_use_cn_relay"))
 
         seen_stdin: list[str] = []
 
