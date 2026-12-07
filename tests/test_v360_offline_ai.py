@@ -358,21 +358,25 @@ class V360OfflineAiTests(unittest.TestCase):
         vm.init_vault("password", "OfflinePass360")
         api = RunNoteApi(vm)
         try:
-            # Fresh vault defaults remain "builtin" for backward compatibility
-            self.assertEqual(api.ocr_get_config()["mode"], "builtin")
-            self.assertEqual(api.voice_get_config()["mode"], "builtin")
+            # v4.4.0+: Fresh vault defaults directly to pure on-device "offline" out of the box
+            self.assertEqual(api.ocr_get_config()["mode"], "offline")
+            self.assertTrue(api.ocr_get_config()["configured"])
+            self.assertEqual(api.ocr_get_config()["statusText"], "已就绪")
+            self.assertEqual(api.voice_get_config()["mode"], "offline")
+            self.assertTrue(api.voice_get_config()["configured"])
+            self.assertEqual(api.voice_get_config()["statusText"], "已就绪")
 
             ocr_saved = api.ocr_save_config(mode="offline")
             self.assertTrue(ocr_saved["ok"])
             self.assertEqual(ocr_saved["mode"], "offline")
             self.assertTrue(ocr_saved["configured"])
-            self.assertEqual(ocr_saved["statusText"], "本地离线")
+            self.assertEqual(ocr_saved["statusText"], "已就绪")
 
             voice_saved = api.voice_save_config(mode="offline")
             self.assertTrue(voice_saved["ok"])
             self.assertEqual(voice_saved["mode"], "offline")
             self.assertTrue(voice_saved["configured"])
-            self.assertEqual(voice_saved["statusText"], "本地离线")
+            self.assertEqual(voice_saved["statusText"], "已就绪")
 
             # Verify persistence across vault lock + unlock
             self.assertTrue(api.lock_vault()["ok"])
@@ -476,16 +480,18 @@ class V360OfflineAiTests(unittest.TestCase):
         ocr_js = (REPO_ROOT / "web" / "js" / "ocr_settings.js").read_text(encoding="utf-8")
         voice_js = (REPO_ROOT / "web" / "js" / "editors" / "voice-editor.js").read_text(encoding="utf-8")
         for js_src in (ocr_js, voice_js):
-            self.assertIn(">本地离线</button>", js_src)
-            self.assertIn(">官方默认</button>", js_src)
-            self.assertIn(">自定义中继</button>", js_src)
             for forbidden in ("Paraformer", "NLLB", "Silero", "CTranslate2", "ONNX", "WinRT"):
                 self.assertNotIn(forbidden, js_src)
+        self.assertIn("自动索引图片文字", ocr_js)
+        self.assertNotIn("set-ocr-relay-box", ocr_js)
+        self.assertNotIn("set-voice-relay-box", voice_js)
         self.assertNotIn("下载离线包", voice_js)
         self.assertNotIn("btn-set-voice-dl", voice_js)
-        self.assertNotIn("voice-hub preload", voice_js)
-        self.assertNotIn("voice-hub preload", voice_client.VOICE_DEPLOY_CMD)
-        self.assertNotIn("btn-set-relay-offline", ocr_js)  # Sync stays 2 pills
+        self.assertFalse(hasattr(voice_client, "VOICE_DEPLOY_CMD"))
+        # Sync relay controls in ocr_settings.js remain 2 pills (官方默认 / 自定义中继)
+        self.assertIn(">官方默认</button>", ocr_js)
+        self.assertIn(">自定义中继</button>", ocr_js)
+        self.assertNotIn("btn-set-relay-offline", ocr_js)
 
         # Verify release.yml uploads only self-contained RunNote-windows-x64.zip (no bare RunNote.exe asset)
         wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
@@ -553,8 +559,6 @@ class V360OfflineAiTests(unittest.TestCase):
             api = RunNoteApi(vm)
             try:
                 m_init_wu.assert_called_once_with()
-                api.voice_save_config(mode="builtin")
-                m_save_wu.assert_not_called()
                 api.voice_save_config(mode="offline")
                 m_save_wu.assert_called_once_with()
             finally:

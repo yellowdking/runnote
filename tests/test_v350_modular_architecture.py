@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "4.3.1")
+        self.assertEqual(parsed_json["appVersion"], "4.4.0")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
@@ -165,21 +165,21 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertFalse(RelayGate.is_network_blocked("builtin_cn"))
         self.assertFalse(RelayGate.is_network_blocked("custom"))
 
-        # Verify delegation to ocr_client.verify_cn_relay_passcode
+        # Verify delegation to qr_codec.verify_cn_relay_passcode
         cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
-        with mock.patch("runnote.ocr_client.verify_cn_relay_passcode", wraps=runnote.ocr_client.verify_cn_relay_passcode) as m_ver:
+        with mock.patch("runnote.domains.relay_gate.verify_cn_relay_passcode", wraps=runnote.qr_codec.verify_cn_relay_passcode) as m_ver:
             self.assertFalse(RelayGate.verify_passcode("wrong"))
             self.assertTrue(RelayGate.verify_passcode(cn_code))
             self.assertEqual(RelayGate.verify_seven_tap_passcode(cn_code), (True, "builtin_cn"))
             self.assertEqual(m_ver.call_count, 3)
 
-        # Verify offline mode routes to local zero-network readiness checks in OCR & Voice ping endpoints
+        # Verify pure-local readiness checks in OCR & Voice ping endpoints
         with (
-            mock.patch("runnote.domains.ai_services_api.offline_ocr_ping", return_value={"ok": True, "latencyMs": 2, "statusText": "已就绪"}),
-            mock.patch("runnote.domains.ai_services_api.offline_voice_ping", return_value={"ok": True, "latencyMs": 1, "statusText": "已就绪"}),
+            mock.patch("runnote.domains.offline_ai.offline_ocr_ping", return_value={"ok": True, "latencyMs": 2, "statusText": "已就绪"}),
+            mock.patch("runnote.domains.offline_ai.offline_voice_ping", return_value={"ok": True, "latencyMs": 1, "statusText": "已就绪"}),
         ):
-            self.assertEqual(self.api.ocr_ping("", 0, "offline"), {"ok": True, "latencyMs": 2, "statusText": "已就绪"})
-            self.assertEqual(self.api.voice_ping("", 0, "offline"), {"ok": True, "latencyMs": 1, "statusText": "已就绪"})
+            self.assertEqual(self.api.ocr_ping(), {"ok": True, "latencyMs": 2, "statusText": "已就绪"})
+            self.assertEqual(self.api.voice_ping(), {"ok": True, "latencyMs": 1, "statusText": "已就绪"})
 
     def test_03_note_type_and_attachment_block_registries_roundtrip(self) -> None:
         self.assertTrue({"text", "sketch", "mindmap", "topology", "voice"}.issubset(note_type_registry.valid_types()))

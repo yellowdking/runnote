@@ -49,7 +49,7 @@ from runnote.tray import (
 )
 from runnote.vault import VaultManager
 from runnote.vault_codec import compute_note_content_hash, extract_search_and_excerpt
-from runnote.voice_client import VoiceClient, _SESSION_CACHE, clear_voice_session_cache
+from runnote.voice_client import VoiceClient, clear_voice_session_cache
 
 FAST_KDF = {
     "algorithm": "argon2id",
@@ -134,22 +134,18 @@ class V342AuditHardeningTests(unittest.TestCase):
         )
         self.assertEqual(saved["theme"], "dark")
         self.assertEqual(saved["idleLockMin"], 15)
-        self.assertEqual(saved["ocr"]["mode"], "custom")
-        self.assertEqual(saved["ocr"]["scheme"], "https")
-        self.assertEqual(saved["ocr"]["host"], "ocr.internal.example")
-        self.assertEqual(saved["ocr"]["port"], 8443)
+        self.assertEqual(saved["ocr"]["mode"], "offline")
+        self.assertTrue(saved["ocr"]["configured"])
         self.assertFalse(saved["ocr"]["autoIndex"])
-        self.assertEqual(saved["voice"]["mode"], "custom")
-        self.assertEqual(saved["voice"]["scheme"], "https")
-        self.assertEqual(saved["voice"]["host"], "voice.internal.example")
-        self.assertEqual(saved["voice"]["port"], 9443)
+        self.assertEqual(saved["voice"]["mode"], "offline")
+        self.assertTrue(saved["voice"]["configured"])
 
         self.vm.lock()
         unlocked = self.vm.unlock("AuditPass42")
         self.assertEqual(unlocked["config"]["theme"], "dark")
-        self.assertEqual(unlocked["config"]["ocr"]["scheme"], "https")
-        self.assertEqual(unlocked["config"]["voice"]["scheme"], "https")
-        self.assertEqual(unlocked["config"]["voice"]["port"], 9443)
+        self.assertEqual(unlocked["config"]["ocr"]["mode"], "offline")
+        self.assertFalse(unlocked["config"]["ocr"]["autoIndex"])
+        self.assertEqual(unlocked["config"]["voice"]["mode"], "offline")
 
     def test_d02_external_doc_allowlist_staging_wipe_and_asset_bytes(self) -> None:
         self.assertIn("RunNote_doc_", STALE_TEMP_PREFIXES)
@@ -376,45 +372,29 @@ class V342AuditHardeningTests(unittest.TestCase):
         self.assertIn("年度审计底稿_FINAL.xlsx", search_txt)
 
     def test_d06_https_ocr_voice_guardrail_and_ipv6_voice_client(self) -> None:
-        # HTTP default MUST call ocr_client.ocr_ping(host, port) with strictly 2 positional args
-        self.api.ocr_save_config("127.0.0.1:19988", 0, True, "custom")
-        with mock.patch("runnote.ocr_client.ocr_ping", return_value={"ok": True, "latencyMs": 12, "statusText": "已连通 12ms"}) as m_http:
+        # Pure-local OCR & Voice config ignore legacy custom hosts and always route to local offline_ai
+        ocr_saved = self.api.ocr_save_config("https://ocr.sec.example:18443", 0, False, "custom")
+        self.assertTrue(ocr_saved["ok"])
+        self.assertEqual(ocr_saved["mode"], "offline")
+        self.assertTrue(ocr_saved["configured"])
+        self.assertFalse(ocr_saved["autoIndex"])
+
+        with mock.patch("runnote.domains.ai_services_api.ocr_ping", return_value={"ok": True, "latencyMs": 2, "statusText": "已就绪"}) as m_ocr:
             r1 = self.api.ocr_ping()
             self.assertTrue(r1["ok"])
-            m_http.assert_called_once_with("127.0.0.1", 19988)
+            self.assertEqual(r1["statusText"], "已就绪")
+            m_ocr.assert_called_once_with()
 
-        # HTTPS custom OCR passes ("https://<host>", port)
-        self.api.ocr_save_config("https://ocr.sec.example:18443", 0, True, "custom")
-        with mock.patch("runnote.ocr_client.ocr_ping", return_value={"ok": True, "latencyMs": 20, "statusText": "已连通 20ms"}) as m_https:
-            r2 = self.api.ocr_ping()
-            self.assertTrue(r2["ok"])
-            m_https.assert_called_once_with("https://ocr.sec.example", 18443)
+        vc = VoiceClient("::1", scheme="https")
+        with mock.patch("runnote.domains.offline_ai.offline_voice_ping", return_value={"ok": True, "latencyMs": 1, "statusText": "已就绪"}):
+            self.assertEqual(vc.ping()["statusText"], "已就绪")
+            self.assertEqual(self.api.voice_ping()["statusText"], "已就绪")
 
-        # Default builtin voice is disabled; voice_use_cn_relay unlocks builtin_cn and save_config preserves it
-        self.assertEqual(self.api.voice_ping(), {"ok": False, "code": "VOICE_DISABLED", "error": "连接失败"})
-        cn_code = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
-        v_cn = self.api.voice_use_cn_relay(cn_code)
-        self.assertTrue(v_cn["ok"])
-        self.assertEqual(v_cn["mode"], "builtin_cn")
-        self.assertTrue(v_cn["configured"])
-        self.assertEqual(v_cn["statusText"], "真·官方中继")
-        kept_cn = self.vm.save_config({"voice": {"port": 18630}})["voice"]
-        self.assertEqual(kept_cn["mode"], "builtin_cn")
-
-        # VoiceClient bare IPv6 bracketing + session cache invalidation on voice_save_config
-        vc6 = VoiceClient("::1", 18630, scheme="https")
-        self.assertEqual(vc6.host, "::1")
-        self.assertEqual(vc6.port, 18630)
-        self.assertEqual(vc6.scheme, "https")
-
-        _SESSION_CACHE[("dummy.local", 18630, "http")] = vc6
-        self.assertTrue(len(_SESSION_CACHE) > 0)
         v_saved = self.api.voice_save_config("https://[::1]:19443", 0, "custom")
         self.assertTrue(v_saved["ok"])
-        self.assertEqual(v_saved["scheme"], "https")
-        self.assertEqual(v_saved["host"], "::1")
-        self.assertEqual(v_saved["port"], 19443)
-        self.assertEqual(len(_SESSION_CACHE), 0)
+        self.assertEqual(v_saved["mode"], "offline")
+        self.assertTrue(v_saved["configured"])
+        self.assertEqual(v_saved["statusText"], "已就绪")
         clear_voice_session_cache()
 
     def test_d07_mac_window_main_thread_single_exec_mic_origin_and_clamp(self) -> None:
