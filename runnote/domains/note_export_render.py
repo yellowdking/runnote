@@ -15,18 +15,44 @@ WARM_FRAME_RGB = (244, 242, 236)
 INK_DARK_RGB = (35, 43, 39)
 INK_MUTED_RGB = (91, 104, 98)
 JADE_RGB = (75, 139, 120)
+TABLE_HEAD_BG = (238, 243, 239)
+TABLE_BORDER_RGB = (212, 219, 214)
 
 _MORANDI_RGB: dict[str, tuple[int, int, int]] = {
-    "red": (217, 75, 75),
-    "amber": (224, 138, 46),
-    "jade": (75, 139, 120),
-    "blue": (59, 125, 216),
-    "ink": (35, 43, 39),
-    "purple": (123, 97, 255),
-    "yellow": (242, 196, 56),
+    "red": (217, 75, 75), "amber": (224, 138, 46), "jade": (75, 139, 120),
+    "blue": (59, 125, 216), "ink": (35, 43, 39), "purple": (123, 97, 255), "yellow": (242, 196, 56),
 }
 _FONT_CACHE: dict[tuple[int, bool], Any] = {}
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_LATEX_READABLE_MAP: tuple[tuple[str, str], ...] = (
+    (r"\sum", "∑"), (r"\int", "∫"), (r"\le", "≤"), (r"\ge", "≥"), (r"\ne", "≠"),
+    (r"\pm", "±"), (r"\times", "×"), (r"\div", "÷"), (r"\approx", "≈"), (r"\infty", "∞"),
+    (r"\alpha", "α"), (r"\beta", "β"), (r"\gamma", "γ"), (r"\delta", "δ"), (r"\theta", "θ"),
+    (r"\lambda", "λ"), (r"\mu", "μ"), (r"\pi", "π"), (r"\sigma", "σ"), (r"\omega", "ω"),
+    (r"\Delta", "Δ"), (r"\Sigma", "Σ"), (r"\Omega", "Ω"), (r"\to", "→"), (r"\Rightarrow", "⇒"),
+)
+_SUP_DIGITS = str.maketrans("0123456789+-=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ")
+_SUB_DIGITS = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+
+
+def _format_latex_readable(text: str) -> str:
+    s = (text or "").strip()
+    if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+        s = s[2:-2].strip()
+    elif s.startswith("$") and s.endswith("$") and len(s) > 2:
+        s = s[1:-1].strip()
+    s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+    s = re.sub(r"\^\{([0-9+\-=()n]+)\}", lambda m: m.group(1).translate(_SUP_DIGITS), s)
+    s = re.sub(r"_\{([0-9+\-=()]+)\}", lambda m: m.group(1).translate(_SUB_DIGITS), s)
+    for k, v in _LATEX_READABLE_MAP:
+        s = s.replace(k, v)
+    return s
+
+
+def _fmt_mmss(ms: Any) -> str:
+    sec = max(0, int(round(float(ms or 0) / 1000.0)))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
 def parse_rgb_color(color_val: Any) -> tuple[int, int, int]:
@@ -88,31 +114,93 @@ def _wrap_text_lines(draw: Any, text: str, font: Any, max_width: int) -> list[st
     return out or [""]
 
 
-def _extract_render_blocks(note: dict[str, Any]) -> list[tuple[str, str]]:
+def _parse_html_table_rows(table_inner: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for tr_m in re.finditer(r"<tr[^>]*>(.*?)</tr>", table_inner, re.I | re.S):
+        cells = [
+            _format_latex_readable(re.sub(r"\s+", " ", html_lib.unescape(_TAG_STRIP_RE.sub(" ", c_m.group(1)))).strip())
+            for c_m in re.finditer(r"<t[hd][^>]*>(.*?)</t[hd]>", tr_m.group(1), re.I | re.S)
+        ]
+        if cells:
+            rows.append(cells)
+    return rows
+
+
+def _append_video_blocks(vid: dict[str, Any], blocks: list[tuple[str, Any]]) -> None:
+    vname = str(vid.get("fileName") or vid.get("title") or "视频").strip()
+    dur_txt = f" · {_fmt_mmss(vid.get('durationMs'))}" if vid.get("durationMs") else ""
+    blocks.append(("quote", f"[视频] {vname}{dur_txt}"))
+    if vid.get("posterAssetId"):
+        blocks.append(("asset_img", str(vid["posterAssetId"]).strip().lower()))
+    for mk in vid.get("markers") or []:
+        if isinstance(mk, dict) and str(mk.get("text") or mk.get("label") or "").strip():
+            blocks.append(("li", f"[{_fmt_mmss(mk.get('timestampMs'))}] {str(mk.get('text') or mk.get('label')).strip()}"))
+    segs = vid.get("segments") or vid.get("transcriptSegments") or []
+    if segs:
+        for s in segs:
+            if isinstance(s, dict) and str(s.get("text") or "").strip():
+                spk = f"{s['speaker']}：" if s.get("speaker") else ""
+                blocks.append(("p", f"[{_fmt_mmss(s.get('startMs'))}] {spk}{str(s['text']).strip()}"))
+    elif str(vid.get("transcript") or "").strip():
+        blocks.append(("p", str(vid["transcript"]).strip()))
+
+
+def _extract_render_blocks(note: dict[str, Any]) -> list[tuple[str, Any]]:
     ntype = str(note.get("type") or "text")
     content = note.get("content") if isinstance(note.get("content"), dict) else {}
-    blocks: list[tuple[str, str]] = []
+    blocks: list[tuple[str, Any]] = []
     if ntype == "text":
         html_src = str(content.get("html") or content.get("bodyHtml") or "")
         md_src = str(content.get("markdown") or content.get("body") or "")
+        rendered_vids: set[str] = set()
         if html_src and "<" in html_src:
-            for m in re.finditer(r"<(h1|h2|h3|blockquote|pre|p|li|tr|figure|div)([^>]*)>(.*?)</\1>", html_src, re.I | re.S):
+            token_re = re.compile(r"<(table|h1|h2|h3|blockquote|pre|p|li|figure|div)([^>]*)>(.*?)</\1>", re.I | re.S)
+            for m in token_re.finditer(html_src):
                 tag, attrs, inner = m.group(1).lower(), m.group(2) or "", m.group(3) or ""
+                if tag == "table":
+                    t_rows = _parse_html_table_rows(inner)
+                    if t_rows:
+                        blocks.append(("table", t_rows))
+                    continue
                 if tag == "figure":
                     if m_aid := re.search(r'data-asset-id=["\']([a-f0-9]{64})["\']', attrs + inner, re.I):
                         blocks.append(("asset_img", m_aid.group(1).lower()))
                     continue
-                if tag == "div" and "data-doc-id" in attrs.lower():
-                    m_did = re.search(r'data-doc-id=["\']([^"\']+)["\']', attrs, re.I)
-                    att = next((d for d in (content.get("docAttachments") or []) if isinstance(d, dict) and d.get("id") == (m_did.group(1) if m_did else "")), None)
-                    if att:
-                        blocks.append(("quote", f"[{str(att.get('docKind') or 'doc').upper()}] {att.get('fileName') or '文档'}"))
-                    continue
-                clean = html_lib.unescape(_TAG_STRIP_RE.sub(" ", inner if tag != "tr" else re.sub(r"</t[hd]>", " | ", inner))).strip()
+                if tag == "div":
+                    a_low = attrs.lower()
+                    if "data-doc-id" in a_low:
+                        m_did = re.search(r'data-doc-id=["\']([^"\']+)["\']', attrs, re.I)
+                        att = next((d for d in (content.get("docAttachments") or []) if isinstance(d, dict) and d.get("id") == (m_did.group(1) if m_did else "")), None)
+                        if att:
+                            blocks.append(("quote", f"[{str(att.get('docKind') or 'doc').upper()}] {att.get('fileName') or '文档'}"))
+                        continue
+                    if "data-video-id" in a_low:
+                        m_vid = re.search(r'data-video-id=["\']([^"\']+)["\']', attrs, re.I)
+                        vid_id = m_vid.group(1) if m_vid else ""
+                        v_att = next((v for v in (content.get("videoAttachments") or []) if isinstance(v, dict) and v.get("id") == vid_id), None)
+                        if v_att:
+                            rendered_vids.add(vid_id)
+                            _append_video_blocks(v_att, blocks)
+                        continue
+                    if "data-voice-id" in a_low:
+                        m_vc = re.search(r'data-voice-id=["\']([^"\']+)["\']', attrs, re.I)
+                        vc_obj = next((c for c in (content.get("voiceClips") or []) if isinstance(c, dict) and c.get("id") == (m_vc.group(1) if m_vc else "")), None)
+                        if vc_obj:
+                            blocks.append(("quote", f"[语音 · {_fmt_mmss(vc_obj.get('durationMs'))}]"))
+                            for vs in vc_obj.get("transcriptSegments") or []:
+                                if isinstance(vs, dict) and vs.get("text"):
+                                    spk = f"{vs['speaker']}：" if vs.get("speaker") else ""
+                                    blocks.append(("p", f"[{_fmt_mmss(vs.get('startMs'))}] {spk}{vs['text']}"))
+                        continue
+                clean = html_lib.unescape(_TAG_STRIP_RE.sub(" ", inner)).strip()
                 if tag != "pre":
                     clean = re.sub(r"\s+", " ", clean).strip()
-                if clean:
-                    blocks.append((tag if tag in ("h1", "h2", "h3", "pre") else ("quote" if tag == "blockquote" else ("li" if tag == "li" else "p")), clean))
+                if not clean:
+                    continue
+                if "rn-formula" in attrs.lower() or (clean.startswith("$") and clean.endswith("$")):
+                    blocks.append(("formula", _format_latex_readable(clean)))
+                else:
+                    blocks.append((tag if tag in ("h1", "h2", "h3", "pre") else ("quote" if tag == "blockquote" else ("li" if tag == "li" else "p")), _format_latex_readable(clean)))
         if not blocks and md_src.strip():
             for ln in md_src.replace("\r\n", "\n").split("\n"):
                 s = ln.strip()
@@ -125,8 +213,13 @@ def _extract_render_blocks(note: dict[str, Any]) -> list[tuple[str, str]]:
                     blocks.append(("quote", s.lstrip(">").strip()))
                 elif s.startswith(("- ", "* ")):
                     blocks.append(("li", s[2:].strip()))
+                elif s.startswith("$") and s.endswith("$"):
+                    blocks.append(("formula", _format_latex_readable(s)))
                 else:
-                    blocks.append(("p", ln))
+                    blocks.append(("p", _format_latex_readable(ln)))
+        for v_att in content.get("videoAttachments") or []:
+            if isinstance(v_att, dict) and str(v_att.get("id") or "") not in rendered_vids:
+                _append_video_blocks(v_att, blocks)
     elif ntype == "mindmap":
         nodes = content.get("nodes") if isinstance(content.get("nodes"), dict) else {}
         visited: set[str] = set()
@@ -153,15 +246,20 @@ def _extract_render_blocks(note: dict[str, Any]) -> list[tuple[str, str]]:
             if isinstance(lnk, dict) and any(lnk.get(k) for k in ("bandwidth", "vlan", "label")):
                 blocks.append(("quote", " · ".join(str(lnk[k]) for k in ("bandwidth", "vlan", "label") if lnk.get(k))))
     elif ntype == "voice":
-        dur_s = max(0, int(round(float(content.get("durationMs") or 0) / 1000.0)))
-        blocks.append(("quote", f"时长 {dur_s // 60:02d}:{dur_s % 60:02d}"))
+        blocks.append(("quote", f"时长 {_fmt_mmss(content.get('durationMs'))}"))
         for ann in content.get("annotations") or []:
             if isinstance(ann, dict) and ann.get("text"):
-                ts_s = max(0, int(round(float(ann.get("timestampMs") or 0) / 1000.0)))
-                blocks.append(("li", f"[{ts_s // 60:02d}:{ts_s % 60:02d}] {ann['text']}"))
-        for key, heading in (("transcript", "转文字"), ("summaryNote", "纪要")):
-            if content.get(key):
-                blocks.extend([("h2", heading), ("p", str(content[key]))])
+                blocks.append(("li", f"[{_fmt_mmss(ann.get('timestampMs'))}] {ann['text']}"))
+        t_segs = [s for s in (content.get("transcriptSegments") or []) if isinstance(s, dict) and s.get("text")]
+        if t_segs and any(s.get("speaker") for s in t_segs):
+            blocks.append(("h2", "转文字"))
+            for s in t_segs:
+                spk = f"{s['speaker']}：" if s.get("speaker") else ""
+                blocks.append(("p", f"[{_fmt_mmss(s.get('startMs'))}] {spk}{s['text']}"))
+        elif content.get("transcript"):
+            blocks.extend([("h2", "转文字"), ("p", str(content["transcript"]))])
+        if content.get("summaryNote"):
+            blocks.extend([("h2", "纪要"), ("p", str(content["summaryNote"]))])
         if isinstance(content.get("translation"), dict) and content["translation"].get("text"):
             blocks.extend([("h2", "翻译"), ("p", str(content["translation"]["text"]))])
     return blocks
@@ -229,7 +327,7 @@ def render_note_long_pil(note: dict[str, Any], vault: Any = None) -> Any:
     content_w = A4_WIDTH_PX - pad_x * 2
     mdraw = ImageDraw.Draw(Image.new("RGB", (16, 16), WARM_PAPER_RGB))
     f_title, f_h1, f_h2, f_h3 = _load_cjk_font(38, True), _load_cjk_font(30, True), _load_cjk_font(25, True), _load_cjk_font(22, True)
-    f_body, f_meta = _load_cjk_font(20, False), _load_cjk_font(16, False)
+    f_body, f_bold, f_meta = _load_cjk_font(20, False), _load_cjk_font(19, True), _load_cjk_font(16, False)
 
     ops: list[tuple[str, Any]] = []
     cur_y = 68
@@ -251,6 +349,20 @@ def render_note_long_pil(note: dict[str, Any], vault: Any = None) -> Any:
         if bkind == "spacer":
             cur_y += 18
             continue
+        if bkind == "table" and isinstance(bval, list) and bval:
+            n_cols = max(1, max(len(r) for r in bval))
+            col_w = content_w // n_cols
+            cur_y += 8
+            for r_idx, row in enumerate(bval):
+                cell_lines = [
+                    _wrap_text_lines(mdraw, row[c_i] if c_i < len(row) else "", f_bold if r_idx == 0 else f_body, max(48, col_w - 24))
+                    for c_i in range(n_cols)
+                ]
+                row_h = max(1, max(len(cl) for cl in cell_lines)) * 30 + 18
+                ops.append(("trow", (pad_x, cur_y, n_cols, col_w, row_h, r_idx == 0, cell_lines, f_bold if r_idx == 0 else f_body)))
+                cur_y += row_h
+            cur_y += 18
+            continue
         if bkind == "asset_img" and vault is not None:
             with contextlib.suppress(Exception):
                 raw_img, _ = vault.get_asset_bytes(bval)
@@ -269,16 +381,18 @@ def render_note_long_pil(note: dict[str, Any], vault: Any = None) -> Any:
             font, lh, gap_top, gap_bot = f_h2, 38, 14, 10
         elif bkind == "h3":
             font, lh, gap_top, gap_bot = f_h3, 34, 10, 8
+        elif bkind == "formula":
+            font, lh, gap_top, gap_bot, col, indent = f_h3, 36, 8, 14, JADE_RGB, 24
         elif bkind in ("quote", "pre"):
             col, indent, gap_top, gap_bot = INK_MUTED_RGB, 24, 6, 14
         elif bkind == "li":
             bval, indent, gap_bot = f"• {bval}", 14, 10
         cur_y += gap_top
         start_y = cur_y
-        for ln in _wrap_text_lines(mdraw, bval, font, content_w - indent):
+        for ln in _wrap_text_lines(mdraw, str(bval), font, content_w - indent):
             ops.append(("text", (pad_x + indent, cur_y, ln, font, col)))
             cur_y += lh
-        if bkind == "quote":
+        if bkind in ("quote", "formula"):
             ops.append(("qbar", (pad_x + 6, start_y + 2, max(start_y + 20, cur_y - 8))))
         cur_y += gap_bot
 
@@ -291,6 +405,14 @@ def render_note_long_pil(note: dict[str, Any], vault: Any = None) -> Any:
             draw.line([(pad_x, data), (A4_WIDTH_PX - pad_x, data)], fill=(228, 224, 214), width=2)
         elif kind == "qbar":
             draw.rounded_rectangle((data[0], data[1], data[0] + 5, data[2]), radius=2, fill=JADE_RGB)
+        elif kind == "trow":
+            rx, ry, nc, cw, rh, is_hdr, clines, cfont = data
+            for ci in range(nc):
+                cx0 = rx + ci * cw
+                draw.rectangle((cx0, ry, cx0 + cw, ry + rh), fill=TABLE_HEAD_BG if is_hdr else WARM_PAPER_RGB, outline=TABLE_BORDER_RGB, width=1)
+                for li_idx, cln in enumerate(clines[ci]):
+                    if cln:
+                        draw.text((cx0 + 12, ry + 9 + li_idx * 30), cln, font=cfont, fill=INK_DARK_RGB)
         elif kind == "image":
             canvas.paste(data[2], (data[0], data[1]))
         elif kind == "sketch":

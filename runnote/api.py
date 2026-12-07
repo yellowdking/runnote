@@ -15,8 +15,11 @@ from .domains.links_api import LinksApiMixin
 from .domains.media_office_api import SAFE_EXTERNAL_DOC_EXTS, MediaOfficeApiMixin
 from .domains.note_lock_api import NoteLockApiMixin
 from .domains.notes_api import NotesApiMixin
+from .domains.ocr_layout_api import OcrLayoutApiMixin
 from .domains.pdf_export_api import PdfExportApiMixin
 from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
+from .domains.semantic_vision import SemanticVisionApiMixin
+from .domains.sketch_smart_api import SketchSmartApiMixin
 from .domains.snapshots_api import SnapshotsApiMixin
 from .domains.sync_lan_api import (
     AUTOPUSH_DEBOUNCE_SEC,
@@ -26,6 +29,9 @@ from .domains.sync_lan_api import (
     _normalize_sync_state,
 )
 from .domains.todo_api import TodoApiMixin, TodoReminderScheduler
+from .domains.tts_api import TtsApiMixin
+from .domains.video_notes_api import VideoNotesApiMixin
+from .domains.voice_plus_api import VoicePlusApiMixin
 from .pdf_tools import PdfSessionManager
 from .vault import VaultLockedError, VaultManager
 
@@ -34,15 +40,21 @@ __all__ = [
     "DEFAULT_SYNC_LABEL",
     "LinksApiMixin",
     "NoteLockApiMixin",
+    "OcrLayoutApiMixin",
     "PdfExportApiMixin",
     "QuickCaptureApiMixin",
     "QuickCaptureWindowController",
     "RunNoteApi",
     "SAFE_EXTERNAL_DOC_EXTS",
     "SYNC_STATE_MAP",
+    "SemanticVisionApiMixin",
+    "SketchSmartApiMixin",
     "SnapshotsApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
+    "TtsApiMixin",
+    "VideoNotesApiMixin",
+    "VoicePlusApiMixin",
     "_decode_data_url",
     "_err",
     "_normalize_sync_state",
@@ -58,6 +70,12 @@ class RunNoteApi(
     MediaOfficeApiMixin,
     PdfExportApiMixin,
     AiServicesApiMixin,
+    VoicePlusApiMixin,
+    OcrLayoutApiMixin,
+    TtsApiMixin,
+    SemanticVisionApiMixin,
+    SketchSmartApiMixin,
+    VideoNotesApiMixin,
     SyncLanApiMixin,
     SnapshotsApiMixin,
 ):
