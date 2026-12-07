@@ -35,7 +35,7 @@ FAST_KDF = {
 
 class V390TodoAndRemindersTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.vm = VaultManager(self.root / "RunNoteConfig", kdf_params=FAST_KDF)
         self.vm.init_vault("password", "TodoPass390")
@@ -312,8 +312,8 @@ class V390TodoAndRemindersTests(unittest.TestCase):
         self.assertEqual(len(tray_events), 2)
 
     def test_05_version_line_counts_pure_lf_and_minimalist_frontend_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.5.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.5.0")
+        self.assertEqual(runnote.__version__, "4.6.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.6.0")
         self.assertTrue(issubclass(RunNoteApi, TodoApiMixin))
 
         todo_domain = REPO_ROOT / "runnote" / "domains" / "todo_api.py"
