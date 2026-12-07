@@ -175,7 +175,7 @@ class PpOcrV6Runtime:
                     "Det.limit_type": "max", "Det.limit_side_len": 2240,
                     "Det.unclip_ratio": 1.95, "Det.box_thresh": 0.36, "Det.thresh": 0.22,
                     "Cls.engine_type": EngineType.ONNXRUNTIME, "Cls.ocr_version": OCRVersion.PPOCRV5,
-                    "Cls.lang_type": LangCls.CH, "Cls.model_type": ModelType.MOBILE,
+                    "Cls.lang_type": LangCls.CH, "Cls.model_type": ModelType.MOBILE, "Cls.cls_thresh": 0.98,
                     "Rec.engine_type": EngineType.ONNXRUNTIME, "Rec.ocr_version": OCRVersion.PPOCRV6,
                     "Rec.lang_type": LangRec.CH, "Rec.model_type": ModelType.MEDIUM, "Rec.rec_batch_num": 8,
                     "EngineConfig.onnxruntime.intra_op_num_threads": intra,

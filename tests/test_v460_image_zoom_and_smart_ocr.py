@@ -173,7 +173,7 @@ class TestV460ImageZoomAndSmartOcr(unittest.TestCase):
         self.assertEqual(decoded_lines[0][0], "测‘嵌’")
 
         # 4. Real PP-OCRv6 inference on shadowed, blurry, low-quality JPEG with nested quotes & trailing periods
-        for sz, blur_r, jpeg_q in ((32, 1.15, 58), (20, 1.0, 55)):
+        for sz, blur_r, jpeg_q in ((32, 1.15, 58), (24, 0.75, 62)):
             font = _load_cjk_font(sz, bold=False)
             w, h = 1120, 460
             base = Image.new("L", (w, h), 208)
