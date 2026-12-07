@@ -40,6 +40,35 @@ export function formatImageAltMeta(baseAlt = '图片', width = 100, wrap = 'none
   return parts.length ? `${cleanBase}|${parts.join(',')}` : cleanBase;
 }
 
+export function resolveImageDragWrapMode(relXRatio) {
+  const r = Math.max(0, Math.min(1, Number.isFinite(Number(relXRatio)) ? Number(relXRatio) : 0.5));
+  if (r < 0.33) return 'left';
+  if (r > 0.67) return 'right';
+  return 'none';
+}
+
+export function applyFigureWrapMode(fig, nextWrap) {
+  if (!fig) return 'none';
+  const mode = nextWrap === 'left' || nextWrap === 'right' ? nextWrap : 'none';
+  if (mode === 'left' || mode === 'right') {
+    fig.dataset.wrap = mode;
+    if ((Number(fig.dataset.width) || 100) > 65) {
+      fig.dataset.width = '45';
+      fig.style.width = '45%';
+    }
+  } else {
+    fig.removeAttribute('data-wrap');
+  }
+  return mode;
+}
+
+export function computePinchImageWidthPct(startPct, scaleRatio, isWrapped = false) {
+  const maxPct = isWrapped ? 65 : 100;
+  const base = Math.max(20, Math.min(maxPct, Number.isFinite(Number(startPct)) ? Number(startPct) : 100));
+  const ratio = Number.isFinite(Number(scaleRatio)) && Number(scaleRatio) > 0 ? Number(scaleRatio) : 1;
+  return Math.max(20, Math.min(maxPct, base * ratio));
+}
+
 export function computeLinearImageResizePct(startPct, dxPx, hostWidthPx, dir = 1) {
   const safeHost = Math.max(240, Number(hostWidthPx) || 0);
   const basePct = Math.max(20, Math.min(100, Number.isFinite(Number(startPct)) ? Number(startPct) : 100));
@@ -450,18 +479,7 @@ export function bindMediaAndTableController({
     if (!fig) return;
     const wrapBtn = e.target.closest('[data-img-wrap]');
     if (wrapBtn) {
-      const nextWrap = wrapBtn.dataset.imgWrap;
-      const prevWrap = fig.dataset.wrap || 'none';
-      if (nextWrap === 'none') {
-        fig.removeAttribute('data-wrap');
-      } else {
-        fig.dataset.wrap = nextWrap;
-        const curW = Number(fig.dataset.width) || 100;
-        if (prevWrap === 'none' && curW > 65) {
-          fig.dataset.width = '45';
-          fig.style.width = '45%';
-        }
-      }
+      applyFigureWrapMode(fig, wrapBtn.dataset.imgWrap);
       syncWrapButtons(fig);
       emitChange();
       return;
