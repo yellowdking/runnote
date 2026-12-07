@@ -39,7 +39,7 @@ from .templates import DEFAULT_NOTEBOOKS
 KIND_HISTORY = 5
 KIND_SYNC_STATE = 6
 
-DEFAULT_OCR_PORT = 18620
+DEFAULT_OCR_PORT = 0
 SORT_STEP = 1000.0
 SORT_REBALANCE_EPS = 1e-4
 
@@ -106,7 +106,7 @@ def normalize_ocr_endpoint(
     raw = str(host_or_url or "").strip()
     def_sch = "https" if str(default_scheme or "").strip().lower() == "https" else "http"
     if not raw:
-        parsed_port = DEFAULT_OCR_PORT
+        parsed_port = 0
         if port not in (None, "", 0, "0"):
             try:
                 parsed_port = int(port)
@@ -119,16 +119,6 @@ def normalize_ocr_endpoint(
     if "://" not in eff_in and def_sch == "https":
         fmt_h = f"[{eff_in}]" if (":" in eff_in and not eff_in.startswith("[")) else eff_in
         eff_in = f"https://{fmt_h}"
-    try:
-        from . import ocr_client
-
-        if hasattr(ocr_client, "parse_ocr_endpoint"):
-            parsed = ocr_client.parse_ocr_endpoint(eff_in, port)
-            return str(parsed.host), int(parsed.port), str(parsed.scheme)
-    except ValueError:
-        raise
-    except Exception:
-        pass
     candidate = eff_in if "://" in eff_in else f"http://{eff_in}"
     split = urllib.parse.urlsplit(candidate)
     hostname = (split.hostname or "").strip()
@@ -144,7 +134,7 @@ def normalize_ocr_endpoint(
     elif port not in (None, "", 0, "0"):
         parsed_port = int(port)
     else:
-        parsed_port = 443 if sch == "https" else DEFAULT_OCR_PORT
+        parsed_port = 443 if sch == "https" else 80
     if not (1 <= parsed_port <= 65535):
         raise ValueError("端口无效")
     return hostname, parsed_port, sch
@@ -896,17 +886,11 @@ def default_config() -> dict[str, Any]:
         "windowWidth": 1280,
         "windowHeight": 820,
         "ocr": {
-            "mode": "builtin",
-            "scheme": "http",
-            "host": "",
-            "port": DEFAULT_OCR_PORT,
+            "mode": "offline",
             "autoIndex": True,
         },
         "voice": {
-            "mode": "builtin",
-            "scheme": "http",
-            "host": "",
-            "port": 18630,
+            "mode": "offline",
         },
     }
 
