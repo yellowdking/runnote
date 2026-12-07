@@ -184,7 +184,7 @@ def _make_synthetic_mp4_bytes(duration_ms: int = 2400) -> bytes:
 
 class V430SixModulesTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name).resolve()
         self.vm = VaultManager(self.root / "RunNoteConfig", kdf_params=FAST_KDF)
         self.vm.init_vault("password", "DesktopV430!")
@@ -666,8 +666,8 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.5.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.5.0")
+        self.assertEqual(runnote.__version__, "4.6.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.6.0")
         self.assertTrue(
             issubclass(
                 RunNoteApi,
