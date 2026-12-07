@@ -362,7 +362,10 @@ def ocr_recognize_bytes(
 
     from .domains.offline_ai import offline_ocr_recognize_bytes
 
-    res = offline_ocr_recognize_bytes(prepared_bytes, mime_type=eff_mime)
+    try:
+        res = offline_ocr_recognize_bytes(prepared_bytes, mime_type=eff_mime, fmt=fmt_clean)
+    except TypeError:
+        res = offline_ocr_recognize_bytes(prepared_bytes, mime_type=eff_mime)
     if not isinstance(res, dict) or not res.get("ok"):
         return res if isinstance(res, dict) else {"ok": False, "error": "本地识别失败", "code": "OCR_ERROR"}
     return {**res, "format": fmt_clean}

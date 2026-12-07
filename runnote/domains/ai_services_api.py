@@ -39,7 +39,7 @@ class AiServicesApiMixin:
                 worker = self._auto_ocr_worker
                 self._auto_ocr_queue.put(None)
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=5.0)
+            worker.join(timeout=15.0)
 
     def _ensure_auto_ocr_worker(self) -> None:
         with self._lock:
