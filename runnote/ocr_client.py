@@ -287,6 +287,8 @@ def _sniff_mime(raw: bytes, fallback: str = "image/png") -> str:
         return "image/bmp"
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        return "image/avif"
     clean = (fallback or "").strip().lower()
     return clean or "image/png"
 
@@ -309,19 +311,18 @@ def prepare_image_for_ocr(
         return raw, eff_mime
 
     x, y, w, h = roi_box
-    from PIL import Image, ImageOps  # type: ignore
+    from .domains.ocr_preprocess import decode_image_bytes
 
-    with Image.open(io.BytesIO(raw)) as im:
-        im_up = ImageOps.exif_transpose(im)
-        iw, ih = im_up.size
-        x0 = max(0, min(iw - 1, x))
-        y0 = max(0, min(ih - 1, y))
-        x1 = max(x0 + 1, min(iw, x + w))
-        y1 = max(y0 + 1, min(ih, y + h))
-        cropped = im_up.crop((x0, y0, x1, y1)).convert("RGB")
-        buf = io.BytesIO()
-        cropped.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
+    im_up = decode_image_bytes(raw)
+    iw, ih = im_up.size
+    x0 = max(0, min(iw - 1, x))
+    y0 = max(0, min(ih - 1, y))
+    x1 = max(x0 + 1, min(iw, x + w))
+    y1 = max(y0 + 1, min(ih, y + h))
+    cropped = im_up.crop((x0, y0, x1, y1)).convert("RGB")
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    return buf.getvalue(), "image/png"
 
 
 def ocr_ping(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

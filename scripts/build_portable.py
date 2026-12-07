@@ -1,5 +1,5 @@
 """Build RunNote desktop packages:
-- Windows (`win32`): single-file `dist/RunNote.exe` + `dist/RunNote-windows-x64.zip`
+- Windows (`win32`): single-file `dist/RunNote.exe` + `dist/RunNote-windows-x64.zip` + `dist/RunNote-windows-x64-setup.exe`
 - macOS (`darwin`): native `dist/RunNote.app` + ad-hoc signed `dist/RunNote-macos-<arch>.dmg`
 """
 
@@ -810,6 +810,134 @@ def _build_macos(
     return 0
 
 
+def _find_inno_setup_iscc() -> Path | None:
+    """Locate Inno Setup 6 compiler `ISCC.exe` on Windows."""
+    which_iscc = shutil.which("ISCC") or shutil.which("ISCC.exe")
+    if which_iscc:
+        p = Path(which_iscc)
+        if p.is_file():
+            return p
+    for cand in (
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def render_windows_inno_setup_iss(
+    exe_path: Path,
+    models_dir: Path | None,
+    ico_path: Path,
+    version: str,
+    *,
+    output_dir: Path | None = None,
+    iscc_path: Path | None = None,
+) -> str:
+    """Render Inno Setup `.iss` script text (pure LF; caller writes UTF-8 with BOM)."""
+    out_dir = output_dir if output_dir is not None else DIST_DIR
+    has_zh_isl = bool(
+        iscc_path is not None and (iscc_path.parent / "Languages" / "ChineseSimplified.isl").is_file()
+    )
+    lang_line = (
+        r'Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"'
+        if has_zh_isl
+        else r'Name: "default"; MessagesFile: "compiler:Default.isl"'
+    )
+    file_lines = [
+        f'Source: "{exe_path}"; DestDir: "{{app}}"; DestName: "RunNote.exe"; Flags: ignoreversion',
+    ]
+    has_models = bool(
+        models_dir is not None
+        and models_dir.is_dir()
+        and any(p.is_file() and not p.name.startswith(".") for p in models_dir.rglob("*"))
+    )
+    if has_models and models_dir is not None:
+        file_lines.append(
+            f'Source: "{models_dir}\\*"; DestDir: "{{app}}\\models"; Excludes: ".*"; '
+            "Flags: ignoreversion recursesubdirs createallsubdirs"
+        )
+
+    lines = [
+        "[Setup]",
+        "AppId={{8E6A52C1-49B2-4F55-9A7D-3C1E8B42D901}",
+        "AppName=润记",
+        f"AppVersion={version}",
+        "AppPublisher=润记",
+        r"DefaultDirName={localappdata}\Programs\RunNote",
+        "PrivilegesRequired=lowest",
+        f"OutputDir={out_dir}",
+        "OutputBaseFilename=RunNote-windows-x64-setup",
+        f"SetupIconFile={ico_path}",
+        r"UninstallDisplayIcon={app}\RunNote.exe",
+        "Compression=zip",
+        "SolidCompression=no",
+        "ArchitecturesAllowed=x64",
+        "ArchitecturesInstallIn64BitMode=x64",
+        "DisableProgramGroupPage=yes",
+        "DisableWelcomePage=no",
+        "",
+        "[Languages]",
+        lang_line,
+        "",
+        "[Files]",
+        *file_lines,
+        "",
+        "[Icons]",
+        r'Name: "{autoprograms}\润记"; Filename: "{app}\RunNote.exe"',
+        r'Name: "{autodesktop}\润记"; Filename: "{app}\RunNote.exe"',
+        "",
+        "[Run]",
+        r'Filename: "{app}\RunNote.exe"; Flags: nowait postinstall skipifsilent',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_windows_inno_setup_exe(
+    exe_path: Path,
+    models_dir: Path | None,
+    ico_path: Path,
+    version: str,
+) -> Path | None:
+    """Compile `dist/RunNote-windows-x64-setup.exe` via Inno Setup (`ISCC.exe`) when available."""
+    skip = os.environ.get("RUNNOTE_SKIP_INNO_SETUP", "").strip() == "1"
+    iscc = None if skip else _find_inno_setup_iscc()
+    iss_path = BUILD_DIR / "runnote_setup.iss"
+    iss_path.parent.mkdir(parents=True, exist_ok=True)
+    iss_text = render_windows_inno_setup_iss(
+        exe_path,
+        models_dir,
+        ico_path,
+        version,
+        output_dir=DIST_DIR,
+        iscc_path=iscc,
+    )
+    iss_path.write_bytes(("\ufeff" + iss_text).encode("utf-8"))
+
+    if skip or iscc is None:
+        print("[INFO] Inno Setup (ISCC.exe) not found; skipping RunNote-windows-x64-setup.exe")
+        return None
+
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    setup_path = DIST_DIR / "RunNote-windows-x64-setup.exe"
+    if setup_path.exists():
+        setup_path.unlink()
+    proc = subprocess.run(
+        [str(iscc), "/Q", str(iss_path)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0 or not setup_path.is_file():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Inno Setup compilation failed ({proc.returncode}): {detail}")
+    return setup_path
+
+
 def build() -> int:
     web_dir = ROOT / "web"
     if not (web_dir / "index.html").is_file():
@@ -962,6 +1090,11 @@ def build() -> int:
     size_mb = exe_path.stat().st_size / (1024 * 1024)
     print(f"\n[OK] Single-file portable build ready: {exe_path} ({size_mb:.2f} MiB)")
     print(f"[OK] Portable ZIP ready: {zip_path}")
+    if sys.platform == "win32":
+        setup_exe = build_windows_inno_setup_exe(exe_path, models_dir, ico, read_app_version())
+        if setup_exe is not None:
+            setup_mb = setup_exe.stat().st_size / (1024 * 1024)
+            print(f"[OK] Windows Setup EXE ready: {setup_exe} ({setup_mb:.2f} MiB)")
     return 0
 
 
