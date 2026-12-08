@@ -32,7 +32,7 @@ from .mac_window import (
     stop_macos_event_loop,
 )
 from .vault import VaultManager, resolve_app_dir
-from .win_dwm import apply_window_theme, get_webview_hwnd
+from .win_dwm import apply_webview_window_theme, apply_window_theme, call_on_winforms_ui, get_webview_hwnd
 
 TEMP_PREFIX = "RunNote_wv2_"
 STALE_TEMP_PREFIXES: tuple[str, ...] = (
@@ -260,10 +260,12 @@ def create_ephemeral_webview_dir() -> Path:
     return path
 
 
-def _ui_call(fn) -> None:
-    """Dispatch window mutations onto Cocoa main thread on macOS; call directly elsewhere."""
+def _ui_call(fn, window=None) -> None:
+    """Dispatch window mutations onto Cocoa/WinForms UI thread without blocking background callers."""
     if sys.platform == "darwin":
         call_on_main_thread(fn)
+    elif sys.platform == "win32" and window is not None:
+        call_on_winforms_ui(window, fn)
     else:
         try:
             fn()
@@ -516,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
         api.quick_capture_destroy()
-        _ui_call(window.destroy)
+        _ui_call(window.destroy, window)
         if sys.platform == "darwin":
             stop_macos_event_loop()
 
@@ -629,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
             if tray_state["closing_flushed"]:
                 return True
             if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
-                _ui_call(window.hide)
+                _ui_call(window.hide, window)
                 threading.Thread(
                     target=lambda: (_flush_frontend_save(timeout=1.5), _capture_and_persist_window_size()),
                     daemon=True,
@@ -673,9 +675,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_shown_or_loaded():
         if sys.platform == "win32":
-            hwnd = get_webview_hwnd(window)
-            if hwnd:
-                apply_window_theme(hwnd, api._current_theme)
+            apply_webview_window_theme(window, api._current_theme)
             from .voice_client import enable_windows_webview2_microphone
 
             enable_windows_webview2_microphone(window)
@@ -699,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
                     cw, ch = clamp_macos_window_size(sw, sh)
                     if cw != 1280 or ch != 820:
                         tray_state["last_size"] = (cw, ch)
-                        _ui_call(lambda: window.resize(cw, ch))
+                        _ui_call(lambda: window.resize(cw, ch), window)
             except Exception:
                 pass
 
@@ -725,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             tray_state["tray"] = None
 
     gui_backend = "edgechromium" if sys.platform == "win32" else ("cocoa" if sys.platform == "darwin" else None)
+    win_icon = resolve_icon_path() if sys.platform == "win32" else None
 
     try:
         webview.start(
@@ -734,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             private_mode=True,
             storage_path=str(ephemeral_dir),
             localization=WEBVIEW_LOCALIZATION,
+            icon=str(win_icon) if win_icon is not None else None,
         )
     finally:
         for sig_num, prev_handler in prev_signals.items():
