@@ -9,8 +9,19 @@ export const IMAGE_EDGE_RESIZE_BAND_PX = 12;
 export const RIGHT_LONG_PRESS_OCR_MS = 420;
 export const TOUCH_LONG_PRESS_OCR_MS = 460;
 export const IMAGE_DRAG_AUTOSCROLL_ZONE_PX = 48;
+export const FOUR_SIDED_WRAP_GAP_X_PX = 16;
+export const FOUR_SIDED_WRAP_GAP_Y_PX = 6;
+export const FOUR_SIDED_MIN_SIDE_COL_PX = 52;
+export const FREE_WRAP_EDGE_MAGNET_PX = 10;
 export const WRAP_PREVIEW_LABELS = { left: '左环绕', right: '右环绕', none: '上下包裹' };
 export const RESIZE_HANDLE_EDGES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+
+export function hasFreeWrapCoords(fig) {
+  if (!fig || !fig.dataset) return false;
+  const wr = fig.dataset.wrap;
+  if (wr !== 'left' && wr !== 'right' && wr !== 'around') return false;
+  return fig.hasAttribute('data-x') || fig.hasAttribute('data-y') || wr === 'around';
+}
 
 export function resolveImageDragWrapMode(relXRatio, prevWrap = null) {
   const r = Math.max(0, Math.min(1, Number.isFinite(Number(relXRatio)) ? Number(relXRatio) : 0.5));
@@ -35,7 +46,21 @@ export function resolveImageDragWrapMode(relXRatio, prevWrap = null) {
 }
 
 export function applyFigureWrapMode(fig, nextWrap) {
+  const keepFreeCoords = Boolean(arguments[2]?.keepFreeCoords);
   if (!fig) return 'none';
+  if (nextWrap === 'around') {
+    if ((Number(fig.dataset.width) || 100) > 65) {
+      fig.dataset.width = '45';
+      fig.style.width = '45%';
+    }
+    const w = Math.max(20, Math.min(65, Number(fig.dataset.width) || 45));
+    const centerX = Number(((100 - w) * 0.5).toFixed(1));
+    fig.dataset.wrap = 'left';
+    fig.dataset.x = String(centerX);
+    if (!fig.hasAttribute('data-y')) fig.dataset.y = '0';
+    fig.classList.add('is-free-wrap');
+    return 'around';
+  }
   const mode = nextWrap === 'left' || nextWrap === 'right' ? nextWrap : 'none';
   if (mode === 'left' || mode === 'right') {
     fig.dataset.wrap = mode;
@@ -43,10 +68,78 @@ export function applyFigureWrapMode(fig, nextWrap) {
       fig.dataset.width = '45';
       fig.style.width = '45%';
     }
+    if (!keepFreeCoords) {
+      fig.removeAttribute('data-x');
+      fig.removeAttribute('data-y');
+      fig.classList.remove('is-free-wrap');
+      fig.style.left = '';
+      fig.style.top = '';
+    }
   } else {
     fig.removeAttribute('data-wrap');
+    fig.removeAttribute('data-x');
+    fig.removeAttribute('data-y');
+    fig.classList.remove('is-free-wrap');
+    fig.style.left = '';
+    fig.style.top = '';
   }
   return mode;
+}
+
+export function computeContinuousWrapPlacement({
+  ghostLeft = 0,
+  ghostTop = 0,
+  previewW = 240,
+  previewH = 160,
+  clientX = 0,
+  contentLeft = 0,
+  contentTop = 0,
+  contentWidth = 716,
+  firstTextTop = NaN,
+  lastTextBottom = NaN,
+} = {}) {
+  const safeW = Math.max(180, Number(contentWidth) || 716);
+  const figW = Math.max(32, Math.min(safeW, Number(previewW) || safeW * 0.45));
+  const figH = Math.max(24, Number(previewH) || 120);
+  const hasTextFlow =
+    Number.isFinite(firstTextTop) && Number.isFinite(lastTextBottom) && lastTextBottom > firstTextTop + 4;
+  const overlapsTextY =
+    hasTextFlow && ghostTop >= firstTextTop - 20 && ghostTop < lastTextBottom - 8;
+
+  if (overlapsTextY) {
+    const maxLeftPx = Math.max(0, safeW - figW);
+    const rawLeftPx = Math.max(0, Math.min(maxLeftPx, ghostLeft - contentLeft));
+    let leftPx = rawLeftPx;
+    if (rawLeftPx <= FREE_WRAP_EDGE_MAGNET_PX) leftPx = 0;
+    else if (maxLeftPx - rawLeftPx <= FREE_WRAP_EDGE_MAGNET_PX) leftPx = maxLeftPx;
+
+    const xPct = Number(((leftPx / safeW) * 100).toFixed(1));
+    const widthPct = (figW / safeW) * 100;
+    const wrap = xPct + widthPct * 0.5 <= 50 ? 'left' : 'right';
+    const yInContent = Math.max(0, Math.round(ghostTop - contentTop));
+    const badgeKey =
+      leftPx <= 1.5 ? 'left' : maxLeftPx - leftPx <= 1.5 ? 'right' : 'around';
+    return {
+      mode: 'free',
+      wrap,
+      xPct,
+      leftPx,
+      yInContent,
+      badgeKey,
+      badgeLabel: badgeKey === 'around' ? '四周环绕' : (WRAP_PREVIEW_LABELS[badgeKey] || '四周环绕'),
+    };
+  }
+
+  const relX = Math.max(0, Math.min(1, ((clientX || ghostLeft + figW * 0.5) - contentLeft) / safeW));
+  if (hasTextFlow && relX < 0.24) {
+    return { mode: 'float', wrap: 'left', xPct: 0, leftPx: 0, yInContent: 0, badgeKey: 'left', badgeLabel: '左环绕' };
+  }
+  if (hasTextFlow && relX > 0.76) {
+    const maxL = Math.max(0, safeW - figW);
+    const xP = Number(((maxL / safeW) * 100).toFixed(1));
+    return { mode: 'float', wrap: 'right', xPct: xP, leftPx: maxL, yInContent: 0, badgeKey: 'right', badgeLabel: '右环绕' };
+  }
+  return { mode: 'none', wrap: 'none', xPct: null, leftPx: 0, yInContent: 0, badgeKey: 'none', badgeLabel: '上下包裹' };
 }
 
 export function detectFigureResizeEdge(figRect, clientX, clientY, bandPx = IMAGE_EDGE_RESIZE_BAND_PX) {
@@ -157,14 +250,24 @@ export function parseImageAltMeta(rawAlt = '') {
   const meta = s.slice(pipeIdx + 1);
   let width = null;
   let wrap = 'none';
+  let x = null;
+  let y = null;
   let matched = false;
   for (const part of meta.split(',')) {
     const tok = part.trim().toLowerCase();
     if (/^w=\d+$/.test(tok)) {
       width = Math.max(20, Math.min(100, Number(tok.slice(2))));
       matched = true;
-    } else if (/^wrap=(none|left|right)$/.test(tok)) {
-      wrap = tok.slice(5);
+    } else if (/^wrap=(none|left|right|around)$/.test(tok)) {
+      const wv = tok.slice(5);
+      wrap = wv === 'around' ? 'left' : wv;
+      if (wv === 'around' && x === null) x = 27.5;
+      matched = true;
+    } else if (/^x=\d+(?:\.\d+)?$/.test(tok)) {
+      x = Math.max(0, Math.min(85, Number(Number(tok.slice(2)).toFixed(1))));
+      matched = true;
+    } else if (/^y=\d+(?:\.\d+)?$/.test(tok)) {
+      y = Math.max(0, Math.min(50000, Math.round(Number(tok.slice(2)))));
       matched = true;
     }
   }
@@ -172,16 +275,33 @@ export function parseImageAltMeta(rawAlt = '') {
     return { alt: s || '图片', width: 100, wrap: 'none' };
   }
   const effWidth = width !== null ? width : wrap === 'left' || wrap === 'right' ? 45 : 100;
-  return { alt: base, width: effWidth, wrap };
+  const out = { alt: base, width: effWidth, wrap };
+  if (wrap !== 'none' && x !== null) out.x = Math.min(100 - effWidth, x);
+  if (wrap !== 'none' && y !== null) out.y = y;
+  return out;
 }
 
-export function formatImageAltMeta(baseAlt = '图片', width = 100, wrap = 'none') {
+export function formatImageAltMeta(baseAlt = '图片', width = 100, wrap = 'none', x = null, y = null) {
   const cleanBase = String(baseAlt || '图片').split('|')[0].replace(/\]/g, '').trim() || '图片';
   const w = Math.max(20, Math.min(100, Math.round(Number(width) || 100)));
-  const wr = wrap === 'left' || wrap === 'right' ? wrap : 'none';
+  const wr = wrap === 'left' || wrap === 'right' ? wrap : wrap === 'around' ? 'left' : 'none';
   const parts = [];
   if (w !== 100) parts.push(`w=${w}`);
-  if (wr !== 'none') parts.push(`wrap=${wr}`);
+  if (wr !== 'none') {
+    parts.push(`wrap=${wr}`);
+    const hasX = x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x));
+    const hasY = y !== null && y !== undefined && y !== '' && Number.isFinite(Number(y));
+    if (hasX || (hasY && Number(y) > 0)) {
+      const effX = hasX ? Math.max(0, Math.min(100 - w, Number(Number(x).toFixed(1)))) : wr === 'right' ? 100 - w : 0;
+      const effY = hasY ? Math.max(0, Math.round(Number(y))) : 0;
+      const isDefaultEdge =
+        effY === 0 && ((wr === 'left' && effX <= 0.5) || (wr === 'right' && Math.abs(effX - (100 - w)) <= 0.5));
+      if (!isDefaultEdge) {
+        parts.push(`x=${effX}`);
+        if (effY > 0) parts.push(`y=${effY}`);
+      }
+    }
+  }
   return parts.length ? `${cleanBase}|${parts.join(',')}` : cleanBase;
 }
 
@@ -209,14 +329,467 @@ export function computeLightboxWheelScale(currentScale, deltaY, deltaMode = 0) {
   return Math.max(0.25, Math.min(5, base * (1 - clampedDy * 0.0022)));
 }
 
+function _captureEditableCharSelection(editable) {
+  if (typeof window === 'undefined' || !editable) return null;
+  const sel = window.getSelection?.();
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!editable.contains(range.startContainer) || !editable.contains(range.endContainer)) return null;
+
+  const measurePoint = (container, offset) => {
+    let blk = container.nodeType === 1 ? container : container.parentElement;
+    while (blk && blk.parentElement !== editable) blk = blk.parentElement;
+    if (!blk || blk.classList?.contains('text-image-wrap')) return null;
+    let chars = 0;
+    let done = false;
+    const walk = (n) => {
+      if (done) return;
+      if (n === container && n.nodeType === 1) {
+        for (let i = 0; i < offset && i < n.childNodes.length; i++) walk(n.childNodes[i]);
+        done = true;
+        return;
+      }
+      if (n.nodeType === 3) {
+        if (n === container) {
+          chars += Math.min(offset, n.nodeValue.length);
+          done = true;
+        } else {
+          chars += n.nodeValue.length;
+        }
+        return;
+      }
+      if (n.nodeType === 1) {
+        if (n.classList?.contains('rn-wrap-strut')) return;
+        for (let i = 0; i < n.childNodes.length; i++) {
+          walk(n.childNodes[i]);
+          if (done) return;
+        }
+      }
+    };
+    walk(blk);
+    return { blk, chars };
+  };
+
+  const sPt = measurePoint(range.startContainer, range.startOffset);
+  const ePt = range.collapsed ? sPt : measurePoint(range.endContainer, range.endOffset);
+  return sPt && ePt ? { sPt, ePt } : null;
+}
+
+function _restoreEditableCharSelection(editable, saved) {
+  if (!saved || typeof window === 'undefined' || !editable) return;
+  const resolvePoint = ({ blk, chars }) => {
+    if (!blk || !editable.contains(blk)) return null;
+    let rem = chars;
+    let lastText = null;
+    const walker = document.createTreeWalker(blk, NodeFilter.SHOW_TEXT);
+    let tn;
+    while ((tn = walker.nextNode())) {
+      if (tn.parentElement?.closest?.('.rn-wrap-strut')) continue;
+      lastText = tn;
+      if (rem <= tn.nodeValue.length) return { node: tn, offset: rem };
+      rem -= tn.nodeValue.length;
+    }
+    if (lastText) return { node: lastText, offset: lastText.nodeValue.length };
+    return { node: blk, offset: 0 };
+  };
+  const sp = resolvePoint(saved.sPt);
+  const ep = saved.sPt === saved.ePt ? sp : resolvePoint(saved.ePt);
+  if (!sp || !ep) return;
+  try {
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.setStart(sp.node, sp.offset);
+    r.setEnd(ep.node, ep.offset);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  } catch (_) {}
+}
+
+export function clearWrapStruts(editable) {
+  if (!editable) return;
+  const parents = new Set();
+  editable.querySelectorAll('.rn-wrap-strut').forEach((s) => {
+    if (s.parentNode) parents.add(s.parentNode);
+    s.remove();
+  });
+  parents.forEach((p) => {
+    try {
+      p.normalize();
+    } catch (_) {}
+  });
+}
+
+function _findFigureAnchorBlock(editable, fig) {
+  let cur = fig.nextElementSibling;
+  while (cur) {
+    if (!cur.classList?.contains('text-image-wrap')) return cur;
+    cur = cur.nextElementSibling;
+  }
+  cur = fig.previousElementSibling;
+  while (cur) {
+    if (!cur.classList?.contains('text-image-wrap')) return cur;
+    cur = cur.previousElementSibling;
+  }
+  return null;
+}
+
+function _isAsciiWordChar(ch) {
+  return Boolean(ch) && /[A-Za-z0-9_]/.test(ch);
+}
+
+export function reflowFourSidedWrap(
+  editable,
+  { preserveSelection = false, pinnedFig = null, pinnedLeftPx = null, pinnedTopInContent = null } = {}
+) {
+  if (!editable || typeof document === 'undefined' || !editable.isConnected) return 0;
+  const savedSel = preserveSelection ? _captureEditableCharSelection(editable) : null;
+  clearWrapStruts(editable);
+
+  const allFigs = [...editable.querySelectorAll('figure.text-image-wrap, figure.rn-image-block')];
+  const freeFigs = [];
+  for (const f of allFigs) {
+    if (hasFreeWrapCoords(f) || f === pinnedFig) {
+      freeFigs.push(f);
+    } else {
+      f.classList.remove('is-free-wrap');
+      f.style.left = '';
+      f.style.top = '';
+    }
+  }
+
+  if (!freeFigs.length) {
+    editable.style.minHeight = '';
+    if (savedSel) _restoreEditableCharSelection(editable, savedSel);
+    return 0;
+  }
+
+  const cs = window.getComputedStyle(editable);
+  const padL = parseFloat(cs.paddingLeft) || 0;
+  const padR = parseFloat(cs.paddingRight) || 0;
+  const padT = parseFloat(cs.paddingTop) || 0;
+  const padB = parseFloat(cs.paddingBottom) || 0;
+  const edRect = editable.getBoundingClientRect();
+  const rawW = (edRect.width > 0 ? edRect.width : editable.clientWidth) - padL - padR;
+  const contentW = Math.max(180, rawW || 716);
+  const lineH = parseFloat(cs.lineHeight) || 26;
+
+  let totalStruts = 0;
+  let maxBottom = 0;
+
+  for (const fig of freeFigs) {
+    fig.classList.add('is-free-wrap');
+    const wPct = Math.max(20, Math.min(65, Number(fig.dataset.width) || 45));
+    fig.style.width = `${wPct}%`;
+
+    let xLeftPx = 0;
+    let topInEditable = padT;
+    if (fig === pinnedFig && pinnedLeftPx !== null && pinnedTopInContent !== null) {
+      xLeftPx = Math.max(0, Math.min(contentW * (1 - wPct / 100), Number(pinnedLeftPx) || 0));
+      topInEditable = padT + Math.max(0, Number(pinnedTopInContent) || 0);
+    } else {
+      const rawX = Number(fig.dataset.x);
+      const effXPct = Number.isFinite(rawX)
+        ? Math.max(0, Math.min(100 - wPct, rawX))
+        : fig.dataset.wrap === 'right'
+          ? 100 - wPct
+          : fig.dataset.wrap === 'around'
+            ? (100 - wPct) * 0.5
+            : 0;
+      xLeftPx = (effXPct / 100) * contentW;
+      const anchorBlk = _findFigureAnchorBlock(editable, fig);
+      const yOff = Math.max(0, Number(fig.dataset.y) || 0);
+      const anchorTop = anchorBlk ? anchorBlk.offsetTop : padT;
+      topInEditable = anchorTop + yOff;
+    }
+
+    fig.style.left = `${(padL + xLeftPx).toFixed(1)}px`;
+    fig.style.top = `${topInEditable.toFixed(1)}px`;
+
+    const figW = fig.offsetWidth || (contentW * wPct) / 100;
+    const figH = fig.offsetHeight || 0;
+    if (figH >= 8 && typeof document.caretRangeFromPoint === 'function') {
+      const freshEdRect = editable.getBoundingClientRect();
+      const contentLeftClient = freshEdRect.left + padL;
+      const contentRightClient = contentLeftClient + contentW;
+      const leftSpace = xLeftPx;
+      const rightSpace = contentW - (xLeftPx + figW);
+      const isFlushLeft = leftSpace < FOUR_SIDED_MIN_SIDE_COL_PX;
+      const isFlushRight = rightSpace < FOUR_SIDED_MIN_SIDE_COL_PX;
+      const exLeft = isFlushLeft ? 0 : xLeftPx - FOUR_SIDED_WRAP_GAP_X_PX;
+      const exRight = isFlushRight ? contentW : xLeftPx + figW + FOUR_SIDED_WRAP_GAP_X_PX;
+      const exTopClient = freshEdRect.top + topInEditable - FOUR_SIDED_WRAP_GAP_Y_PX;
+      const exBottomClient = freshEdRect.top + topInEditable + figH + FOUR_SIDED_WRAP_GAP_Y_PX;
+
+      const prevVis = freeFigs.map((f) => f.style.visibility);
+      freeFigs.forEach((f) => {
+        f.style.visibility = 'hidden';
+      });
+      try {
+        let probeY = Math.max(freshEdRect.top + padT + 4, exTopClient + 4);
+        let guard = 0;
+        let lastLineTop = -99999;
+
+        while (probeY <= exBottomClient && guard++ < 64) {
+          const probeX = contentLeftClient + Math.max(2, exLeft + 2);
+          const range = document.caretRangeFromPoint(probeX, probeY);
+          if (!range || !editable.contains(range.startContainer)) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+          let node = range.startContainer;
+          let offset = range.startOffset;
+          if (
+            node.nodeType === 1 &&
+            (node.classList?.contains('text-image-wrap') ||
+              node.closest?.('.text-image-wrap, .rn-voice-block, .rn-doc-block, .rn-video-block, table, pre'))
+          ) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+          if (node.nodeType !== 3) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+          if (
+            node.parentElement?.closest?.(
+              '.text-image-wrap, .rn-wrap-strut, .rn-voice-block, .rn-doc-block, .rn-video-block, table, pre'
+            )
+          ) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+
+          const textLen = node.nodeValue.length;
+          if (!textLen) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+
+          const charRange = document.createRange();
+          let splitOffset = offset;
+          let charRect = null;
+          if (offset < textLen) {
+            charRange.setStart(node, offset);
+            charRange.setEnd(node, offset + 1);
+            charRect = charRange.getClientRects()[0] || null;
+          }
+          if (!charRect && offset > 0) {
+            charRange.setStart(node, offset - 1);
+            charRange.setEnd(node, offset);
+            const prevRect = charRange.getClientRects()[0] || null;
+            if (prevRect) {
+              if (prevRect.right <= contentLeftClient + exLeft + 1) {
+                probeY = prevRect.bottom + 5;
+                continue;
+              }
+              charRect = prevRect;
+            }
+          }
+          if (!charRect) {
+            probeY += lineH * 0.5;
+            continue;
+          }
+          if (charRect.bottom <= exTopClient + 2) {
+            probeY = charRect.bottom + 5;
+            continue;
+          }
+          if (charRect.top >= exBottomClient - 2) {
+            break;
+          }
+          if (Math.abs(charRect.top - lastLineTop) < 4) {
+            probeY = charRect.bottom + 5;
+            continue;
+          }
+
+          if (isFlushLeft) {
+            while (splitOffset > 0) {
+              const prRange = document.createRange();
+              prRange.setStart(node, splitOffset - 1);
+              prRange.setEnd(node, splitOffset);
+              const pr = prRange.getClientRects()[0];
+              if (!pr || Math.abs(pr.top - charRect.top) > 6) break;
+              splitOffset--;
+              charRect = pr;
+            }
+          } else {
+            while (splitOffset > 0) {
+              const prRange = document.createRange();
+              prRange.setStart(node, splitOffset - 1);
+              prRange.setEnd(node, splitOffset);
+              const pr = prRange.getClientRects()[0];
+              if (!pr || Math.abs(pr.top - charRect.top) > 6) break;
+              if (pr.right > contentLeftClient + exLeft + 0.5) {
+                splitOffset--;
+                charRect = pr;
+              } else {
+                break;
+              }
+            }
+            if (splitOffset < textLen) {
+              const crRange = document.createRange();
+              crRange.setStart(node, splitOffset);
+              crRange.setEnd(node, splitOffset + 1);
+              const cr = crRange.getClientRects()[0];
+              if (cr && Math.abs(cr.top - charRect.top) <= 6 && cr.right <= contentLeftClient + exLeft + 0.5) {
+                splitOffset++;
+              }
+            }
+            // Keep English/ASCII words whole across the image gap when there is preceding text on this line
+            const txt = node.nodeValue;
+            if (splitOffset > 0 && splitOffset < textLen && _isAsciiWordChar(txt[splitOffset - 1]) && _isAsciiWordChar(txt[splitOffset])) {
+              let wordStart = splitOffset;
+              while (wordStart > 0 && _isAsciiWordChar(txt[wordStart - 1])) {
+                const wr = document.createRange();
+                wr.setStart(node, wordStart - 1);
+                wr.setEnd(node, wordStart);
+                const wRect = wr.getClientRects()[0];
+                if (!wRect || Math.abs(wRect.top - charRect.top) > 6) break;
+                wordStart--;
+              }
+              if (wordStart > 0) {
+                const beforeWordR = document.createRange();
+                beforeWordR.setStart(node, wordStart - 1);
+                beforeWordR.setEnd(node, wordStart);
+                const bwr = beforeWordR.getClientRects()[0];
+                if (bwr && Math.abs(bwr.top - charRect.top) <= 6) {
+                  splitOffset = wordStart;
+                }
+              }
+            }
+          }
+
+          // Guard atomic inline elements (e.g. a.rn-wikilink / contenteditable="false")
+          const atomicEl = node.parentElement?.closest?.('a.rn-wikilink, [contenteditable="false"]');
+          let actualClientX = contentLeftClient + exLeft;
+          let insertParent = null;
+          let insertBeforeNode = null;
+
+          if (atomicEl && editable.contains(atomicEl) && atomicEl !== editable) {
+            const ar = atomicEl.getBoundingClientRect();
+            actualClientX = Math.max(contentLeftClient, ar.left);
+            insertParent = atomicEl.parentNode;
+            insertBeforeNode = atomicEl;
+          } else {
+            if (isFlushLeft) {
+              actualClientX = Math.max(contentLeftClient, charRect.left);
+              if (splitOffset === 0 && node.parentElement && node.parentElement !== editable) {
+                const inlineAnc = node.parentElement;
+                if (!['P', 'DIV', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4'].includes(inlineAnc.tagName)) {
+                  const ir = inlineAnc.getBoundingClientRect();
+                  if (Math.abs(ir.top - charRect.top) <= 6 && ir.left <= actualClientX + 2) {
+                    actualClientX = Math.max(contentLeftClient, ir.left);
+                    insertParent = inlineAnc.parentNode;
+                    insertBeforeNode = inlineAnc;
+                  }
+                }
+              }
+            } else if (splitOffset > 0) {
+              const leftEndR = document.createRange();
+              leftEndR.setStart(node, splitOffset - 1);
+              leftEndR.setEnd(node, splitOffset);
+              const lr = leftEndR.getClientRects()[0];
+              if (lr && Math.abs(lr.top - charRect.top) <= 6) {
+                actualClientX = Math.max(contentLeftClient, lr.right);
+              }
+            } else {
+              actualClientX = Math.max(contentLeftClient, charRect.left);
+            }
+            if (!insertParent) {
+              const afterNode = node.splitText(splitOffset);
+              insertParent = afterNode.parentNode;
+              insertBeforeNode = afterNode;
+            }
+          }
+
+          let blockRightClient = contentRightClient;
+          let blkEl = (insertParent?.nodeType === 1 ? insertParent : node.parentElement);
+          while (blkEl && blkEl.parentElement !== editable) blkEl = blkEl.parentElement;
+          if (blkEl && blkEl !== editable) {
+            const bcs = window.getComputedStyle(blkEl);
+            const bRect = blkEl.getBoundingClientRect();
+            const bPadR = (parseFloat(bcs.paddingRight) || 0) + (parseFloat(bcs.borderRightWidth) || 0);
+            if (bRect.width > 40) blockRightClient = Math.min(contentRightClient, bRect.right - bPadR);
+          }
+
+          const targetRightClient = isFlushRight
+            ? blockRightClient - 1.5
+            : Math.min(blockRightClient - 1.5, contentLeftClient + exRight);
+          const strutW = Math.floor((targetRightClient - actualClientX) * 10) / 10;
+
+          if (strutW > 3 && insertParent) {
+            const strut = document.createElement('span');
+            strut.className = 'rn-wrap-strut';
+            strut.setAttribute('contenteditable', 'false');
+            strut.style.width = `${strutW}px`;
+            insertParent.insertBefore(strut, insertBeforeNode);
+            totalStruts++;
+          }
+
+          lastLineTop = charRect.top;
+          probeY = charRect.bottom + 5;
+        }
+      } finally {
+        freeFigs.forEach((f, idx) => {
+          f.style.visibility = prevVis[idx];
+        });
+      }
+    }
+
+    if (fig === pinnedFig && pinnedLeftPx !== null && pinnedTopInContent !== null) {
+      const textBlocks = [...editable.children].filter(
+        (el) => !el.classList?.contains('text-image-wrap') && !el.classList?.contains('rn-image-block')
+      );
+      if (textBlocks.length) {
+        let targetBlock = textBlocks[0];
+        for (const blk of textBlocks) {
+          if (blk.offsetTop <= topInEditable + 3) targetBlock = blk;
+          else break;
+        }
+        if (targetBlock && targetBlock.previousElementSibling !== fig) {
+          targetBlock.before(fig);
+        }
+        const relY = Math.max(0, Math.round(topInEditable - targetBlock.offsetTop));
+        fig.dataset.y = String(relY);
+      } else {
+        fig.dataset.y = String(Math.max(0, Math.round(topInEditable - padT)));
+      }
+    }
+
+    maxBottom = Math.max(maxBottom, topInEditable + Math.max(figH, 48) + padB + 20);
+  }
+
+  editable.style.minHeight = maxBottom > 0 ? `${Math.ceil(maxBottom)}px` : '';
+  if (savedSel) _restoreEditableCharSelection(editable, savedSel);
+  return totalStruts;
+}
+
 export function decorateFigureControls(editable) {
   if (!editable) return;
+  let hasFree = false;
   editable.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
     fig.classList.add('text-image-wrap');
     fig.setAttribute('contenteditable', 'false');
-    const wrap = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right' ? fig.dataset.wrap : 'none';
-    if (wrap === 'none') fig.removeAttribute('data-wrap');
-    else fig.dataset.wrap = wrap;
+    const rawWrap = fig.dataset.wrap;
+    const wrap =
+      rawWrap === 'left' || rawWrap === 'right' ? rawWrap : rawWrap === 'around' ? 'left' : 'none';
+    if (rawWrap === 'around' && !fig.hasAttribute('data-x')) {
+      const curW = Math.max(20, Math.min(65, Number(fig.dataset.width) || 45));
+      fig.dataset.x = String(Number(((100 - curW) * 0.5).toFixed(1)));
+    }
+    if (wrap === 'none') {
+      fig.removeAttribute('data-wrap');
+      fig.removeAttribute('data-x');
+      fig.removeAttribute('data-y');
+      fig.classList.remove('is-free-wrap');
+    } else {
+      fig.dataset.wrap = wrap;
+      if (hasFreeWrapCoords(fig)) {
+        fig.classList.add('is-free-wrap');
+        hasFree = true;
+      } else {
+        fig.classList.remove('is-free-wrap');
+      }
+    }
     const rawW = Number(fig.dataset.width);
     const w = Number.isFinite(rawW) && rawW >= 20 && rawW <= 100 ? Math.round(rawW) : wrap !== 'none' ? 45 : 100;
     fig.dataset.width = String(w);
@@ -236,17 +809,28 @@ export function decorateFigureControls(editable) {
       }
     }
   });
+  if (hasFree && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => reflowFourSidedWrap(editable));
+  }
 }
 
 export function stripTransientMediaDom(cloneRoot) {
   if (!cloneRoot) return;
+  clearWrapStruts(cloneRoot);
   cloneRoot
     .querySelectorAll(
-      '.text-img-move-handle, .text-img-resize-handle, .text-img-size-badge, .text-img-drag-ghost, .note-drop-wrap-badge'
+      '.text-img-move-handle, .text-img-resize-handle, .text-img-size-badge, .text-img-drag-ghost, .note-drop-wrap-badge, .rn-wrap-strut'
     )
     .forEach((el) => el.remove());
   cloneRoot.querySelectorAll('figure.text-image-wrap, figure.rn-image-block').forEach((fig) => {
-    fig.classList.remove('is-resizing', 'is-moving-source', 'is-live-reflow-slot', 'is-selected', 'is-ocr-holding');
+    fig.classList.remove(
+      'is-resizing',
+      'is-moving-source',
+      'is-live-reflow-slot',
+      'is-selected',
+      'is-ocr-holding',
+      'is-free-wrap'
+    );
     fig.removeAttribute('data-hover-edge');
     fig.removeAttribute('style');
   });
@@ -570,9 +1154,30 @@ export function bindImageLayoutController({
     if (commit) emitChange({ immediateHistory: false });
   };
 
+  let isImeComposing = false;
+  let reflowRaf = 0;
+
+  const scheduleFourSidedReflow = (preserveSelection = false) => {
+    if (reflowRaf) cancelAnimationFrame(reflowRaf);
+    reflowRaf = requestAnimationFrame(() => {
+      reflowRaf = 0;
+      if (!isImeComposing && !(moveSession && moveSession.started)) {
+        reflowFourSidedWrap(editable, { preserveSelection });
+      }
+    });
+  };
+
   const syncWrapButtons = (fig) => {
     if (!fig || !imgActionsPill) return;
-    const wr = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right' ? fig.dataset.wrap : 'none';
+    const rawW = Math.max(20, Math.min(100, Number(fig.dataset.width) || 45));
+    let wr = fig.dataset.wrap === 'left' || fig.dataset.wrap === 'right' ? fig.dataset.wrap : 'none';
+    if (wr !== 'none' && hasFreeWrapCoords(fig)) {
+      const xVal = Number(fig.dataset.x);
+      const yVal = Number(fig.dataset.y) || 0;
+      const isFlushLeft = Number.isFinite(xVal) && xVal <= 0.8 && yVal <= 4;
+      const isFlushRight = Number.isFinite(xVal) && Math.abs(xVal - (100 - rawW)) <= 0.8 && yVal <= 4;
+      if (!isFlushLeft && !isFlushRight) wr = 'around';
+    }
     imgActionsPill.querySelectorAll('[data-img-wrap]').forEach((b) => {
       b.classList.toggle('active', b.dataset.imgWrap === wr);
     });
@@ -604,6 +1209,15 @@ export function bindImageLayoutController({
       if (restoreOriginal && prev.started) {
         if (prev.origWrap) prev.fig.dataset.wrap = prev.origWrap;
         else prev.fig.removeAttribute('data-wrap');
+        if (prev.origX !== null) prev.fig.dataset.x = prev.origX;
+        else prev.fig.removeAttribute('data-x');
+        if (prev.origY !== null) prev.fig.dataset.y = prev.origY;
+        else prev.fig.removeAttribute('data-y');
+        prev.fig.classList.toggle('is-free-wrap', Boolean(prev.origWasFree));
+        if (!prev.origWasFree) {
+          prev.fig.style.left = '';
+          prev.fig.style.top = '';
+        }
         prev.fig.dataset.width = prev.origWidth;
         prev.fig.style.width = `${prev.origWidth}%`;
         if (prev.origParent && (prev.origParent === editable || editable.contains(prev.origParent))) {
@@ -613,6 +1227,7 @@ export function bindImageLayoutController({
             prev.origParent.appendChild(prev.fig);
           }
         }
+        reflowFourSidedWrap(editable);
         syncWrapButtons(prev.fig);
       }
     }
@@ -634,6 +1249,8 @@ export function bindImageLayoutController({
         const origW = Math.round(prev.startPct);
         prev.fig.dataset.width = String(origW);
         prev.fig.style.width = `${origW}%`;
+        if (prev.startXPct !== null) prev.fig.dataset.x = String(prev.startXPct);
+        reflowFourSidedWrap(editable);
       }
     }
     return prev;
@@ -644,10 +1261,12 @@ export function bindImageLayoutController({
     const cs = window.getComputedStyle(editable);
     const padL = parseFloat(cs.paddingLeft) || 0;
     const padR = parseFloat(cs.paddingRight) || 0;
+    const padT = parseFloat(cs.paddingTop) || 0;
     const contentLeft = edRect.left + padL;
+    const contentTop = edRect.top + padT;
     const rawW = (edRect.width > 0 ? edRect.width : editable.clientWidth) - padL - padR;
     const contentWidth = Math.max(180, rawW || 716);
-    return { contentLeft, contentWidth };
+    return { contentLeft, contentTop, contentWidth, padL, padT };
   };
 
   const measureFigureResizeContext = (fig) => {
@@ -736,9 +1355,14 @@ export function bindImageLayoutController({
       origParent: fig.parentNode,
       origNextSibling: fig.nextSibling,
       origWrap,
+      origX: fig.hasAttribute('data-x') ? fig.getAttribute('data-x') : null,
+      origY: fig.hasAttribute('data-y') ? fig.getAttribute('data-y') : null,
+      origWasFree: hasFreeWrapCoords(fig),
       origWidth: String(Math.round(origWidthNum)),
       origWidthNum,
       wrapMode: origWrap || 'none',
+      placementMode: hasFreeWrapCoords(fig) ? 'free' : origWrap ? 'float' : 'none',
+      freeXPct: fig.hasAttribute('data-x') ? Number(fig.dataset.x) : null,
       targetBlock: null,
       placeAfter: false,
       slotIndex: computeCurrentSlotIndex(fig),
@@ -770,7 +1394,8 @@ export function bindImageLayoutController({
     }
     const wrapBadge = document.createElement('div');
     wrapBadge.className = 'note-drop-wrap-badge text-img-drag-wrap-badge';
-    wrapBadge.textContent = WRAP_PREVIEW_LABELS[moveSession.wrapMode] || '上下包裹';
+    wrapBadge.textContent =
+      moveSession.placementMode === 'free' ? '四周环绕' : WRAP_PREVIEW_LABELS[moveSession.wrapMode] || '上下包裹';
     ghost.appendChild(wrapBadge);
     document.body.appendChild(ghost);
 
@@ -837,42 +1462,78 @@ export function bindImageLayoutController({
     moveSession.lastClientY = clientY;
 
     const { fig } = moveSession;
-    const { contentLeft, contentWidth } = measureEditableContentBox();
+    const { contentLeft, contentTop, contentWidth } = measureEditableContentBox();
 
-    // Blend ghost horizontal center with pointer X using a session-constant sense width for zero feedback oscillation
-    const sensedGhostCenterX = clientX + (0.5 - moveSession.grabRatioX) * moveSession.wrapSenseWidth;
-    const blendedX = sensedGhostCenterX * 0.65 + clientX * 0.35;
-    const relX = Math.max(0, Math.min(1, (blendedX - contentLeft) / contentWidth));
-    const wrapMode = resolveImageDragWrapMode(relX, moveSession.wrapMode);
+    const textBlocks = [...editable.children].filter(
+      (el) => el !== fig && !el.classList?.contains('text-image-wrap') && !el.classList?.contains('rn-image-block')
+    );
 
-    const livePct =
-      (wrapMode === 'left' || wrapMode === 'right') && moveSession.origWidthNum > 65
-        ? 45
-        : Math.round(moveSession.origWidthNum);
+    // Compute wrapped candidate size first (45% if image started > 65%, else preserve user's custom width)
+    const wrappedPct = moveSession.origWidthNum > 65 ? 45 : Math.round(moveSession.origWidthNum);
+    const wrappedPreviewW = Math.max(48, Math.round(contentWidth * (wrappedPct / 100)));
+    const wrappedPreviewH = Math.max(32, Math.round(wrappedPreviewW / moveSession.aspectRatio));
+    const candGhostLeft = clientX - wrappedPreviewW * moveSession.grabRatioX;
+    const candGhostTop = clientY - wrappedPreviewH * moveSession.grabRatioY;
+
+    let firstTextTop = NaN;
+    let lastTextBottom = NaN;
+    if (textBlocks.length) {
+      const firstBlk = textBlocks[0];
+      const lastBlk = textBlocks[textBlocks.length - 1];
+      const fRect = firstBlk.getBoundingClientRect();
+      const lRect = lastBlk.getBoundingClientRect();
+      const figInNormalFlow =
+        !fig.classList.contains('is-free-wrap') && fig.dataset.wrap !== 'left' && fig.dataset.wrap !== 'right';
+      if (figInNormalFlow && editable.contains(fig)) {
+        const figRect = fig.getBoundingClientRect();
+        const precedesFirst = Boolean(fig.compareDocumentPosition(firstBlk) & Node.DOCUMENT_POSITION_FOLLOWING);
+        const precedesLast = Boolean(fig.compareDocumentPosition(lastBlk) & Node.DOCUMENT_POSITION_FOLLOWING);
+        firstTextTop = precedesFirst ? Math.min(fRect.top, figRect.top) : fRect.top;
+        lastTextBottom = precedesLast ? Math.max(firstTextTop + 36, lRect.bottom - figRect.height) : lRect.bottom;
+      } else {
+        firstTextTop = fRect.top;
+        lastTextBottom = lRect.bottom;
+      }
+    }
+
+    const placement = computeContinuousWrapPlacement({
+      ghostLeft: candGhostLeft,
+      ghostTop: candGhostTop,
+      previewW: wrappedPreviewW,
+      previewH: wrappedPreviewH,
+      clientX,
+      contentLeft,
+      contentTop,
+      contentWidth,
+      firstTextTop,
+      lastTextBottom,
+    });
+
+    const wrapMode = placement.wrap;
+    const isWrappedPlacement = placement.mode === 'free' || placement.mode === 'float';
+    const livePct = isWrappedPlacement ? wrappedPct : Math.round(moveSession.origWidthNum);
     const previewW = Math.max(48, Math.round(contentWidth * (livePct / 100)));
     const previewH = Math.max(32, Math.round(previewW / moveSession.aspectRatio));
-    const grabOffsetX = previewW * moveSession.grabRatioX;
-    const grabOffsetY = previewH * moveSession.grabRatioY;
-    const ghostLeft = clientX - grabOffsetX;
-    const ghostTop = clientY - grabOffsetY;
+    const ghostLeft = clientX - previewW * moveSession.grabRatioX;
+    const ghostTop = clientY - previewH * moveSession.grabRatioY;
 
     if (moveSession.ghost) {
       moveSession.ghost.style.width = `${previewW}px`;
       moveSession.ghost.style.transform = `translate3d(${ghostLeft.toFixed(1)}px, ${ghostTop.toFixed(1)}px, 0)`;
     }
     if (moveSession.wrapBadge) {
-      moveSession.wrapBadge.textContent = WRAP_PREVIEW_LABELS[wrapMode] || '上下包裹';
-      moveSession.wrapBadge.dataset.wrapMode = wrapMode;
+      moveSession.wrapBadge.textContent = placement.badgeLabel || WRAP_PREVIEW_LABELS[wrapMode] || '上下包裹';
+      moveSession.wrapBadge.dataset.wrapMode = placement.badgeKey || wrapMode;
     }
 
-    const blocks = [...editable.children].filter((el) => el !== fig);
-    if (!blocks.length) {
-      if (wrapMode !== moveSession.wrapMode || fig.dataset.width !== String(livePct)) {
-        applyFigureWrapMode(fig, wrapMode);
-        fig.dataset.width = String(livePct);
-        fig.style.width = `${livePct}%`;
-      }
-      moveSession.wrapMode = wrapMode;
+    if (!textBlocks.length) {
+      applyFigureWrapMode(fig, 'none');
+      fig.dataset.width = String(livePct);
+      fig.style.width = `${livePct}%`;
+      reflowFourSidedWrap(editable);
+      moveSession.wrapMode = 'none';
+      moveSession.placementMode = 'none';
+      moveSession.freeXPct = null;
       moveSession.targetBlock = null;
       moveSession.placeAfter = false;
       moveSession.slotIndex = 0;
@@ -880,95 +1541,56 @@ export function bindImageLayoutController({
       return;
     }
 
-    const rects = blocks.map((blk) => blk.getBoundingClientRect());
-    const curSlot = moveSession.slotIndex;
-    let nextSlotIndex = 0;
-    let nextTargetBlock = blocks[0];
-    let nextPlaceAfter = false;
-
-    if (wrapMode === 'left' || wrapMode === 'right') {
-      const wrapAnchorY = ghostTop + Math.min(28, previewH * 0.2);
-      const validPrevWrapSlot =
-        moveSession.wrapMode !== 'none' && curSlot >= 0 && curSlot < blocks.length ? curSlot : -1;
-      let bestIdx = validPrevWrapSlot >= 0 ? validPrevWrapSlot : 0;
-      let bestDist = Infinity;
-      if (validPrevWrapSlot >= 0) {
-        const cr = rects[validPrevWrapSlot];
-        const rawCur = wrapAnchorY < cr.top ? cr.top - wrapAnchorY : wrapAnchorY > cr.bottom ? wrapAnchorY - cr.bottom : 0;
-        bestDist = Math.max(0, rawCur - 12);
-      }
-      for (let i = 0; i < blocks.length; i++) {
-        if (i === validPrevWrapSlot) continue;
-        const r = rects[i];
-        const dist = wrapAnchorY < r.top ? r.top - wrapAnchorY : wrapAnchorY > r.bottom ? wrapAnchorY - r.bottom : 0;
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
-        }
-      }
-      nextSlotIndex = bestIdx;
-      nextTargetBlock = blocks[bestIdx];
-      nextPlaceAfter = false;
-    } else {
-      const blockAnchorY = ghostTop + previewH * 0.5;
-      let keepCurrent = false;
-      if (moveSession.wrapMode === 'none' && curSlot >= 0 && curSlot <= blocks.length) {
-        const aboveOk =
-          curSlot === 0 || blockAnchorY >= rects[curSlot - 1].top + rects[curSlot - 1].height * 0.45 - 10;
-        const belowOk =
-          curSlot === blocks.length || blockAnchorY <= rects[curSlot].top + rects[curSlot].height * 0.55 + 10;
-        if (aboveOk && belowOk) {
-          keepCurrent = true;
-          nextSlotIndex = curSlot;
-        }
-      }
-      if (!keepCurrent) {
-        let foundSlot = blocks.length;
-        for (let i = 0; i < blocks.length; i++) {
-          const r = rects[i];
-          if (blockAnchorY < r.top + r.height * 0.5) {
-            foundSlot = i;
-            break;
-          }
-        }
-        nextSlotIndex = foundSlot;
-      }
-      if (nextSlotIndex < blocks.length) {
-        nextTargetBlock = blocks[nextSlotIndex];
-        nextPlaceAfter = false;
-      } else {
-        nextTargetBlock = blocks[blocks.length - 1];
-        nextPlaceAfter = true;
-      }
-    }
-
-    const wrapChanged = wrapMode !== moveSession.wrapMode || fig.dataset.width !== String(livePct);
-    const posChanged =
-      nextSlotIndex !== moveSession.slotIndex ||
-      nextTargetBlock !== moveSession.targetBlock ||
-      nextPlaceAfter !== moveSession.placeAfter;
-
-    if (wrapChanged || posChanged) {
-      applyFigureWrapMode(fig, wrapMode);
+    if (placement.mode === 'free') {
+      fig.dataset.wrap = wrapMode;
       fig.dataset.width = String(livePct);
-      fig.style.width = `${livePct}%`;
-
-      if (nextTargetBlock && editable.contains(nextTargetBlock)) {
-        const targetBlock = nextTargetBlock;
-        if (nextPlaceAfter) {
-          if (targetBlock.nextElementSibling !== fig) {
-            targetBlock.after(fig);
-          }
-        } else if (targetBlock.previousElementSibling !== fig) {
-          targetBlock.before(fig);
-        }
-      }
-
+      fig.dataset.x = String(placement.xPct);
+      fig.classList.add('is-free-wrap');
+      reflowFourSidedWrap(editable, {
+        pinnedFig: fig,
+        pinnedLeftPx: placement.leftPx,
+        pinnedTopInContent: placement.yInContent,
+      });
       moveSession.wrapMode = wrapMode;
-      moveSession.slotIndex = nextSlotIndex;
-      moveSession.targetBlock = nextTargetBlock;
-      moveSession.placeAfter = nextPlaceAfter;
+      moveSession.placementMode = 'free';
+      moveSession.freeXPct = placement.xPct;
+      if (checkAutoScroll) updateMoveAutoScroll(clientY);
+      return;
     }
+
+    // Standalone Top/Bottom ('none') or outer edge float above/below text flow
+    applyFigureWrapMode(fig, wrapMode, { keepFreeCoords: false });
+    fig.dataset.width = String(livePct);
+    fig.style.width = `${livePct}%`;
+    reflowFourSidedWrap(editable);
+
+    const rects = textBlocks.map((blk) => blk.getBoundingClientRect());
+    const blockAnchorY = ghostTop + previewH * 0.5;
+    let foundSlot = textBlocks.length;
+    for (let i = 0; i < textBlocks.length; i++) {
+      if (blockAnchorY < rects[i].top + rects[i].height * 0.5) {
+        foundSlot = i;
+        break;
+      }
+    }
+    const nextPlaceAfter = foundSlot >= textBlocks.length;
+    const targetBlock = nextPlaceAfter ? textBlocks[textBlocks.length - 1] : textBlocks[foundSlot];
+    if (targetBlock && editable.contains(targetBlock)) {
+      if (nextPlaceAfter) {
+        if (targetBlock.nextElementSibling !== fig) {
+          targetBlock.after(fig);
+        }
+      } else if (targetBlock.previousElementSibling !== fig) {
+        targetBlock.before(fig);
+      }
+    }
+
+    moveSession.wrapMode = wrapMode;
+    moveSession.placementMode = placement.mode;
+    moveSession.freeXPct = null;
+    moveSession.slotIndex = foundSlot;
+    moveSession.targetBlock = targetBlock;
+    moveSession.placeAfter = nextPlaceAfter;
 
     if (checkAutoScroll) updateMoveAutoScroll(clientY);
   };
@@ -979,6 +1601,7 @@ export function bindImageLayoutController({
     const wrapBtn = e.target.closest('[data-img-wrap]');
     if (wrapBtn) {
       applyFigureWrapMode(fig, wrapBtn.dataset.imgWrap);
+      reflowFourSidedWrap(editable);
       syncWrapButtons(fig);
       emitChange();
       return;
@@ -986,6 +1609,7 @@ export function bindImageLayoutController({
     if (e.target.closest('[data-img-act="delete"]')) {
       fig.remove();
       if (!editable.children.length) editable.innerHTML = '<p><br></p>';
+      reflowFourSidedWrap(editable);
       imgActionsPill.classList.add('hidden');
       clearHoveredFigure?.();
       emitChange();
@@ -1001,6 +1625,26 @@ export function bindImageLayoutController({
   const onEditableInput = () => {
     if (editable.querySelector('figure.text-image-wrap.is-selected')) {
       deselectAllFigures();
+    }
+    if (!isImeComposing && editable.querySelector('figure.text-image-wrap[data-x], figure.text-image-wrap[data-y]')) {
+      reflowFourSidedWrap(editable, { preserveSelection: true });
+    }
+  };
+
+  const onCompositionStart = () => {
+    isImeComposing = true;
+  };
+
+  const onCompositionEnd = () => {
+    isImeComposing = false;
+    if (editable.querySelector('figure.text-image-wrap[data-x], figure.text-image-wrap[data-y]')) {
+      scheduleFourSidedReflow(true);
+    }
+  };
+
+  const onMediaLoadCapture = (e) => {
+    if (e.target?.tagName === 'IMG' && editable.contains(e.target)) {
+      scheduleFourSidedReflow(false);
     }
   };
 
@@ -1057,6 +1701,12 @@ export function bindImageLayoutController({
     const pct = Math.round(nextRaw);
     fig.dataset.width = String(pct);
     fig.style.width = `${nextRaw.toFixed(2)}%`;
+    if (hasFreeWrapCoords(fig)) {
+      if (fig.hasAttribute('data-x')) {
+        fig.dataset.x = String(Math.max(0, Math.min(100 - pct, Number(fig.dataset.x) || 0)));
+      }
+      reflowFourSidedWrap(editable);
+    }
     fig.classList.add('is-resizing');
     ensureResizeBadge(fig, pct);
     if (wheelPinchState.timer) clearTimeout(wheelPinchState.timer);
@@ -1145,6 +1795,8 @@ export function bindImageLayoutController({
       } catch (_) {}
     }
     const { contentWidth, aspectRatio, isWrapped, isCentered, startPct, initW } = measureFigureResizeContext(fig);
+    const isFree = hasFreeWrapCoords(fig);
+    const startXPct = isFree ? Math.max(0, Math.min(100 - startPct, Number(fig.dataset.x) || 0)) : null;
     fig.style.cursor = resizeCursorForEdge(edge);
     resizeSession = {
       fig,
@@ -1159,11 +1811,13 @@ export function bindImageLayoutController({
       anchorY: e.clientY,
       started: false,
       startPct,
+      startXPct,
+      isFree,
       lastPct: initW,
       hostWidth: contentWidth,
       aspectRatio,
-      isWrapped,
-      isCentered,
+      isWrapped: isWrapped || isFree,
+      isCentered: !isWrapped && !isFree,
       dir: fig.dataset.wrap === 'right' ? -1 : 1,
     };
   };
@@ -1378,6 +2032,14 @@ export function bindImageLayoutController({
       resizeSession.lastPct = pct;
       resizeSession.fig.dataset.width = String(pct);
       resizeSession.fig.style.width = `${rawPct.toFixed(2)}%`;
+      if (resizeSession.isFree && resizeSession.startXPct !== null) {
+        const rightAnchor = resizeSession.startXPct + resizeSession.startPct;
+        const nextX = resizeSession.edge.includes('w')
+          ? Math.max(0, Math.min(100 - rawPct, rightAnchor - rawPct))
+          : Math.max(0, Math.min(100 - rawPct, resizeSession.startXPct));
+        resizeSession.fig.dataset.x = String(Number(nextX.toFixed(1)));
+        reflowFourSidedWrap(editable);
+      }
       if (resizeSession.badge) resizeSession.badge.textContent = `${pct}%`;
       return;
     }
@@ -1481,10 +2143,16 @@ export function bindImageLayoutController({
         if (Number.isFinite(session.lastPct)) {
           session.fig.dataset.width = String(session.lastPct);
           session.fig.style.width = `${session.lastPct}%`;
+          if (session.isFree && session.fig.hasAttribute('data-x')) {
+            session.fig.dataset.x = String(
+              Math.max(0, Math.min(100 - session.lastPct, Number(Number(session.fig.dataset.x).toFixed(1))))
+            );
+          }
         }
         session.fig.classList.remove('is-resizing');
         session.fig.style.cursor = '';
         session.badge?.remove();
+        if (session.isFree) reflowFourSidedWrap(editable);
         suppressImgClickUntil = Date.now() + 280;
         selectFigure(session.fig);
         onSelectFigure?.(session.fig);
@@ -1504,19 +2172,35 @@ export function bindImageLayoutController({
       const prev = cleanupMoveSession(false);
       if (prev && prev.started && prev.moved) {
         suppressImgClickUntil = Date.now() + 280;
-        const { fig, wrapMode, origWidthNum } = prev;
-        const finalPct =
-          (wrapMode === 'left' || wrapMode === 'right') && origWidthNum > 65
-            ? 45
-            : Math.round(origWidthNum);
-        applyFigureWrapMode(fig, wrapMode);
+        const { fig, wrapMode, origWidthNum, placementMode, freeXPct } = prev;
+        const isWrappedDrop = placementMode === 'free' || wrapMode === 'left' || wrapMode === 'right';
+        const finalPct = isWrappedDrop && origWidthNum > 65 ? 45 : Math.round(origWidthNum);
+        if (placementMode === 'free') {
+          const effX = Math.max(0, Math.min(100 - finalPct, Number(freeXPct) || 0));
+          const effY = Math.max(0, Math.round(Number(fig.dataset.y) || 0));
+          const isTopLeftEdge = effY <= 4 && effX <= 0.5;
+          const isTopRightEdge = effY <= 4 && Math.abs(effX - (100 - finalPct)) <= 0.5;
+          if (isTopLeftEdge) {
+            applyFigureWrapMode(fig, 'left', { keepFreeCoords: false });
+          } else if (isTopRightEdge) {
+            applyFigureWrapMode(fig, 'right', { keepFreeCoords: false });
+          } else {
+            applyFigureWrapMode(fig, wrapMode, { keepFreeCoords: true });
+            fig.dataset.x = String(Number(effX.toFixed(1)));
+            fig.dataset.y = String(effY);
+            fig.classList.add('is-free-wrap');
+          }
+        } else {
+          applyFigureWrapMode(fig, wrapMode, { keepFreeCoords: false });
+        }
         fig.dataset.width = String(finalPct);
         fig.style.width = `${finalPct}%`;
-        if (editable.lastElementChild === fig) {
+        if (!hasFreeWrapCoords(fig) && editable.lastElementChild === fig) {
           const p = document.createElement('p');
           p.innerHTML = '<br>';
           fig.after(p);
         }
+        reflowFourSidedWrap(editable);
         selectFigure(fig);
         syncWrapButtons(fig);
         onSelectFigure?.(fig);
@@ -1580,9 +2264,27 @@ export function bindImageLayoutController({
     }
   };
 
+  let editableResizeObserver = null;
+  let lastObservedWidth = 0;
+  if (typeof ResizeObserver === 'function') {
+    editableResizeObserver = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect?.width || editable.clientWidth || 0);
+      if (w > 0 && Math.abs(w - lastObservedWidth) >= 2) {
+        lastObservedWidth = w;
+        if (editable.querySelector('figure.text-image-wrap[data-x], figure.text-image-wrap[data-y]')) {
+          scheduleFourSidedReflow(false);
+        }
+      }
+    });
+    editableResizeObserver.observe(editable);
+  }
+
   document.addEventListener('pointerdown', onDocPointerDown, true);
   editable.addEventListener('pointerdown', onPointerDown);
   editable.addEventListener('input', onEditableInput);
+  editable.addEventListener('compositionstart', onCompositionStart);
+  editable.addEventListener('compositionend', onCompositionEnd);
+  editable.addEventListener('load', onMediaLoadCapture, true);
   editable.addEventListener('keydown', onEditableKeyDown);
   editable.addEventListener('contextmenu', onContextMenu);
   editable.addEventListener('wheel', onWheel, { passive: false });
@@ -1600,6 +2302,7 @@ export function bindImageLayoutController({
     selectFigure,
     clearSelectedFigures,
     syncWrapButtons,
+    refreshWrapLayout: () => reflowFourSidedWrap(editable),
     isInteracting: () =>
       Boolean(
         (moveSession && moveSession.started) ||
@@ -1609,6 +2312,12 @@ export function bindImageLayoutController({
       ),
     shouldSuppressImageClick: () => Date.now() < suppressImgClickUntil,
     destroy() {
+      if (reflowRaf) {
+        cancelAnimationFrame(reflowRaf);
+        reflowRaf = 0;
+      }
+      editableResizeObserver?.disconnect();
+      editableResizeObserver = null;
       pendingSelectSession = null;
       cancelRightLongPress();
       cancelTouchLongPress();
@@ -1620,6 +2329,9 @@ export function bindImageLayoutController({
       document.removeEventListener('pointerdown', onDocPointerDown, true);
       editable.removeEventListener('pointerdown', onPointerDown);
       editable.removeEventListener('input', onEditableInput);
+      editable.removeEventListener('compositionstart', onCompositionStart);
+      editable.removeEventListener('compositionend', onCompositionEnd);
+      editable.removeEventListener('load', onMediaLoadCapture, true);
       editable.removeEventListener('keydown', onEditableKeyDown);
       editable.removeEventListener('contextmenu', onContextMenu);
       editable.removeEventListener('wheel', onWheel);
@@ -1635,7 +2347,6 @@ export function bindImageLayoutController({
     },
   };
 }
-
 export function bindMediaAndTableController({
   wrap,
   scrollArea,
@@ -1868,6 +2579,7 @@ export function bindMediaAndTableController({
     selectFigure: imageLayoutCtrl.selectFigure,
     clearSelectedFigures: imageLayoutCtrl.clearSelectedFigures,
     syncWrapButtons: imageLayoutCtrl.syncWrapButtons,
+    refreshWrapLayout: imageLayoutCtrl.refreshWrapLayout,
     isInteracting: imageLayoutCtrl.isInteracting,
     shouldSuppressImageClick: imageLayoutCtrl.shouldSuppressImageClick,
     destroy() {
