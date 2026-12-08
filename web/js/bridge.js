@@ -1207,15 +1207,13 @@ export const api = {
   removeNoteLock: (noteId, passcode = '', useBiometrics = false) =>
     callPy('remove_note_lock', noteId, passcode, useBiometrics),
 
-  /* ---------- v4.3 离线声纹降噪、版面识表公式、自然朗读、搜图推荐、涂鸦规整与内嵌视频 ---------- */
+  /* ---------- v4.3 离线声纹降噪、版面识表公式、搜图推荐、涂鸦规整与内嵌视频 ---------- */
   denoise_voice_asset: (assetId) => callPy('denoise_voice_asset', assetId),
   denoiseVoiceAsset: (assetId) => callPy('denoise_voice_asset', assetId),
   ocr_recognize_structured: (assetId = '', dataUrl = '') =>
     callPy('ocr_recognize_structured', assetId, dataUrl),
   ocrRecognizeStructured: (assetId = '', dataUrl = '') =>
     callPy('ocr_recognize_structured', assetId, dataUrl),
-  tts_speak_text: (text, speed = 1.0, sid = 18) => callPy('tts_speak_text', text, speed, sid),
-  ttsSpeakText: (text, speed = 1.0, sid = 18) => callPy('tts_speak_text', text, speed, sid),
   get_related_notes: (noteId, limit = 4) => callPy('get_related_notes', noteId, limit),
   getRelatedNotes: (noteId, limit = 4) => callPy('get_related_notes', noteId, limit),
   beautify_sketch_strokes: (strokes = []) => callPy('beautify_sketch_strokes', strokes),
