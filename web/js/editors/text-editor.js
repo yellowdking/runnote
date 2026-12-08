@@ -423,7 +423,7 @@ function sanitizeHtml(html = '') {
       }
       if (tag === 'figure' && (node.classList.contains('text-image-wrap') || node.classList.contains('rn-image-block'))) {
         node.classList.add('text-image-wrap');
-        node.classList.remove('is-selected', 'is-resizing', 'is-moving-source');
+        node.classList.remove('is-selected', 'is-resizing', 'is-moving-source', 'is-live-reflow-slot', 'is-ocr-holding');
         node.setAttribute('contenteditable', 'false');
         const wrapVal = node.getAttribute('data-wrap');
         const rawW = Number(node.getAttribute('data-width'));
@@ -1207,7 +1207,7 @@ export function createEditor(container, note, ctx) {
   }
 
   function showImgActionsFor(fig) {
-    if (!fig) return;
+    if (!fig || imageLayoutCtrl?.isInteracting?.()) return;
     if (hideImgPillTimer) {
       clearTimeout(hideImgPillTimer);
       hideImgPillTimer = null;
@@ -1260,7 +1260,7 @@ export function createEditor(container, note, ctx) {
     const clone = rootEl.cloneNode(true);
     clone
       .querySelectorAll(
-        '.rn-doc-block, .rn-voice-block, .rn-video-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge'
+        '.rn-doc-block, .rn-voice-block, .rn-video-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge, .text-img-drag-ghost, .note-drop-wrap-badge'
       )
       .forEach((el) => el.remove());
     return clone.innerText || clone.textContent || '';
@@ -2327,6 +2327,7 @@ export function createEditor(container, note, ctx) {
 
   const imageLayoutCtrl = bindImageLayoutController({
     editable,
+    scrollArea,
     imgActionsPill,
     getHoveredFigure: () => hoveredFigure,
     clearHoveredFigure: () => {
