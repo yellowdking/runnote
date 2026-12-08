@@ -15,7 +15,7 @@ from ..mac_window import apply_macos_window_theme, call_on_main_thread, clamp_ma
 from ..templates import get_template_list
 from ..vault import VaultLockedError
 from ..vault_codec import extract_search_and_excerpt, html_to_markdown
-from ..win_dwm import apply_window_theme, get_webview_hwnd
+from ..win_dwm import apply_window_theme, call_on_winforms_ui, get_webview_hwnd
 from .diag import _err, diag_logger
 from .note_lock_api import build_locked_note_payload
 
@@ -439,9 +439,13 @@ class NotesApiMixin:
         if sys.platform == "darwin":
             apply_macos_window_theme(self._window, self._current_theme)
             return
-        hwnd = get_webview_hwnd(self._window)
-        if hwnd:
-            apply_window_theme(hwnd, self._current_theme)
+
+        def _apply_win() -> None:
+            hwnd = get_webview_hwnd(self._window)
+            if hwnd:
+                apply_window_theme(hwnd, self._current_theme)
+
+        call_on_winforms_ui(self._window, _apply_win)
 
     def set_window_theme(self, theme: str = "light") -> dict[str, Any]:
         def _run():
