@@ -1,4 +1,4 @@
-"""Built-in offline AI engine: WinRT/Vision OCR, SenseVoice ASR, Diarization/Denoise/TTS & NLLB MT (`runnote/domains/offline_ai.py`)."""
+"""Built-in offline AI engine: WinRT/Vision OCR, SenseVoice ASR, Diarization/Denoise & NLLB MT (`runnote/domains/offline_ai.py`)."""
 
 from __future__ import annotations
 
@@ -14,13 +14,11 @@ SILERO_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-mo
 PYANNOTE_SEG_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
 SPEAKER_EMBED_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 GTCRN_DENOISER_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
-KOKORO_TTS_ARCHIVE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
 NLLB_BASE_URL = "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/main"
 NLLB_FILES: tuple[str, ...] = ("config.json", "model.bin", "shared_vocabulary.txt", "tokenizer.json")
 ASR_FILES: tuple[str, ...] = ("model.int8.onnx", "tokens.txt", "silero_vad.int8.onnx")
 DIARIZATION_FILES: tuple[str, ...] = ("segmentation.int8.onnx", "embedding.onnx")
 DENOISER_FILES: tuple[str, ...] = ("gtcrn_simple.onnx",)
-TTS_FILES: tuple[str, ...] = ("model.int8.onnx", "voices.bin", "tokens.txt", "lexicon-us-en.txt", "lexicon-zh.txt", "phone-zh.fst", "date-zh.fst", "number-zh.fst")
 OCR_FILES: tuple[str, ...] = ("PP-OCRv6_det_medium.onnx", "PP-OCRv6_rec_medium.onnx", "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx", "rapid_orientation.onnx", "layout_cdla.onnx", "slanet-plus.onnx")
 NLLB_LANG_MAP: dict[str, str] = {"zh": "zho_Hans", "en": "eng_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang"}
 _CJK_CHAR_RE = re.compile(r"[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]")
@@ -78,9 +76,6 @@ def diarization_models_ready(models_dir: Path | str | None = None) -> bool:
 def denoiser_models_ready(models_dir: Path | str | None = None) -> bool:
     return _sub_ready(models_dir, "denoiser", DENOISER_FILES)
 
-def tts_models_ready(models_dir: Path | str | None = None) -> bool:
-    return _sub_ready(models_dir, "tts", TTS_FILES)
-
 def ocr_models_ready(models_dir: Path | str | None = None) -> bool:
     return _sub_ready(models_dir, "ocr", OCR_FILES)
 
@@ -106,7 +101,7 @@ def _download_file(url: str, dest: Path, timeout: float = 180.0) -> Path:
     raise RuntimeError(f"下载离线模型失败: {dest.name}") from last_exc
 
 def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
-    """Provision SenseVoice ASR + VAD + Diarization + GTCRN + Kokoro TTS + NLLB-600M + PP-OCRv6 suite."""
+    """Provision SenseVoice ASR + VAD + Diarization + GTCRN + NLLB-600M + PP-OCRv6 suite."""
     from .ocr_orient_order import provision_ocr_models
     from .voice_plus_api import extract_tar_bz2_selected, provision_v430_speech_models
     base_dir = Path(target_dir) if target_dir is not None else resolve_offline_models_dir()
@@ -115,6 +110,7 @@ def ensure_offline_models(target_dir: Path | str | None = None) -> Path:
     except PermissionError:
         base_dir = _user_cache_models_dir()
         base_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(base_dir / "tts", ignore_errors=True)
     asr_dir, nllb_dir = base_dir / "asr", base_dir / "nllb"
     for d in (asr_dir, nllb_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -139,7 +135,7 @@ def unload_offline_models() -> None:
         had = _asr_cache["recognizer"] is not None or _mt_cache["translator"] is not None
         _asr_cache.update({"dir": None, "recognizer": None, "vad_path": None})
         _mt_cache.update({"dir": None, "translator": None, "tokenizer": None})
-    for mod_fn in (("voice_plus_api", "unload_voice_plus_engines"), ("tts_api", "unload_tts_engine"), ("ocr_ppocr", "unload_ppocr_engine")):
+    for mod_fn in (("voice_plus_api", "unload_voice_plus_engines"), ("ocr_ppocr", "unload_ppocr_engine")):
         with contextlib.suppress(Exception):
             getattr(__import__(f"{__package__}.{mod_fn[0]}", fromlist=[mod_fn[1]]), mod_fn[1])()
     if had:

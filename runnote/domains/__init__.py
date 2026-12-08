@@ -48,7 +48,6 @@ from .offline_ai import (
     offline_translate_text,
     offline_voice_ping,
     resolve_offline_models_dir,
-    tts_models_ready,
     unload_offline_engines,
     unload_offline_models,
     warmup_offline_voice_async,
@@ -56,7 +55,6 @@ from .offline_ai import (
 from .ocr_layout_api import OcrLayoutApiMixin, formula_to_latex, is_math_formula_text, reconstruct_table_and_formulas
 from .semantic_vision import SemanticVisionApiMixin, analyze_image_visual_tags
 from .sketch_smart_api import SketchSmartApiMixin, beautify_strokes_list
-from .tts_api import TtsApiMixin, synthesize_tts_wav
 from .video_notes_api import VideoNotesApiMixin, probe_video_duration_and_poster
 from .voice_plus_api import VoicePlusApiMixin, assign_speakers_to_segments, denoise_samples, diarize_samples, encode_pcm16_wav
 from .quick_capture import (
@@ -128,7 +126,6 @@ __all__ = [
     "SyncLanApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
-    "TtsApiMixin",
     "VALID_DIAG_DOMAINS",
     "VALID_SEARCH_SCOPES",
     "VideoNotesApiMixin",
@@ -177,9 +174,7 @@ __all__ = [
     "resolve_offline_models_dir",
     "sanitize_diag_text",
     "slice_long_image_to_a4_pages",
-    "synthesize_tts_wav",
     "tokenize_for_fts",
-    "tts_models_ready",
     "unload_offline_engines",
     "unload_offline_models",
     "verify_note_lock_passcode",

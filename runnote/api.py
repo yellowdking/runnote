@@ -29,7 +29,6 @@ from .domains.sync_lan_api import (
     _normalize_sync_state,
 )
 from .domains.todo_api import TodoApiMixin, TodoReminderScheduler
-from .domains.tts_api import TtsApiMixin
 from .domains.video_notes_api import VideoNotesApiMixin
 from .domains.voice_plus_api import VoicePlusApiMixin
 from .pdf_tools import PdfSessionManager
@@ -52,7 +51,6 @@ __all__ = [
     "SnapshotsApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
-    "TtsApiMixin",
     "VideoNotesApiMixin",
     "VoicePlusApiMixin",
     "_decode_data_url",
@@ -72,7 +70,6 @@ class RunNoteApi(
     AiServicesApiMixin,
     VoicePlusApiMixin,
     OcrLayoutApiMixin,
-    TtsApiMixin,
     SemanticVisionApiMixin,
     SketchSmartApiMixin,
     VideoNotesApiMixin,

@@ -65,13 +65,15 @@ def extract_tar_bz2_selected(
 
 
 def provision_v430_speech_models(base_dir: Path, download_fn: Callable[..., Path]) -> None:
+    import shutil
+
     from .offline_ai import (
-        GTCRN_DENOISER_URL, KOKORO_TTS_ARCHIVE_URL, PYANNOTE_SEG_ARCHIVE_URL,
-        SPEAKER_EMBED_URL, TTS_FILES, tts_models_ready,
+        GTCRN_DENOISER_URL, PYANNOTE_SEG_ARCHIVE_URL, SPEAKER_EMBED_URL,
     )
 
-    diar_dir, den_dir, tts_dir = base_dir / "diarization", base_dir / "denoiser", base_dir / "tts"
-    for d in (diar_dir, den_dir, tts_dir):
+    shutil.rmtree(base_dir / "tts", ignore_errors=True)
+    diar_dir, den_dir = base_dir / "diarization", base_dir / "denoiser"
+    for d in (diar_dir, den_dir):
         d.mkdir(parents=True, exist_ok=True)
     if not (diar_dir / "segmentation.int8.onnx").is_file():
         extract_tar_bz2_selected(download_fn, PYANNOTE_SEG_ARCHIVE_URL, diar_dir, {"model.int8.onnx": "segmentation.int8.onnx"})
@@ -79,8 +81,6 @@ def provision_v430_speech_models(base_dir: Path, download_fn: Callable[..., Path
         download_fn(SPEAKER_EMBED_URL, diar_dir / "embedding.onnx", timeout=240.0)
     if not (den_dir / "gtcrn_simple.onnx").is_file():
         download_fn(GTCRN_DENOISER_URL, den_dir / "gtcrn_simple.onnx", timeout=120.0)
-    if not tts_models_ready(base_dir):
-        extract_tar_bz2_selected(download_fn, KOKORO_TTS_ARCHIVE_URL, tts_dir, {fn: fn for fn in TTS_FILES}, skip_parts={"espeak-ng-data", "dict"})
 
 
 def _decode_wav_stdlib(audio_bytes: bytes) -> list[float]:
