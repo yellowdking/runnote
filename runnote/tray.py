@@ -928,6 +928,23 @@ class RunNoteTray:
 
     def _load_icon(self) -> tuple[int, bool]:
         if self._icon_path and self._icon_path.is_file():
+            cx_sm = cy_sm = 0
+            try:
+                cx_sm = max(16, int(_user32.GetSystemMetrics(49)))
+                cy_sm = max(16, int(_user32.GetSystemMetrics(50)))
+            except Exception:
+                cx_sm = cy_sm = 0
+            if cx_sm > 0 and cy_sm > 0:
+                hicon = _user32.LoadImageW(
+                    None,
+                    str(self._icon_path),
+                    IMAGE_ICON,
+                    cx_sm,
+                    cy_sm,
+                    LR_LOADFROMFILE,
+                )
+                if hicon:
+                    return int(hicon), True
             hicon = _user32.LoadImageW(
                 None,
                 str(self._icon_path),
