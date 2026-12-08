@@ -168,6 +168,44 @@ export function bindEyeToggles(scopeEl) {
 /* ==========================================================================
    弹窗：+新建、导出、Ctrl+K 搜索、图示嵌入选择器、设置与备份、速记、中继配置
    ========================================================================== */
+export const TYPE_FILTER_LABELS = {
+  all: '类型',
+  text: '图文',
+  sketch: '涂鸦',
+  mindmap: '导图',
+  topology: '拓扑',
+  voice: '语音',
+};
+
+export function openTypeFilterPopover(anchorEl, onPicked) {
+  const opts = [
+    { type: 'all', label: '全部', icon: icons.ui('folder', 15) },
+    { type: 'text', label: '图文', icon: icons.ui('text', 15) },
+    { type: 'sketch', label: '涂鸦', icon: icons.ui('sketch', 15) },
+    { type: 'mindmap', label: '导图', icon: icons.ui('mindmap', 15) },
+    { type: 'topology', label: '拓扑', icon: icons.ui('topology', 15) },
+    { type: 'voice', label: '语音', icon: VOICE_ICON_SVG },
+  ];
+  openPopoverNear(
+    anchorEl,
+    opts
+      .map(
+        (o) =>
+          `<button class="menu-item${state.filterType === o.type ? ' active' : ''}" data-pick-type="${o.type}" type="button">${o.icon}<span>${o.label}</span></button>`
+      )
+      .join(''),
+    (pop) => {
+      pop.querySelectorAll('[data-pick-type]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextType = btn.dataset.pickType || 'all';
+          closePopovers();
+          onPicked?.(nextType);
+        });
+      });
+    }
+  );
+}
+
 export function openNewNotePopover() {
   const tplItems = state.templates.length
     ? `<div class="popover-section-label">模板</div>` +
