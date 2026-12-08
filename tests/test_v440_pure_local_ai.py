@@ -77,8 +77,8 @@ class TestV440PureLocalAi(unittest.TestCase):
         offline_ai.unload_offline_models()
 
     def test_01_zero_remote_ocr_or_voice_endpoints_in_runnote_and_web(self) -> None:
-        self.assertEqual(runnote.__version__, "4.8.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.8.0")
+        self.assertEqual(runnote.__version__, "4.9.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.0")
 
         forbidden_tokens = (
             ".".join(("43", "155", "231", "14")),
