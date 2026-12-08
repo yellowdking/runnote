@@ -2770,6 +2770,10 @@ body.is-dragging-text-img * {
    v3.1.0 图文笔记：图片自由缩放、拖拽排位、文字环绕、全屏缩放预览、交互表格与演示标注
    ========================================================================== */
 
+.text-content {
+  position: relative;
+}
+
 .text-content::after {
   content: '';
   display: table;
@@ -2844,6 +2848,25 @@ body.is-dragging-text-img * {
   float: right;
   clear: right;
   margin: 4px 0 12px 18px;
+}
+
+.text-content figure.text-image-wrap.is-free-wrap {
+  position: absolute;
+  float: none !important;
+  clear: none !important;
+  margin: 0 !important;
+  z-index: 4;
+}
+
+.text-content .rn-wrap-strut {
+  display: inline-block;
+  height: 0;
+  line-height: 0;
+  font-size: 0;
+  overflow: hidden;
+  vertical-align: baseline;
+  pointer-events: none;
+  user-select: none;
 }
 
 .text-content figure.text-image-wrap.is-resizing {
