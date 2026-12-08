@@ -780,16 +780,11 @@ export function createEditor(container, note, ctx) {
   `;
   wrap.appendChild(selPill);
 
-  // 图片悬停悬浮操作胶囊 (环绕 / 放大 / 区域矫正 / 识图 / 删除)
+  // 图片悬停/选中操作胶囊 (预览 / 识表 / 识图 / 删除)
   const imgActionsPill = document.createElement('div');
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
     <button type="button" class="text-tool-btn" data-img-act="preview"><span>预览</span></button>
-    <button type="button" class="text-tool-btn" data-img-wrap="around">四周环绕</button>
-    <button type="button" class="text-tool-btn" data-img-wrap="none">上下包裹</button>
-    <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
-    <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
-    <button type="button" class="text-tool-btn" data-img-act="crop"><span>区域矫正</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr-table"><span>识表</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
     <button type="button" class="text-tool-btn danger-text" data-img-act="delete"><span>删除</span></button>
@@ -1251,12 +1246,9 @@ export function createEditor(container, note, ctx) {
       hideImgPillTimer = null;
     }
     hoveredFigure = fig;
-    const isGif = isGifFigure(fig);
-    imgActionsPill.querySelector('[data-img-act="crop"]')?.classList.toggle('hidden', isGif);
-    imageLayoutCtrl?.syncWrapButtons?.(fig);
     const rect = fig.getBoundingClientRect();
     imgActionsPill.classList.remove('hidden');
-    const pw = imgActionsPill.offsetWidth || 260;
+    const pw = imgActionsPill.offsetWidth || 188;
     const left = Math.max(12, Math.min(window.innerWidth - pw - 12, rect.right - pw - 10));
     const top = Math.max(54, rect.top + 10);
     imgActionsPill.style.left = `${left}px`;
