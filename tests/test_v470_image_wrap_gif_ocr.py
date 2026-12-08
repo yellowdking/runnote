@@ -128,7 +128,7 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
         self.assertIn('data-img-wrap="right">右环绕</button>', te_js)
 
         # 3. Windows Inno Setup .iss generation & release.yml dual Windows assets contract
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             fake_build = td_path / "build"
             fake_dist = td_path / "dist"
@@ -309,8 +309,8 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
             self.assertEqual(fb_res["text"], "润记（离线版），100%，立即完成。")
 
     def test_04_v470_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.0")
+        self.assertEqual(runnote.__version__, "4.9.1")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.1")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
