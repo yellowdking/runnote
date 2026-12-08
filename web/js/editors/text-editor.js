@@ -1228,6 +1228,11 @@ export function createEditor(container, note, ctx) {
   function scheduleHideImgActions() {
     if (hideImgPillTimer) clearTimeout(hideImgPillTimer);
     hideImgPillTimer = setTimeout(() => {
+      const selectedFig = editable.querySelector('figure.text-image-wrap.is-selected');
+      if (selectedFig) {
+        hoveredFigure = selectedFig;
+        return;
+      }
       imgActionsPill.classList.add('hidden');
       hoveredFigure = null;
     }, 180);
@@ -1242,15 +1247,16 @@ export function createEditor(container, note, ctx) {
   imgActionsPill.addEventListener('mouseleave', scheduleHideImgActions);
   imgActionsPill.addEventListener('click', (e) => {
     const act = e.target.closest('[data-img-act]')?.dataset.imgAct;
-    if (!act || !hoveredFigure) return;
+    const targetFig = hoveredFigure || editable.querySelector('figure.text-image-wrap.is-selected');
+    if (!act || !targetFig) return;
     if (act === 'preview' || act === 'zoom') {
-      openLightbox(hoveredFigure.querySelector('img')?.getAttribute('src'));
+      openLightbox(targetFig.querySelector('img')?.getAttribute('src'));
     } else if (act === 'crop') {
-      runCropOnFigure(hoveredFigure);
+      runCropOnFigure(targetFig);
     } else if (act === 'ocr-table') {
-      runStructuredTableOcrOnFigure(hoveredFigure);
+      runStructuredTableOcrOnFigure(targetFig);
     } else if (act === 'ocr') {
-      runOcrOnFigure(hoveredFigure);
+      runOcrOnFigure(targetFig);
     }
   });
 
@@ -2334,6 +2340,16 @@ export function createEditor(container, note, ctx) {
       hoveredFigure = null;
     },
     onSelectFigure: (fig) => showImgActionsFor(fig),
+    onPreviewFigure: (fig) => {
+      const src = fig?.querySelector('img')?.getAttribute('src');
+      if (src) {
+        openLightbox(src);
+      } else {
+        resolveFigureDataUrl(fig).then((resolved) => {
+          if (resolved && !destroyed) openLightbox(resolved);
+        });
+      }
+    },
     onContextOcrFigure: (fig, anchorRect) => runOcrOnFigure(fig, anchorRect),
     emitChange,
   });
@@ -2557,15 +2573,22 @@ export function createEditor(container, note, ctx) {
       return;
     }
     const fig = e.target.closest('.text-image-wrap');
-    if (fig && !imageLayoutCtrl.shouldSuppressImageClick()) {
-      imageLayoutCtrl.selectFigure?.(fig);
-      showImgActionsFor(fig);
+    if (fig) {
+      if (!imageLayoutCtrl.shouldSuppressImageClick()) {
+        imageLayoutCtrl.selectFigure?.(fig);
+        showImgActionsFor(fig);
+      }
+    } else {
+      imageLayoutCtrl.clearSelectedFigures?.(null);
+      imgActionsPill.classList.add('hidden');
+      hoveredFigure = null;
     }
     tableToolsCtrl.updateTableBar();
   };
 
   const onEditableDblClick = (e) => {
-    const img = e.target.closest('.text-image-wrap img');
+    const fig = e.target.closest('.text-image-wrap');
+    const img = fig?.querySelector('img');
     if (img && !imageLayoutCtrl.shouldSuppressImageClick()) {
       openLightbox(img.getAttribute('src'));
     }
@@ -2599,7 +2622,12 @@ export function createEditor(container, note, ctx) {
     }
   };
 
-  const onInput = () => emitChange({ immediateHistory: false });
+  const onInput = () => {
+    imageLayoutCtrl.clearSelectedFigures?.(null);
+    imgActionsPill.classList.add('hidden');
+    hoveredFigure = null;
+    emitChange({ immediateHistory: false });
+  };
   const onSelectionChange = () => {
     captureEditableRange();
     updateSelectionPill();
