@@ -150,7 +150,7 @@ def _make_synthetic_mp4_bytes(duration_ms: int = 2400) -> bytes:
 
             total_samples = int(16000 * (duration_ms / 1000.0))
             t = np.arange(total_samples, dtype=np.float32) / 16000.0
-            pcm = (np.sin(2.0 * math.pi * 440.0 * t) * 0.35).reshape(1, -1)
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 0.35).reshape(1, -1)
             af = av.AudioFrame.from_ndarray(pcm, format="fltp", layout="mono")
             af.sample_rate = 16000
             for pkt in a_stream.encode(af):
