@@ -213,92 +213,271 @@ def _encode_png_rgba(w: int, h: int, rows: bytes) -> bytes:
     )
 
 
-def _make_png_rgba_raw(size: int) -> tuple[int, bytearray]:
-    """Render smooth rounded celadon-jade pebble RGBA scanlines (filter byte + RGBA pixels)."""
-    w = h = size
-    cx = cy = (size - 1) / 2.0
-    radius = size * 0.44
-    corner = size * 0.24
-    rows = bytearray()
+_ICON_MASTER_CACHE: dict[tuple[bool, int], Any] = {}
 
+
+def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 1024):
+    """Render supersampled celadon-jade squircle + rice-paper notebook & stylus RGBA master."""
+    key = (bool(compact), int(master_size))
+    cached = _ICON_MASTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+
+    S = int(master_size)
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    cx = cy = (S - 1) * 0.5
+
+    half = S * (0.456 if compact else 0.432)
+    rad = S * (0.225 if compact else 0.216)
+    ax = np.abs(xx - cx) - (half - rad)
+    ay = np.abs(yy - cy) - (half - rad)
+    dx = np.maximum(ax, 0.0)
+    dy = np.maximum(ay, 0.0)
+    inside = np.minimum(np.maximum(ax, ay), 0.0)
+    p = 2.35
+    sdf_bg = ((dx ** p + dy ** p) ** (1.0 / p)) - rad + inside
+
+    canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    if not compact:
+        sh_dy = S * 0.018
+        ays = np.abs((yy - sh_dy) - cy) - (half - rad)
+        dys = np.maximum(ays, 0.0)
+        ins = np.minimum(np.maximum(ax, ays), 0.0)
+        sdf_sh = ((dx ** p + dys ** p) ** (1.0 / p)) - rad + ins
+        sh_a = (np.clip(1.0 - np.maximum(sdf_sh, 0.0) / (S * 0.032), 0.0, 1.0) ** 2.2) * np.where(
+            sdf_bg > -1.0, 0.20, 0.0
+        )
+        canvas = Image.fromarray(
+            np.dstack(
+                [
+                    np.full((S, S), 12, dtype=np.uint8),
+                    np.full((S, S), 26, dtype=np.uint8),
+                    np.full((S, S), 22, dtype=np.uint8),
+                    (sh_a * 255).astype(np.uint8),
+                ]
+            ),
+            mode="RGBA",
+        )
+
+    aa_w = max(1.0, S / 256.0)
+    bg_alpha = np.clip(0.5 - sdf_bg / aa_w, 0.0, 1.0)
+    t_diag = np.clip(((xx - (cx - half)) + (yy - (cy - half)) * 1.15) / (2.15 * 2.0 * half), 0.0, 1.0)
+    glow_d = np.sqrt(((xx - S * 0.30) / (S * 0.62)) ** 2 + ((yy - S * 0.24) / (S * 0.58)) ** 2)
+    glow = np.clip(1.0 - glow_d, 0.0, 1.0) ** 1.8
+
+    r_bg = 94.0 * (1.0 - t_diag) + 38.0 * t_diag + 22.0 * glow
+    g_bg = 165.0 * (1.0 - t_diag) + 92.0 * t_diag + 24.0 * glow
+    b_bg = 143.0 * (1.0 - t_diag) + 78.0 * t_diag + 19.0 * glow
+
+    inner_gate = np.clip((-sdf_bg - S * 0.004) / (S * 0.008), 0.0, 1.0)
+    rim_band = np.clip(1.0 - np.abs(sdf_bg + S * 0.011) / (S * 0.008), 0.0, 1.0) * inner_gate
+    top_w = np.clip(1.0 - (yy - (cy - half)) / (half * 1.25), 0.0, 1.0)
+    rim = rim_band * top_w * 0.24
+    r_bg = np.clip(r_bg * (1.0 - rim) + 220.0 * rim, 0, 255)
+    g_bg = np.clip(g_bg * (1.0 - rim) + 242.0 * rim, 0, 255)
+    b_bg = np.clip(b_bg * (1.0 - rim) + 234.0 * rim, 0, 255)
+
+    bg_img = Image.fromarray(
+        np.dstack(
+            [
+                r_bg.astype(np.uint8),
+                g_bg.astype(np.uint8),
+                b_bg.astype(np.uint8),
+                (bg_alpha * 255).astype(np.uint8),
+            ]
+        ),
+        mode="RGBA",
+    )
+    canvas = Image.alpha_composite(canvas, bg_img)
+
+    card_x0 = int(S * (0.225 if compact else 0.252))
+    card_y0 = int(S * (0.188 if compact else 0.212))
+    card_x1 = int(S * (0.750 if compact else 0.728))
+    card_y1 = int(S * (0.815 if compact else 0.792))
+    card_r = int(S * 0.084)
+
+    card_sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(card_sh).rounded_rectangle(
+        [card_x0, card_y0 + int(S * 0.020), card_x1, card_y1 + int(S * 0.022)],
+        radius=card_r,
+        fill=(14, 38, 31, 82),
+    )
+    card_sh = card_sh.filter(ImageFilter.GaussianBlur(radius=S * 0.018))
+    sh_arr = np.array(card_sh)
+    sh_arr[..., 3] = (sh_arr[..., 3].astype(np.float32) * bg_alpha).astype(np.uint8)
+    canvas = Image.alpha_composite(canvas, Image.fromarray(sh_arr, mode="RGBA"))
+
+    card_mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(card_mask).rounded_rectangle([card_x0, card_y0, card_x1, card_y1], radius=card_r, fill=255)
+    cm = np.array(card_mask, dtype=np.float32) / 255.0
+    ct = np.clip((yy - card_y0) / max(1.0, (card_y1 - card_y0)), 0.0, 1.0)
+    card_img = Image.fromarray(
+        np.dstack(
+            [
+                (253.0 * (1.0 - ct) + 243.0 * ct).astype(np.uint8),
+                (251.0 * (1.0 - ct) + 240.0 * ct).astype(np.uint8),
+                (247.0 * (1.0 - ct) + 231.0 * ct).astype(np.uint8),
+                (cm * 255).astype(np.uint8),
+            ]
+        ),
+        mode="RGBA",
+    )
+    canvas = Image.alpha_composite(canvas, card_img)
+
+    fg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    dfg = ImageDraw.Draw(fg)
+    bm_x0 = card_x0 + int(S * 0.068)
+    bm_w = int(S * (0.064 if compact else 0.056))
+    bm_y1 = card_y0 + int(S * 0.114)
+    dfg.polygon(
+        [
+            (bm_x0, card_y0),
+            (bm_x0 + bm_w, card_y0),
+            (bm_x0 + bm_w, bm_y1),
+            (bm_x0 + bm_w // 2, bm_y1 - int(S * 0.025)),
+            (bm_x0, bm_y1),
+        ],
+        fill=(75, 139, 120, 238),
+    )
+
+    lx0 = card_x0 + int(S * 0.082)
+    lh = int(S * (0.044 if compact else 0.037))
+    lr = lh // 2
+    cw = card_x1 - card_x0
+    for ry, rw, col in (
+        (0.240, 0.76, (56, 110, 94, 232)),
+        (0.362, 0.69, (72, 134, 116, 204)),
+        (0.484, 0.50, (72, 134, 116, 185)),
+    ):
+        ly = card_y0 + int((card_y1 - card_y0) * ry)
+        dfg.rounded_rectangle([lx0, ly, card_x0 + int(cw * rw), ly + lh], radius=lr, fill=col)
+    canvas = Image.alpha_composite(canvas, fg)
+
+    PW = int(S * 0.58)
+    pen_up = Image.new("RGBA", (PW, PW), (0, 0, 0, 0))
+    dp = ImageDraw.Draw(pen_up)
+    pcx = PW // 2
+    bw = int(S * (0.102 if compact else 0.090))
+    hbw = bw // 2
+    top_y, fer_y, nib_y = int(PW * 0.10), int(PW * 0.64), int(PW * 0.85)
+    dp.rounded_rectangle([pcx - hbw, top_y, pcx + hbw, fer_y + int(S * 0.02)], radius=hbw, fill=(32, 54, 47, 255))
+    dp.rounded_rectangle([pcx - hbw, top_y, pcx + hbw, top_y + int(S * 0.088)], radius=hbw, fill=(218, 156, 98, 255))
+    dp.rectangle([pcx - hbw, top_y + int(S * 0.052), pcx + hbw, top_y + int(S * 0.088)], fill=(200, 138, 82, 255))
+    dp.rounded_rectangle(
+        [pcx - hbw + int(S * 0.014), top_y + int(S * 0.102), pcx - int(S * 0.008), fer_y - int(S * 0.024)],
+        radius=int(S * 0.010),
+        fill=(102, 162, 143, 96),
+    )
+    dp.rectangle([pcx - hbw, fer_y - int(S * 0.026), pcx + hbw, fer_y + int(S * 0.006)], fill=(224, 164, 108, 255))
+    dp.polygon(
+        [
+            (pcx - hbw + int(S * 0.006), fer_y + int(S * 0.006)),
+            (pcx + hbw - int(S * 0.006), fer_y + int(S * 0.006)),
+            (pcx + int(S * 0.014), nib_y - int(S * 0.022)),
+            (pcx - int(S * 0.014), nib_y - int(S * 0.022)),
+        ],
+        fill=(239, 189, 134, 255),
+    )
+    dp.polygon(
+        [
+            (pcx - int(S * 0.015), nib_y - int(S * 0.026)),
+            (pcx + int(S * 0.015), nib_y - int(S * 0.026)),
+            (pcx, nib_y + int(S * 0.006)),
+        ],
+        fill=(32, 54, 47, 255),
+    )
+
+    pen_rot = pen_up.rotate(-38, resample=Image.Resampling.BICUBIC, expand=True)
+    px = int(S * 0.660) - pen_rot.width // 2
+    py = int(S * 0.570) - pen_rot.height // 2
+
+    pen_sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    sh_p = Image.merge(
+        "RGBA",
+        (
+            Image.new("L", pen_rot.size, 12),
+            Image.new("L", pen_rot.size, 28),
+            Image.new("L", pen_rot.size, 24),
+            pen_rot.getchannel("A").point(lambda a: int(a * 0.34)),
+        ),
+    )
+    pen_sh.paste(sh_p, (px + int(S * 0.008), py + int(S * 0.020)), sh_p)
+    pen_sh = pen_sh.filter(ImageFilter.GaussianBlur(radius=S * 0.014))
+    psa = np.array(pen_sh)
+    psa[..., 3] = (psa[..., 3].astype(np.float32) * bg_alpha).astype(np.uint8)
+    canvas = Image.alpha_composite(canvas, Image.fromarray(psa, mode="RGBA"))
+
+    pen_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    pen_layer.paste(pen_rot, (px, py), pen_rot)
+    result = Image.alpha_composite(canvas, pen_layer)
+    _ICON_MASTER_CACHE[key] = result
+    return result
+
+
+def _render_icon_image_at_size(size: int):
+    from PIL import Image
+
+    sz = max(16, int(size))
+    master = _render_runnote_icon_master(compact=(sz <= 32), master_size=512 if sz <= 32 else 1024)
+    if master.size == (sz, sz):
+        return master.copy()
+    return master.resize((sz, sz), Image.Resampling.LANCZOS)
+
+
+def _encode_ico_bmp_dib(img_rgba) -> bytes:
+    """Encode 32-bit BGRA bottom-up BITMAPINFOHEADER + XOR + 1-bit AND mask for Win32 GDI ICO frames."""
+    import numpy as np
+
+    w, h = img_rgba.size
+    arr = np.array(img_rgba.convert("RGBA"), dtype=np.uint8)
+    bgra = arr[::-1, :, [2, 1, 0, 3]].tobytes()
+    row_bytes = ((w + 31) // 32) * 4
+    and_mask = bytearray(row_bytes * h)
+    alpha_bu = arr[::-1, :, 3]
     for y in range(h):
-        rows.append(0)
         for x in range(w):
-            dx = abs(x - cx) - (radius - corner)
-            dy = abs(y - cy) - (radius - corner)
-            outside = ((max(dx, 0.0) ** 2 + max(dy, 0.0) ** 2) ** 0.5) - corner
-            inside = min(max(dx, dy), 0.0)
-            dist = outside + inside
-
-            alpha = max(0.0, min(1.0, 0.5 - dist))
-            if alpha <= 0.0:
-                rows.extend((0, 0, 0, 0))
-                continue
-
-            t = (x + y) / (2.0 * size)
-            r = int(107 * (1 - t) + 59 * t)
-            g = int(179 * (1 - t) + 114 * t)
-            b = int(155 * (1 - t) + 98 * t)
-
-            inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
-            if size * 0.16 <= inner_d <= size * 0.24:
-                mix = 0.88
-                r = int(r * (1 - mix) + 252 * mix)
-                g = int(g * (1 - mix) + 251 * mix)
-                b = int(b * (1 - mix) + 248 * mix)
-
-            rows.extend((r, g, b, int(alpha * 255)))
-    return size, rows
-
-
-def _upscale_scanlines_2x(src_size: int, src_rows: bytearray) -> tuple[int, bytearray]:
-    """Fast 2x pixel upscale from rendered scanlines to avoid slow 1024x1024 Python loops."""
-    dst_size = src_size * 2
-    stride = 1 + src_size * 4
-    out = bytearray()
-    for y in range(src_size):
-        row_off = y * stride + 1
-        doubled_row = bytearray([0])
-        for x in range(src_size):
-            px = src_rows[row_off + x * 4 : row_off + x * 4 + 4]
-            doubled_row.extend(px)
-            doubled_row.extend(px)
-        out.extend(doubled_row)
-        out.extend(doubled_row)
-    return dst_size, out
+            if alpha_bu[y, x] == 0:
+                and_mask[y * row_bytes + (x >> 3)] |= 0x80 >> (x & 7)
+    bih = struct.pack("<IIIHHIIIIII", 40, w, h * 2, 1, 32, 0, len(bgra) + len(and_mask), 0, 0, 0, 0)
+    return bih + bgra + bytes(and_mask)
 
 
 def _make_png_rgba(size: int) -> bytes:
-    """Generate a smooth rounded celadon-jade pebble RGBA PNG icon with zero external deps."""
-    if size <= 256:
-        _, rows = _make_png_rgba_raw(size)
-        return _encode_png_rgba(size, size, bytes(rows))
-    if size == 512:
-        s256, r256 = _make_png_rgba_raw(256)
-        _, r512 = _upscale_scanlines_2x(s256, r256)
-        return _encode_png_rgba(512, 512, bytes(r512))
-    if size == 1024:
-        s256, r256 = _make_png_rgba_raw(256)
-        s512, r512 = _upscale_scanlines_2x(s256, r256)
-        _, r1024 = _upscale_scanlines_2x(s512, r512)
-        return _encode_png_rgba(1024, 1024, bytes(r1024))
-    _, rows = _make_png_rgba_raw(size)
-    return _encode_png_rgba(size, size, bytes(rows))
+    """Generate supersampled RGBA PNG icon bytes at `size x size`."""
+    import io
+
+    im = _render_icon_image_at_size(size)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
-def generate_ico(dest: Path, sizes: tuple[int, ...] = (16, 32, 48, 64, 256)) -> Path:
-    """Generate a crisp multi-resolution Windows `.ico` file (PNG-encoded ICO frames)."""
+def generate_ico(dest: Path, sizes: tuple[int, ...] = (16, 24, 32, 48, 64, 128, 256)) -> Path:
+    """Generate a crisp multi-DPI Windows `.ico` file (32-bit BMP DIB for <256, PNG for 256)."""
+    import io
+
     dest.parent.mkdir(parents=True, exist_ok=True)
-    images = [(sz, _make_png_rgba(sz)) for sz in sizes]
+    images: list[tuple[int, bytes]] = []
+    for sz in sizes:
+        im = _render_icon_image_at_size(sz)
+        if sz >= 256:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", optimize=True)
+            images.append((sz, buf.getvalue()))
+        else:
+            images.append((sz, _encode_ico_bmp_dib(im)))
     header = struct.pack("<HHH", 0, 1, len(images))
     offset = 6 + 16 * len(images)
     entries = bytearray()
     blobs = bytearray()
-    for sz, png_data in images:
+    for sz, frame_data in images:
         dim = 0 if sz >= 256 else sz
-        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_data), offset))
-        blobs.extend(png_data)
-        offset += len(png_data)
+        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(frame_data), offset))
+        blobs.extend(frame_data)
+        offset += len(frame_data)
     dest.write_bytes(header + bytes(entries) + bytes(blobs))
     return dest
 
@@ -875,6 +1054,8 @@ def render_windows_inno_setup_iss(
         "SolidCompression=no",
         "ArchitecturesAllowed=x64",
         "ArchitecturesInstallIn64BitMode=x64",
+        "CloseApplications=yes",
+        "RestartApplications=no",
         "DisableProgramGroupPage=yes",
         "DisableWelcomePage=no",
         "",
@@ -885,11 +1066,11 @@ def render_windows_inno_setup_iss(
         *file_lines,
         "",
         "[Icons]",
-        r'Name: "{autoprograms}\润记"; Filename: "{app}\RunNote.exe"',
-        r'Name: "{autodesktop}\润记"; Filename: "{app}\RunNote.exe"',
+        r'Name: "{autoprograms}\润记"; Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"',
+        r'Name: "{autodesktop}\润记"; Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"',
         "",
         "[Run]",
-        r'Filename: "{app}\RunNote.exe"; Flags: nowait postinstall skipifsilent',
+        r'Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent',
         "",
     ]
     return "\n".join(lines)
@@ -936,6 +1117,42 @@ def build_windows_inno_setup_exe(
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"Inno Setup compilation failed ({proc.returncode}): {detail}")
     return setup_path
+
+
+def write_windows_version_info(dest: Path, version: str) -> Path:
+    """Write PyInstaller VSVersionInfo resource file so RunNote.exe embeds real metadata."""
+    parts = [int(x) if x.isdigit() else 0 for x in (version.strip().lstrip("v").split(".") + ["0", "0", "0", "0"])[:4]]
+    vtup = f"({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})"
+    vstr = f"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}"
+    content = "\n".join(
+        [
+            "VSVersionInfo(",
+            "  ffi=FixedFileInfo(",
+            f"    filevers={vtup},",
+            f"    prodvers={vtup},",
+            "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)",
+            "  ),",
+            "  kids=[",
+            "    StringFileInfo([",
+            "      StringTable('080404B0', [",
+            "        StringStruct('CompanyName', '润记'),",
+            "        StringStruct('FileDescription', '润记'),",
+            f"        StringStruct('FileVersion', '{vstr}'),",
+            "        StringStruct('InternalName', 'RunNote'),",
+            "        StringStruct('OriginalFilename', 'RunNote.exe'),",
+            "        StringStruct('ProductName', '润记'),",
+            f"        StringStruct('ProductVersion', '{version}'),",
+            "      ])",
+            "    ]),",
+            "    VarFileInfo([VarStruct('Translation', [2052, 1200])])",
+            "  ]",
+            ")",
+            "",
+        ]
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    return dest
 
 
 def build() -> int:
@@ -987,8 +1204,11 @@ def build() -> int:
 
     win_collect_flags: list[str] = []
     if sys.platform == "win32":
+        ver_info_path = write_windows_version_info(BUILD_DIR / "file_version_info.txt", read_app_version())
         win_collect_flags.extend(
             [
+                "--version-file",
+                str(ver_info_path),
                 "--collect-submodules",
                 "clr_loader",
                 "--collect-submodules",
