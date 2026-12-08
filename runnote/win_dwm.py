@@ -68,19 +68,86 @@ def apply_window_theme(hwnd: int | None, theme: str = "light") -> bool:
     return any((ok_round, ok_dark, ok_cap, ok_txt))
 
 
+def call_on_winforms_ui(window, fn) -> bool:
+    """Asynchronously dispatch `fn()` onto the WinForms STA UI thread via `BeginInvoke` (non-blocking, GIL-safe)."""
+    if window is None:
+        return False
+    native = getattr(window, "native", None)
+    if native is None:
+        try:
+            fn()
+            return True
+        except Exception:
+            return False
+    try:
+        if getattr(native, "InvokeRequired", False) and hasattr(native, "BeginInvoke"):
+            from System import Action  # type: ignore[import-not-found]
+
+            pending = getattr(native, "_runnote_pending_actions", None)
+            if not isinstance(pending, set):
+                pending = set()
+                setattr(native, "_runnote_pending_actions", pending)
+            holder: list = []
+
+            def _wrapped() -> None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+                finally:
+                    for item in holder:
+                        pending.discard(item)
+
+            delegate = Action(_wrapped)
+            holder.append(delegate)
+            pending.add(delegate)
+            native.BeginInvoke(delegate)
+            return True
+    except Exception:
+        return False
+    try:
+        fn()
+        return True
+    except Exception:
+        return False
+
+
 def get_webview_hwnd(window) -> int | None:
-    """Extract native Windows HWND from a pywebview Window instance."""
+    """Extract native Windows HWND from a pywebview Window instance without cross-thread STA access."""
     if window is None:
         return None
     try:
         native = getattr(window, "native", None)
         if native is None:
             return None
+        cached = getattr(native, "_runnote_hwnd", None)
+        if isinstance(cached, int) and cached > 0:
+            return cached
+        if getattr(native, "InvokeRequired", False):
+            return None
         handle = getattr(native, "Handle", None)
         if handle is None:
             return None
-        if hasattr(handle, "ToInt64"):
-            return int(handle.ToInt64())
-        return int(handle)
+        hwnd = int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle)
+        if hwnd > 0:
+            try:
+                setattr(native, "_runnote_hwnd", hwnd)
+            except Exception:
+                pass
+            return hwnd
+        return None
     except Exception:
         return None
+
+
+def apply_webview_window_theme(window, theme: str = "light") -> None:
+    """Apply Win11 DWM rounded corners & caption theme safely on the WinForms STA UI thread."""
+    if sys.platform != "win32" or window is None:
+        return
+
+    def _apply_on_sta() -> None:
+        hwnd = get_webview_hwnd(window)
+        if hwnd:
+            apply_window_theme(hwnd, theme)
+
+    call_on_winforms_ui(window, _apply_on_sta)
