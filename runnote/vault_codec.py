@@ -6,6 +6,7 @@ import base64
 import binascii
 import copy
 import hashlib
+import contextlib
 import html
 import json
 import os
@@ -340,50 +341,61 @@ def _parse_gfm_delimiter(raw_line: str) -> list[str | None] | None:
         c = part.strip()
         if not re.match(r"^:?-+:?$", c):
             return None
-        left = c.startswith(":")
-        right = c.endswith(":")
-        if left and right:
-            aligns.append("center")
-        elif left:
-            aligns.append("left")
-        elif right:
-            aligns.append("right")
-        else:
-            aligns.append(None)
+        l_col, r_col = c.startswith(":"), c.endswith(":")
+        aligns.append("center" if (l_col and r_col) else ("left" if l_col else ("right" if r_col else None)))
     return aligns
 
 
-def parse_image_alt_meta(raw_alt: str) -> tuple[str, int, str]:
+def parse_image_alt_meta_full(raw_alt: str) -> tuple[str, int, str, float | None, int | None]:
     s = (raw_alt or "").strip()
     if "|" not in s:
-        return (s or "图片"), 100, "none"
+        return (s or "图片"), 100, "none", None, None
     base, meta = s.rsplit("|", 1)
-    w_val: int | None = None
-    wrap_val = "none"
-    matched = False
+    w_val, wrap_val, x_val, y_val, matched = None, "none", None, None, False
     for token in meta.split(","):
         tok = token.strip().lower()
         if tok.startswith("w=") and tok[2:].isdigit():
-            w_val = max(20, min(100, int(tok[2:])))
-            matched = True
-        elif tok.startswith("wrap=") and tok[5:] in ("none", "left", "right"):
-            wrap_val = tok[5:]
-            matched = True
+            w_val, matched = max(20, min(100, int(tok[2:]))), True
+        elif tok.startswith("wrap=") and tok[5:] in ("none", "left", "right", "around"):
+            wv = tok[5:]
+            wrap_val, matched = ("left" if wv == "around" else wv), True
+            if wv == "around" and x_val is None:
+                x_val = 27.5
+        elif tok.startswith("x="):
+            with contextlib.suppress(ValueError):
+                if 0.0 <= (xv := float(tok[2:])) <= 85.0:
+                    x_val, matched = round(xv, 1), True
+        elif tok.startswith("y="):
+            with contextlib.suppress(ValueError):
+                if 0.0 <= (yv := float(tok[2:])) <= 50000.0:
+                    y_val, matched = int(round(yv)), True
     if not matched:
-        return (s or "图片"), 100, "none"
+        return (s or "图片"), 100, "none", None, None
     eff_w = w_val if w_val is not None else (45 if wrap_val in ("left", "right") else 100)
-    return (base.strip() or "图片"), eff_w, wrap_val
+    if wrap_val == "none":
+        x_val, y_val = None, None
+    elif x_val is not None:
+        x_val = min(float(100 - eff_w), x_val)
+    return (base.strip() or "图片"), eff_w, wrap_val, x_val, y_val
 
 
-def format_image_alt_meta(base_alt: str, width: int = 100, wrap: str = "none") -> str:
+def parse_image_alt_meta(raw_alt: str) -> tuple[str, int, str]:
+    alt, w, wr, _x, _y = parse_image_alt_meta_full(raw_alt)
+    return alt, w, wr
+
+
+def format_image_alt_meta(base_alt: str, width: int = 100, wrap: str = "none", x: float | None = None, y: int | None = None) -> str:
     clean_base = (base_alt or "").split("|")[0].replace("]", "").strip() or "图片"
     w = max(20, min(100, int(width or 100)))
-    wr = wrap if wrap in ("left", "right") else "none"
-    parts: list[str] = []
-    if w != 100:
-        parts.append(f"w={w}")
-    if wr != "none":
-        parts.append(f"wrap={wr}")
+    wr = "left" if wrap == "around" else (wrap if wrap in ("left", "right") else "none")
+    parts = ([f"w={w}"] if w != 100 else []) + ([f"wrap={wr}"] if wr != "none" else [])
+    if wr != "none" and (x is not None or (y is not None and int(y) > 0)):
+        eff_x = max(0.0, min(float(100 - w), round(float(x), 1))) if x is not None else (float(100 - w) if wr == "right" else 0.0)
+        eff_y = max(0, int(round(float(y)))) if y is not None else 0
+        if not (eff_y == 0 and ((wr == "left" and eff_x <= 0.5) or (wr == "right" and abs(eff_x - float(100 - w)) <= 0.5))):
+            parts.append(f"x={int(eff_x) if eff_x == int(eff_x) else f'{eff_x:.1f}'}")
+            if eff_y > 0:
+                parts.append(f"y={eff_y}")
     return f"{clean_base}|{','.join(parts)}" if parts else clean_base
 
 
@@ -566,12 +578,20 @@ def markdown_to_html(md_text: str) -> str:
         m_img = re.match(r"^!\[([^\]]*)\]\(asset://([a-fA-F0-9]{64})\)$", stripped)
         if m_img:
             _close_list()
-            base_alt, img_w, img_wrap = parse_image_alt_meta(m_img.group(1))
+            base_alt, img_w, img_wrap, img_x, img_y = parse_image_alt_meta_full(m_img.group(1))
             alt_esc = html.escape(base_alt, quote=True)
             aid = m_img.group(2).lower()
             wrap_attr = f' data-wrap="{img_wrap}"' if img_wrap in ("left", "right") else ""
+            x_attr = ""
+            y_attr = ""
+            if img_wrap in ("left", "right"):
+                if img_x is not None:
+                    x_s = str(int(img_x)) if img_x == int(img_x) else f"{img_x:.1f}"
+                    x_attr = f' data-x="{x_s}"'
+                if img_y is not None and img_y > 0:
+                    y_attr = f' data-y="{img_y}"'
             out.append(
-                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="{img_w}"{wrap_attr}>'
+                f'<figure class="rn-image-block" contenteditable="false" data-asset-id="{aid}" data-width="{img_w}"{wrap_attr}{x_attr}{y_attr}>'
                 f'<img data-asset-id="{aid}" alt="{alt_esc}" /></figure>'
             )
             idx += 1
@@ -691,53 +711,26 @@ def html_to_markdown(html_text: str) -> str:
         s,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    s = re.sub(
-        r'<li[^>]*data-checked=["\']true["\'][^>]*>(.*?)</li>',
-        lambda m: f"\n- [x] {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r'<li[^>]*data-checked=["\']false["\'][^>]*>(.*?)</li>',
-        lambda m: f"\n- [ ] {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r"<li[^>]*>(.*?)</li>",
-        lambda m: f"\n- {_inline_html_to_md(m.group(1))}",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    def _figure_to_md(m: re.Match) -> str:
-        full_fig = m.group(0)
-        aid = m.group(1).lower()
-        m_w = re.search(r'data-width=["\'](\d+)["\']', full_fig, re.IGNORECASE)
-        m_wr = re.search(r'data-wrap=["\'](none|left|right)["\']', full_fig, re.IGNORECASE)
-        m_alt = re.search(r'<img[^>]*\balt=["\']([^"\']*)["\']', full_fig, re.IGNORECASE)
-        _, parsed_w, parsed_wr = parse_image_alt_meta(html.unescape(m_alt.group(1)) if m_alt else "image")
-        w = int(m_w.group(1)) if m_w else parsed_w
-        wr = m_wr.group(1).lower() if m_wr else parsed_wr
-        return f"\n![{format_image_alt_meta('image', w, wr)}](asset://{aid})\n"
+    for pat, rep in (
+        (r'<li[^>]*data-checked=["\']true["\'][^>]*>(.*?)</li>', lambda m: f"\n- [x] {_inline_html_to_md(m.group(1))}"),
+        (r'<li[^>]*data-checked=["\']false["\'][^>]*>(.*?)</li>', lambda m: f"\n- [ ] {_inline_html_to_md(m.group(1))}"),
+        (r"<li[^>]*>(.*?)</li>", lambda m: f"\n- {_inline_html_to_md(m.group(1))}"),
+    ):
+        s = re.sub(pat, rep, s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r'<span[^>]*\brn-wrap-strut\b[^>]*>.*?</span>', "", s, flags=re.IGNORECASE | re.DOTALL)
 
-    s = re.sub(
-        r'<div[^>]*data-voice-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
-        r"\n![语音](voice://\1)\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r'<div[^>]*data-doc-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
-        r"\n![文档](doc://\1)\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    s = re.sub(
-        r'<div[^>]*data-video-id=["\']([A-Za-z0-9_-]{1,96})["\'][^>]*>.*?</div>',
-        r"\n![视频](video://\1)\n",
-        s,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
+    def _figure_to_md(m: re.Match) -> str:
+        ff, aid = m.group(0), m.group(1).lower()
+        m_w = re.search(r'data-width=["\'](\d+)["\']', ff, re.IGNORECASE)
+        m_wr = re.search(r'data-wrap=["\'](none|left|right|around)["\']', ff, re.IGNORECASE)
+        m_x = re.search(r'data-x=["\'](\d+(?:\.\d+)?)["\']', ff, re.IGNORECASE)
+        m_y = re.search(r'data-y=["\'](\d+(?:\.\d+)?)["\']', ff, re.IGNORECASE)
+        m_alt = re.search(r'<img[^>]*\balt=["\']([^"\']*)["\']', ff, re.IGNORECASE)
+        _, pw, pwr, px, py = parse_image_alt_meta_full(html.unescape(m_alt.group(1)) if m_alt else "image")
+        return f"\n![{format_image_alt_meta('image', int(m_w.group(1)) if m_w else pw, m_wr.group(1).lower() if m_wr else pwr, float(m_x.group(1)) if m_x else px, int(round(float(m_y.group(1)))) if m_y else py)}](asset://{aid})\n"
+
+    for kind_attr, label, scheme in (("voice", "语音", "voice"), ("doc", "文档", "doc"), ("video", "视频", "video")):
+        s = re.sub(rf'<div[^>]*data-{kind_attr}-id=["\']([A-Za-z0-9_-]{{1,96}})["\'][^>]*>.*?</div>', rf"\n![{label}]({scheme}://\1)\n", s, flags=re.IGNORECASE | re.DOTALL)
     s = re.sub(
         r'<figure[^>]*data-asset-id=["\']([a-f0-9]{64})["\'][^>]*>.*?</figure>',
         _figure_to_md,
