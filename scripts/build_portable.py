@@ -137,12 +137,13 @@ def _optional_offline_ai_flags() -> list[str]:
 
 
 def ensure_offline_models(target_dir: Path | None = None) -> Path | None:
-    """Provision Paraformer ASR + Silero VAD + NLLB-600M int8 models into `vendor/offline_models`."""
+    """Provision SenseVoice ASR + Silero VAD + Diarization + GTCRN + NLLB-600M + PP-OCRv6 models into `vendor/offline_models`."""
+    dest = target_dir if target_dir is not None else (VENDOR_DIR / "offline_models")
+    shutil.rmtree(dest / "tts", ignore_errors=True)
     if os.environ.get("RUNNOTE_SKIP_OFFLINE_MODELS", "").strip() == "1":
         return None
     from runnote.domains.offline_ai import ensure_offline_models as _provision
 
-    dest = target_dir if target_dir is not None else (VENDOR_DIR / "offline_models")
     print(f"[INFO] Ensuring offline AI models in {dest} ...")
     return _provision(dest)
 
@@ -932,6 +933,7 @@ def _build_macos(
         if res_models.exists():
             shutil.rmtree(res_models, ignore_errors=True)
         shutil.copytree(models_dir, res_models)
+        shutil.rmtree(res_models / "tts", ignore_errors=True)
 
     # Ensure executable permissions on main launcher & bundled helper binaries
     main_bin = app_bundle / "Contents" / "MacOS" / "RunNote"
@@ -1034,7 +1036,7 @@ def render_windows_inno_setup_iss(
     )
     if has_models and models_dir is not None:
         file_lines.append(
-            f'Source: "{models_dir}\\*"; DestDir: "{{app}}\\models"; Excludes: ".*"; '
+            f'Source: "{models_dir}\\*"; DestDir: "{{app}}\\models"; Excludes: ".*,tts,tts\\*"; '
             "Flags: ignoreversion recursesubdirs createallsubdirs"
         )
 
@@ -1336,6 +1338,8 @@ def build() -> int:
             for mfile in sorted(models_dir.rglob("*")):
                 if mfile.is_file() and not mfile.name.startswith("."):
                     rel = mfile.relative_to(models_dir).as_posix()
+                    if rel == "tts" or rel.startswith("tts/"):
+                        continue
                     zf.write(mfile, arcname=f"models/{rel}")
     _replace_with_retry(tmp_zip, zip_path)
 
