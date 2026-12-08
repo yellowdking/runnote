@@ -279,7 +279,7 @@ def _pair_cjk_quotes_in_paragraph(para: str) -> str:
                 chars[i], open_sq, open_sq_pos = "‘", True, i
             else:
                 chars[i], open_sq, open_sq_pos = "’", False, -1
-    return "".join(chars)
+    return re.sub(r"(“[^”\n]*?(?:双引号|单引号|引号))([\u4e00-\u9fff]{1,6})‘([^‘’”\n]*”)", r"\1‘\2’\3", "".join(chars))
 
 
 def _proofread_plain_chunk(chunk: str, *, pair_quotes: bool = True) -> str:
