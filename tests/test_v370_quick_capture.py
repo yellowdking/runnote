@@ -293,8 +293,8 @@ class V370QuickCaptureTests(unittest.TestCase):
         self.assertTrue(qc_win.destroyed)
 
     def test_05_v370_version_line_counts_pure_lf_and_frontend_files(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.0")
+        self.assertEqual(runnote.__version__, "4.9.1")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.1")
         self.assertTrue(issubclass(RunNoteApi, QuickCaptureApiMixin))
 
         qc_py = REPO_ROOT / "runnote" / "domains" / "quick_capture.py"
