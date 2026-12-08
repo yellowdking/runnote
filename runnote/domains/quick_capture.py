@@ -20,7 +20,7 @@ from ..mac_window import apply_macos_window_theme, call_on_main_thread, enable_m
 from ..vault import VaultLockedError
 from ..vault_codec import html_to_markdown, utc_now_iso
 from ..voice_client import default_voice_content, enable_windows_webview2_microphone
-from ..win_dwm import apply_window_theme, get_webview_hwnd
+from ..win_dwm import apply_webview_window_theme, apply_window_theme, call_on_winforms_ui, get_webview_hwnd
 from .diag import _err, diag_logger
 from .relay_gate import RelayGate
 
@@ -116,9 +116,11 @@ def read_system_clipboard() -> dict[str, Any]:
     return {"ok": True, "kind": "empty", "text": "", "dataUrl": ""}
 
 
-def _ui_dispatch(fn: Callable[[], None]) -> None:
+def _ui_dispatch(fn: Callable[[], None], win: Any = None) -> None:
     if sys.platform == "darwin":
         call_on_main_thread(fn)
+    elif sys.platform == "win32" and win is not None:
+        call_on_winforms_ui(win, fn)
     else:
         with contextlib.suppress(Exception):
             fn()
@@ -143,8 +145,7 @@ class QuickCaptureWindowController:
 
     def _apply_native_chrome(self, win: Any, theme: str) -> None:
         if sys.platform == "win32":
-            if hwnd := get_webview_hwnd(win):
-                apply_window_theme(hwnd, theme)
+            apply_webview_window_theme(win, theme)
             enable_windows_webview2_microphone(win)
         elif sys.platform == "darwin":
             apply_macos_window_theme(win, theme)
@@ -187,7 +188,7 @@ class QuickCaptureWindowController:
                 if self._destroying:
                     return True
                 self._visible = False
-            _ui_dispatch(win.hide)
+            _ui_dispatch(win.hide, win)
             return False
 
         def _on_ready():
@@ -225,7 +226,7 @@ class QuickCaptureWindowController:
             if reset:
                 with contextlib.suppress(Exception):
                     win.evaluate_js("window.__qcReset && window.__qcReset()")
-            _ui_dispatch(win.hide)
+            _ui_dispatch(win.hide, win)
         return {"ok": True, "visible": False, "action": "hidden"}
 
     def toggle(self, theme: str = "light") -> dict[str, Any]:
@@ -247,7 +248,7 @@ class QuickCaptureWindowController:
             self._destroying, self._visible = True, False
             win, self._window = self._window, None
         if win is not None:
-            _ui_dispatch(win.destroy)
+            _ui_dispatch(win.destroy, win)
 
 
 class QuickCaptureApiMixin:
