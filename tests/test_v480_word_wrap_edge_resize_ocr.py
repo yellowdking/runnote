@@ -451,8 +451,8 @@ console.log(JSON.stringify(results));
             )
 
     def test_05_v480_version_vendored_hashes_pure_lf_and_macos_arm64_only(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.0")
+        self.assertEqual(runnote.__version__, "4.9.1")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.1")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
