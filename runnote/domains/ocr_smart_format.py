@@ -168,23 +168,20 @@ def make_punct_aware_ctc_postprocess(orig_post: Any) -> Callable[..., Any]:
     chars = getattr(orig_post, "character", None)
     if not chars:
         return orig_post
-    punct_mask = np.zeros(len(chars), dtype=bool)
-    for idx, ch in enumerate(chars):
-        if idx > 0 and ch in _DELICATE_PUNCT_CHARS:
-            punct_mask[idx] = True
+    punct_mask = np.array([idx > 0 and ch in _DELICATE_PUNCT_CHARS for idx, ch in enumerate(chars)], dtype=bool)
+    thin_sq_mask = np.array([idx > 0 and ch in ("'", "‘", "’") for idx, ch in enumerate(chars)], dtype=bool)
     if not bool(np.any(punct_mask)):
         return orig_post
 
     def _wrapped(preds: np.ndarray, return_word_box: bool = False, **kwargs: Any) -> Any:
         if isinstance(preds, np.ndarray) and preds.ndim == 3 and preds.shape[2] == len(punct_mask):
             blank_p = preds[:, :, 0]
-            cb, ct = np.where((blank_p > 0.32) & (blank_p < 0.82))
+            cb, ct = np.where((blank_p > 0.30) & (blank_p < 0.90))
             if cb.size > 0:
                 sub = preds[cb, ct, 1:]
                 top_rel = np.argmax(sub, axis=1)
-                top_c = top_rel + 1
-                top_p = sub[np.arange(cb.size), top_rel]
-                keep = (top_p >= 0.19) & punct_mask[top_c]
+                top_c, top_p, b_vals = top_rel + 1, sub[np.arange(cb.size), top_rel], blank_p[cb, ct]
+                keep = ((top_p >= 0.19) & (b_vals < 0.82) & punct_mask[top_c]) | ((top_p >= 0.12) & (b_vals < 0.90) & thin_sq_mask[top_c])
                 if bool(np.any(keep)):
                     work = preds.copy()
                     t_len = work.shape[1]
@@ -230,17 +227,27 @@ def _pair_cjk_quotes_in_paragraph(para: str) -> str:
     dq_rank = {pos: r for r, pos in enumerate(dq_positions)}
     forced_sq: dict[int, str] = {}
     open_dq_pos = -1
+    open_sq_pos = -1
     conj_set = {"与", "和", "及", "或", "至", "到", "对", "跟", "同", "并", "以及", "或者", "还是"}
 
     for i, ch in enumerate(chars):
         if i in forced_sq:
             chars[i] = forced_sq[i]
+            if forced_sq[i] == "’":
+                open_sq, open_sq_pos = False, -1
             continue
         if ch in ('"', "“", "”"):
             prv, nxt = _prev_non_ws(i), _next_non_ws(i)
             if ch == '"' and (prv == "=" or (dq_total == 1 and prv.isdigit())):
                 continue
             rk = dq_rank.get(i, -1)
+            if (
+                open_dq and open_sq and open_sq_pos > open_dq_pos >= 0 and rk >= 0 and rk + 1 < len(dq_positions)
+                and 1 <= (i - open_sq_pos - 1) <= 16 and ("\u4e00" <= prv <= "\u9fff") and ("\u4e00" <= nxt <= "\u9fff")
+                and not any(c in ("'", "‘", "’") for c in chars[i + 1 : dq_positions[rk + 1]])
+            ):
+                chars[i], open_sq, open_sq_pos = "’", False, -1
+                continue
             if open_dq and open_dq_pos >= 0 and rk >= 0 and rk + 2 < len(dq_positions) and ("\u4e00" <= prv <= "\u9fff") and ("\u4e00" <= nxt <= "\u9fff"):
                 p1, p2 = dq_positions[rk + 1], dq_positions[rk + 2]
                 inner, tail = "".join(chars[i + 1 : p1]), "".join(chars[p1 + 1 : p2])
@@ -269,11 +276,9 @@ def _pair_cjk_quotes_in_paragraph(para: str) -> str:
                 if not touches_cjk:
                     continue
             if not open_sq or (prv in "：:“（《【" and nxt and nxt not in "，。！？；：、）》】”’"):
-                chars[i] = "‘"
-                open_sq = True
+                chars[i], open_sq, open_sq_pos = "‘", True, i
             else:
-                chars[i] = "’"
-                open_sq = False
+                chars[i], open_sq, open_sq_pos = "’", False, -1
     return "".join(chars)
 
 
@@ -372,25 +377,18 @@ def proofread_ocr_line(text: str) -> str:
 
 def _join_soft_wrapped_text(prev_txt: str, curr_txt: str) -> str:
     a, b = prev_txt.rstrip(), curr_txt.lstrip()
-    if not a:
-        return b
-    if not b:
-        return a
+    if not a or not b:
+        return b or a
     if len(a) >= 2 and a[-1] == "-" and a[-2].isascii() and a[-2].isalpha() and b[0].isascii() and b[0].islower():
         return a[:-1] + b
     ca, cb = a[-1], b[0]
     a_cjk = ("\u3000" <= ca <= "\u9fff") or ("\uff00" <= ca <= "\uffef") or ca in "“”‘’—…"
     b_cjk = ("\u3000" <= cb <= "\u9fff") or ("\uff00" <= cb <= "\uffef") or cb in "“”‘’—…"
-    if a_cjk or b_cjk:
-        return a + b
-    return f"{a} {b}"
+    return (a + b) if (a_cjk or b_cjk) else f"{a} {b}"
 
 
 def _has_unclosed_cjk_open(txt: str) -> bool:
-    for op, cl in (("“", "”"), ("‘", "’"), ("（", "）"), ("《", "》"), ("【", "】"), ("「", "」")):
-        if txt.count(op) > txt.count(cl):
-            return True
-    return txt.count('"') % 2 == 1
+    return any(txt.count(op) > txt.count(cl) for op, cl in (("“", "”"), ("‘", "’"), ("（", "）"), ("《", "》"), ("【", "】"), ("「", "」"))) or (txt.count('"') % 2 == 1)
 
 
 def reflow_column_blocks(
