@@ -242,12 +242,16 @@ def _pair_cjk_quotes_in_paragraph(para: str) -> str:
                 continue
             rk = dq_rank.get(i, -1)
             if (
-                open_dq and open_sq and open_sq_pos > open_dq_pos >= 0 and rk >= 0 and rk + 1 < len(dq_positions)
-                and 1 <= (i - open_sq_pos - 1) <= 16 and ("\u4e00" <= prv <= "\u9fff") and ("\u4e00" <= nxt <= "\u9fff")
-                and not any(c in ("'", "‘", "’") for c in chars[i + 1 : dq_positions[rk + 1]])
+                open_dq and open_dq_pos >= 0 and rk >= 0 and rk + 1 < len(dq_positions)
+                and ("\u4e00" <= prv <= "\u9fff") and ("\u4e00" <= nxt <= "\u9fff")
             ):
-                chars[i], open_sq, open_sq_pos = "’", False, -1
-                continue
+                p_nx = dq_positions[rk + 1]
+                if (open_sq and open_sq_pos > open_dq_pos and 1 <= (i - open_sq_pos - 1) <= 16 and not any(c in ("'", "‘", "’") for c in chars[i + 1 : p_nx])) or (
+                    "\n" not in chars[i : p_nx + 1] and _prev_non_ws(p_nx) in "。！？" and not _next_non_ws(p_nx)
+                    and any(k in "".join(chars[open_dq_pos + 1 : i]) for k in ("双引号", "单引号", "引号"))
+                ):
+                    chars[i], open_sq, open_sq_pos = "’", False, -1
+                    continue
             if open_dq and open_dq_pos >= 0 and rk >= 0 and rk + 2 < len(dq_positions) and ("\u4e00" <= prv <= "\u9fff") and ("\u4e00" <= nxt <= "\u9fff"):
                 p1, p2 = dq_positions[rk + 1], dq_positions[rk + 2]
                 inner, tail = "".join(chars[i + 1 : p1]), "".join(chars[p1 + 1 : p2])
@@ -279,7 +283,7 @@ def _pair_cjk_quotes_in_paragraph(para: str) -> str:
                 chars[i], open_sq, open_sq_pos = "‘", True, i
             else:
                 chars[i], open_sq, open_sq_pos = "’", False, -1
-    return re.sub(r"(“[^”\n]*?(?:双引号|单引号|引号))([\u4e00-\u9fff]{1,6})‘([^‘’”\n]*”)", r"\1‘\2’\3", "".join(chars))
+    return re.sub(r"(“[^”\n]*?(?:双引号|单引号|引号))([\u4e00-\u9fff]{1,6})[‘’]([^‘’”\n]*”)", r"\1‘\2’\3", "".join(chars))
 
 
 def _proofread_plain_chunk(chunk: str, *, pair_quotes: bool = True) -> str:
@@ -370,8 +374,7 @@ def proofread_ocr_line(text: str) -> str:
     """Proofread a single OCR box/cell text (pairing quotes only when self-contained in the box)."""
     if not text:
         return ""
-    dq_cnt = sum(1 for c in text if c in ('"', "“", "”"))
-    sq_cnt = sum(1 for c in text if c in ("‘", "’"))
+    dq_cnt, sq_cnt = sum(1 for c in text if c in ('"', "“", "”")), sum(1 for c in text if c in ("‘", "’"))
     return proofread_ocr_text(text, pair_quotes=(dq_cnt % 2 == 0 and sq_cnt % 2 == 0))
 
 
@@ -381,32 +384,21 @@ def _join_soft_wrapped_text(prev_txt: str, curr_txt: str) -> str:
         return b or a
     if len(a) >= 2 and a[-1] == "-" and a[-2].isascii() and a[-2].isalpha() and b[0].isascii() and b[0].islower():
         return a[:-1] + b
-    ca, cb = a[-1], b[0]
-    a_cjk = ("\u3000" <= ca <= "\u9fff") or ("\uff00" <= ca <= "\uffef") or ca in "“”‘’—…"
-    b_cjk = ("\u3000" <= cb <= "\u9fff") or ("\uff00" <= cb <= "\uffef") or cb in "“”‘’—…"
-    return (a + b) if (a_cjk or b_cjk) else f"{a} {b}"
+    is_cjk = lambda c: ("\u3000" <= c <= "\u9fff") or ("\uff00" <= c <= "\uffef") or c in "“”‘’—…"
+    return (a + b) if (is_cjk(a[-1]) or is_cjk(b[0])) else f"{a} {b}"
 
 
 def _has_unclosed_cjk_open(txt: str) -> bool:
     return any(txt.count(op) > txt.count(cl) for op, cl in (("“", "”"), ("‘", "’"), ("（", "）"), ("《", "》"), ("【", "】"), ("「", "」"))) or (txt.count('"') % 2 == 1)
 
 
-def reflow_column_blocks(
-    rows: Sequence[Sequence[LineResult]], *, join_row_fn: Callable[[Sequence[LineResult]], str], span_fn: Callable[[LineResult], tuple[float, float, float, float, float]],
-) -> list[tuple[str, str, float, int]]:
+def reflow_column_blocks(rows: Sequence[Sequence[LineResult]], *, join_row_fn: Callable[[Sequence[LineResult]], str], span_fn: Callable[[LineResult], tuple[float, float, float, float, float]]) -> list[tuple[str, str, float, int]]:
     """Reflow visual rows within a single reading-order column into semantic blocks `(kind, text, y_top, lines_merged)`."""
     row_infos: list[dict[str, Any]] = []
     for row in rows:
-        raw = join_row_fn(row).strip()
-        if not raw:
-            continue
-        sps = [span_fn(seg) for seg in row]
-        row_infos.append({
-            "text": raw, "xl": min(s[0] for s in sps), "xr": max(s[1] for s in sps),
-            "yt": min(s[2] for s in sps), "yb": max(s[3] for s in sps),
-            "h": max(1.0, float(np.median([s[4] for s in sps]))), "wide_gap": "  " in raw,
-        })
-
+        if raw := join_row_fn(row).strip():
+            sps = [span_fn(seg) for seg in row]
+            row_infos.append({"text": raw, "xl": min(s[0] for s in sps), "xr": max(s[1] for s in sps), "yt": min(s[2] for s in sps), "yb": max(s[3] for s in sps), "h": max(1.0, float(np.median([s[4] for s in sps]))), "wide_gap": "  " in raw})
     if not row_infos:
         return []
     if len(row_infos) == 1:
