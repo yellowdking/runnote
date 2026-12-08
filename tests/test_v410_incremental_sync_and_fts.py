@@ -532,8 +532,8 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         self.assertTrue(after_names - before_names, "Expected unlock_vault to auto-create fresh snapshot after >=24h")
 
     def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.1")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.1")
+        self.assertEqual(runnote.__version__, "4.9.2")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.2")
         self.assertTrue(issubclass(RunNoteApi, SnapshotsApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched

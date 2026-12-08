@@ -666,8 +666,8 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.1")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.1")
+        self.assertEqual(runnote.__version__, "4.9.2")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.2")
         self.assertTrue(
             issubclass(
                 RunNoteApi,
