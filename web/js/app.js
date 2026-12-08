@@ -13,6 +13,7 @@ export async function exportActiveNoteAs(kind = 'pdf') {
     : await api.exportNotePdf(state.activeNote.id, snap);
 }
 import {
+  TYPE_FILTER_LABELS,
   bindModalsContext,
   openEmbedPickerModal,
   openExportPopover,
@@ -20,6 +21,7 @@ import {
   openQuickCaptureModal,
   openSearchModal,
   openSettingsModal,
+  openTypeFilterPopover,
   renderInitRetryScreen,
   renderUnlockScreen,
 } from './modals.js';
@@ -149,7 +151,6 @@ const els = {
   iconSearchSlot: $('icon-search-slot'),
   btnQuickCapture: $('btn-quick-capture'),
   btnNewNote: $('btn-new-note'),
-  typeFilterBar: $('type-filter-bar'),
   navSection: $('nav-section'),
   noteList: $('note-list'),
   btnVaultStatus: $('btn-vault-status'),
@@ -364,11 +365,19 @@ function renderNavSection() {
     state.todoPendingCount > 0
       ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>`
       : '';
+  const isTypeFiltered = state.filterType !== 'all';
+  const typeChipIcon = !isTypeFiltered
+    ? ''
+    : state.filterType === 'voice'
+      ? VOICE_ICON_SVG
+      : icons.modeIcon(state.filterType, 12);
+  const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
   const chips = [
     `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
     `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
     `<button class="nav-chip${state.todoBoardOpen ? ' active' : ''}" data-action="open-todos">${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}</button>`,
     `<button class="nav-chip${state.graphViewOpen ? ' active' : ''}" data-action="open-graph">${icons.ui('topology', 12)}<span>图谱</span></button>`,
+    `<button class="nav-chip${isTypeFiltered ? ' active' : ''}" data-action="pick-type" title="按类型筛选">${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span></button>`,
     ...notebooks.map(
       (nb) =>
         `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
@@ -1229,9 +1238,6 @@ async function createFromTemplate(templateId) {
 }
 
 function syncFilterPills() {
-  els.typeFilterBar.querySelectorAll('.filter-pill').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.type === state.filterType);
-  });
   renderNavSection();
 }
 
@@ -1452,19 +1458,24 @@ function initStaticUI() {
     scheduleSave();
   });
 
-  // 类型过滤
-  els.typeFilterBar.addEventListener('click', (e) => {
-    const btn = e.target.closest('.filter-pill');
-    if (!btn) return;
-    state.filterType = btn.dataset.type;
-    syncFilterPills();
-    refreshNoteList();
-  });
-
-  // 笔记本/视图导航
+  // 笔记本/视图/类型导航
   els.navSection.addEventListener('click', (e) => {
     const chip = e.target.closest('.nav-chip');
     if (!chip) return;
+    if (chip.dataset.action === 'pick-type') {
+      e.stopPropagation();
+      openTypeFilterPopover(chip, (nextType) => {
+        if (state.todoBoardOpen || state.graphViewOpen) {
+          unmountTodoBoard();
+          unmountGraphView();
+          renderEmptyStage();
+        }
+        state.filterType = nextType;
+        renderNavSection();
+        refreshNoteList();
+      });
+      return;
+    }
     if (chip.dataset.action === 'add-notebook') {
       openNewNotebookModal();
       return;
@@ -1481,6 +1492,9 @@ function initStaticUI() {
       unmountTodoBoard();
       unmountGraphView();
       renderEmptyStage();
+    }
+    if (chip.dataset.view === 'all' && state.filterView === 'all' && state.filterType !== 'all') {
+      state.filterType = 'all';
     }
     state.filterView = chip.dataset.view;
     state.filterNotebookId = chip.dataset.nb || null;
