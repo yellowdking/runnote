@@ -168,6 +168,7 @@ def warmup_offline_voice_async(models_dir: Path | str | None = None, *, force: b
         if _warmup_thread is not None and _warmup_thread.is_alive():
             return True
         def _load_worker(d: Path) -> None:
+            if models_dir is None and not force: time.sleep(2.0)
             if has_voice:
                 for loader in (_get_asr_engine, _get_mt_engine):
                     with contextlib.suppress(Exception):
