@@ -2324,9 +2324,17 @@ body.is-dragging-note .editor-stage .rn-mm-popover,
 body.is-dragging-note .editor-stage .rn-nodemount-companion,
 body.is-dragging-note .editor-stage .text-selection-pill,
 body.is-dragging-note .editor-stage .text-image-actions,
-body.is-dragging-note .ocr-result-card {
+body.is-dragging-note .ocr-result-card,
+body.is-dragging-text-img .editor-stage .text-selection-pill,
+body.is-dragging-text-img .editor-stage .text-image-actions {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+body.is-dragging-text-img,
+body.is-dragging-text-img * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 .note-drop-line {
@@ -2773,12 +2781,18 @@ body.is-dragging-note .ocr-result-card {
   position: relative;
   box-sizing: border-box;
   width: 100%;
-  margin: 12px 0;
+  margin: 12px auto;
   max-width: 100%;
+  cursor: grab;
   touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
   transition: box-shadow 120ms var(--ease-run), border-color 120ms var(--ease-run);
+}
+
+.text-content figure.text-image-wrap:not([data-wrap]) {
+  margin: 12px auto;
+  clear: both;
 }
 
 .text-content figure.text-image-wrap img {
@@ -2787,10 +2801,30 @@ body.is-dragging-note .ocr-result-card {
   height: auto;
   max-height: none;
   object-fit: initial;
-  cursor: ew-resize;
+  cursor: inherit;
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
+}
+
+.text-content figure.text-image-wrap[data-hover-edge="e"],
+.text-content figure.text-image-wrap[data-hover-edge="w"] {
+  cursor: ew-resize;
+}
+
+.text-content figure.text-image-wrap[data-hover-edge="n"],
+.text-content figure.text-image-wrap[data-hover-edge="s"] {
+  cursor: ns-resize;
+}
+
+.text-content figure.text-image-wrap[data-hover-edge="nw"],
+.text-content figure.text-image-wrap[data-hover-edge="se"] {
+  cursor: nwse-resize;
+}
+
+.text-content figure.text-image-wrap[data-hover-edge="ne"],
+.text-content figure.text-image-wrap[data-hover-edge="sw"] {
+  cursor: nesw-resize;
 }
 
 .text-content figure.text-image-wrap[data-wrap="left"] {
@@ -2808,65 +2842,140 @@ body.is-dragging-note .ocr-result-card {
 .text-content figure.text-image-wrap.is-selected {
   border-color: var(--accent);
   box-shadow: 0 0 0 1.5px var(--accent);
+  touch-action: none;
 }
 
 .text-content figure.text-image-wrap.is-resizing {
   box-shadow: 0 0 0 2px var(--accent);
+  touch-action: none;
 }
 
-.text-content figure.text-image-wrap.is-moving-source {
-  opacity: 0.42;
+.text-content figure.text-image-wrap.is-ocr-holding {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft);
 }
 
-.text-img-move-handle {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  height: 24px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-soft);
-  box-shadow: var(--shadow-xs);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 22px;
-  cursor: grab;
-  opacity: 0;
-  user-select: none;
-  transition: opacity 120ms var(--ease-run);
-}
-
-.text-content figure.text-image-wrap:hover .text-img-move-handle,
-.text-content figure.text-image-wrap.is-selected .text-img-move-handle {
-  opacity: 0.94;
-}
-
-.text-img-move-handle:active {
+.text-content figure.text-image-wrap.is-moving-source,
+.text-content figure.text-image-wrap.is-live-reflow-slot {
+  opacity: 0.28;
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -2px;
+  border-radius: 8px;
   cursor: grabbing;
+  touch-action: none;
+}
+
+.text-content figure.text-image-wrap.is-moving-source .text-img-resize-handle,
+.text-content figure.text-image-wrap.is-live-reflow-slot .text-img-resize-handle {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
+.text-img-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 292;
+  pointer-events: none;
+  border-radius: 10px;
+  opacity: 0.92;
+  will-change: transform, width;
+}
+
+.text-img-drag-ghost img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(18, 24, 21, 0.28), 0 0 0 1.5px var(--accent);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+
+.text-img-drag-ghost .text-img-drag-wrap-badge {
+  position: absolute;
+  top: -6px;
+  left: 50%;
+  transform: translate(-50%, -100%);
 }
 
 .text-img-resize-handle {
   position: absolute;
-  right: 6px;
-  bottom: 6px;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--accent);
-  border: 2px solid var(--bg-surface);
+  z-index: 3;
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  border: 2px solid var(--accent);
   box-shadow: var(--shadow-xs);
   cursor: nwse-resize;
   touch-action: none;
   opacity: 0;
-  transition: opacity 120ms var(--ease-run), transform 120ms var(--ease-run);
+  transition: opacity 120ms var(--ease-run);
 }
 
-.text-content figure.text-image-wrap[data-wrap="right"] .text-img-resize-handle {
-  right: auto;
-  left: 6px;
+.text-img-resize-handle.is-edge-nw {
+  top: -5px;
+  left: -5px;
+  cursor: nwse-resize;
+}
+
+.text-img-resize-handle.is-edge-ne {
+  top: -5px;
+  right: -5px;
   cursor: nesw-resize;
+}
+
+.text-img-resize-handle.is-edge-sw {
+  bottom: -5px;
+  left: -5px;
+  cursor: nesw-resize;
+}
+
+.text-img-resize-handle.is-edge-se {
+  bottom: -5px;
+  right: -5px;
+  cursor: nwse-resize;
+}
+
+.text-img-resize-handle.is-edge-e,
+.text-img-resize-handle.is-edge-w {
+  top: 50%;
+  width: 6px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  border-width: 1.5px;
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+
+.text-img-resize-handle.is-edge-e {
+  right: -3px;
+}
+
+.text-img-resize-handle.is-edge-w {
+  left: -3px;
+}
+
+.text-img-resize-handle.is-edge-n,
+.text-img-resize-handle.is-edge-s {
+  left: 50%;
+  width: 18px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  border-width: 1.5px;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.text-img-resize-handle.is-edge-n {
+  top: -3px;
+}
+
+.text-img-resize-handle.is-edge-s {
+  bottom: -3px;
 }
 
 .text-content figure.text-image-wrap:hover .text-img-resize-handle,
