@@ -94,13 +94,14 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
 
         # 1. 2D drag auto-wrap helpers & DOM controller contracts
         for src in (img_layout_js, tmt_js):
-            self.assertIn("export function resolveImageDragWrapMode(relXRatio)", src)
+            self.assertIn("export function resolveImageDragWrapMode(relXRatio, prevWrap = null)", src)
             self.assertIn("export function applyFigureWrapMode(fig, nextWrap)", src)
             self.assertIn("export function computePinchImageWidthPct(startPct, scaleRatio, isWrapped = false)", src)
         self.assertIn("WRAP_PREVIEW_LABELS = { left: '左环绕', right: '右环绕', none: '上下包裹' }", img_layout_js)
         self.assertIn("note-drop-wrap-badge", img_layout_js)
         self.assertIn(".note-drop-wrap-badge", app_css)
-        self.assertIn("absDy >= 12 && absDy > absDx * 1.45", img_layout_js)
+        self.assertIn("text-img-drag-ghost", img_layout_js)
+        self.assertIn("is-live-reflow-slot", img_layout_js)
         self.assertIn("targetBlock.before(fig);", img_layout_js)
 
         self.assertEqual(_resolve_image_drag_wrap_mode_ref(0.12), "left")
@@ -118,6 +119,7 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
         # 2. Trackpad & touch two-finger pinch zoom + right-click / touch long-press direct OCR
         self.assertIn("editable.addEventListener('wheel', onWheel, { passive: false });", img_layout_js)
         self.assertIn("editable.addEventListener('contextmenu', onContextMenu);", img_layout_js)
+        self.assertIn("RIGHT_LONG_PRESS_OCR_MS = 420", img_layout_js)
         self.assertIn("TOUCH_LONG_PRESS_OCR_MS = 460", img_layout_js)
         self.assertIn("onContextOcrFigure: (fig, anchorRect) => runOcrOnFigure(fig, anchorRect)", te_js)
         self.assertIn("onRectify: isGif ? null : (curFmt) => runCropOnFigure(fig, curFmt)", te_js)
@@ -307,8 +309,8 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
             self.assertEqual(fb_res["text"], "润记（离线版），100%，立即完成。")
 
     def test_04_v470_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.7.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.7.0")
+        self.assertEqual(runnote.__version__, "4.8.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.8.0")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
