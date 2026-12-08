@@ -80,7 +80,13 @@ def _load_cjk_font(size: int, bold: bool = False) -> Any:
         fdir = Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"
         cands = [str(fdir / n) for n in (("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "segoeui.ttf") if bold else ("msyh.ttc", "simsun.ttc", "segoeui.ttf"))]
     elif sys.platform == "darwin":
-        cands = ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
+        cands = [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ]
     else:
         cands = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
     font = None
