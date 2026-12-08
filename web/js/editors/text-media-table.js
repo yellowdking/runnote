@@ -3,6 +3,8 @@
  */
 
 export const IMAGE_DRAG_DEADZONE_PX = 3;
+export const IMAGE_MOVE_DEADZONE_PX = 10;
+export const TOUCH_MOVE_DEADZONE_PX = 12;
 export const IMAGE_EDGE_RESIZE_BAND_PX = 12;
 export const RIGHT_LONG_PRESS_OCR_MS = 420;
 export const TOUCH_LONG_PRESS_OCR_MS = 460;
@@ -458,10 +460,12 @@ export function bindImageLayoutController({
   getHoveredFigure,
   clearHoveredFigure,
   onSelectFigure,
+  onPreviewFigure,
   onContextOcrFigure,
   emitChange,
 }) {
   let suppressImgClickUntil = 0;
+  let pendingSelectSession = null;
   let resizeSession = null;
   let moveSession = null;
   let wheelPinchState = null;
@@ -479,10 +483,48 @@ export function bindImageLayoutController({
     if (fig === lastHoverCursorFig) lastHoverCursorFig = null;
   };
 
+  const updateHoverCursorForFigure = (hoverFig, clientX, clientY, hoverRh = null) => {
+    if (!hoverFig || !editable.contains(hoverFig)) return;
+    if (lastHoverCursorFig && lastHoverCursorFig !== hoverFig) {
+      clearHoverEdgeCursor(lastHoverCursorFig);
+    }
+    if (!hoverFig.classList.contains('is-selected')) {
+      delete hoverFig.dataset.hoverEdge;
+      hoverFig.style.cursor = 'pointer';
+      lastHoverCursorFig = hoverFig;
+      return;
+    }
+    const edge =
+      hoverRh?.dataset?.edge || detectFigureResizeEdge(hoverFig.getBoundingClientRect(), clientX, clientY);
+    if (edge) {
+      hoverFig.dataset.hoverEdge = edge;
+      hoverFig.style.cursor = resizeCursorForEdge(edge);
+    } else {
+      delete hoverFig.dataset.hoverEdge;
+      hoverFig.style.cursor = 'grab';
+    }
+    lastHoverCursorFig = hoverFig;
+  };
+
   const clearSelectedFigures = (exceptFig = null) => {
     editable.querySelectorAll('figure.text-image-wrap.is-selected').forEach((el) => {
-      if (el !== exceptFig) el.classList.remove('is-selected');
+      if (el !== exceptFig) {
+        el.classList.remove('is-selected');
+        if (el === lastHoverCursorFig) clearHoverEdgeCursor(el);
+        else {
+          delete el.dataset.hoverEdge;
+          el.style.cursor = '';
+        }
+      }
     });
+  };
+
+  const deselectAllFigures = () => {
+    pendingSelectSession = null;
+    clearSelectedFigures(null);
+    clearHoverEdgeCursor(lastHoverCursorFig);
+    imgActionsPill?.classList.add('hidden');
+    clearHoveredFigure?.();
   };
 
   const selectFigure = (fig) => {
@@ -657,7 +699,14 @@ export function bindImageLayoutController({
     return slot;
   };
 
-  const preparePendingMoveSession = (fig, clientX, clientY, pointerId, pointerType = 'mouse') => {
+  const preparePendingMoveSession = (
+    fig,
+    clientX,
+    clientY,
+    pointerId,
+    pointerType = 'mouse',
+    wasAlreadySelected = true
+  ) => {
     cleanupMoveSession(false);
     const { contentWidth } = measureEditableContentBox();
     const { figRect, aspectRatio } = measureFigureResizeContext(fig);
@@ -673,6 +722,7 @@ export function bindImageLayoutController({
       fig,
       pointerId,
       pointerType,
+      wasAlreadySelected,
       started: false,
       moved: false,
       downX: clientX,
@@ -789,6 +839,7 @@ export function bindImageLayoutController({
     const { fig } = moveSession;
     const { contentLeft, contentWidth } = measureEditableContentBox();
 
+    // Blend ghost horizontal center with pointer X using a session-constant sense width for zero feedback oscillation
     const sensedGhostCenterX = clientX + (0.5 - moveSession.grabRatioX) * moveSession.wrapSenseWidth;
     const blendedX = sensedGhostCenterX * 0.65 + clientX * 0.35;
     const relX = Math.max(0, Math.min(1, (blendedX - contentLeft) / contentWidth));
@@ -923,7 +974,7 @@ export function bindImageLayoutController({
   };
 
   imgActionsPill?.addEventListener('click', (e) => {
-    const fig = getHoveredFigure?.();
+    const fig = getHoveredFigure?.() || editable.querySelector('figure.text-image-wrap.is-selected');
     if (!fig) return;
     const wrapBtn = e.target.closest('[data-img-wrap]');
     if (wrapBtn) {
@@ -942,14 +993,39 @@ export function bindImageLayoutController({
   });
 
   const onDocPointerDown = (e) => {
-    if (!e.target.closest?.('figure.text-image-wrap') && !imgActionsPill?.contains(e.target)) {
-      clearSelectedFigures(null);
+    if (!e.target?.closest?.('figure.text-image-wrap') && !imgActionsPill?.contains?.(e.target)) {
+      deselectAllFigures();
+    }
+  };
+
+  const onEditableInput = () => {
+    if (editable.querySelector('figure.text-image-wrap.is-selected')) {
+      deselectAllFigures();
+    }
+  };
+
+  const onEditableKeyDown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (
+      e.key === 'Control' ||
+      e.key === 'Meta' ||
+      e.key === 'Alt' ||
+      e.key === 'Shift' ||
+      e.key === 'CapsLock' ||
+      e.key === 'Escape'
+    ) {
+      return;
+    }
+    if (editable.querySelector('figure.text-image-wrap.is-selected')) {
+      deselectAllFigures();
     }
   };
 
   const onContextMenu = (e) => {
     const fig = e.target.closest('figure.text-image-wrap');
     if (!fig || !editable.contains(fig)) return;
+    // Prevent browser context menu; OCR triggers only after holding right-click >= RIGHT_LONG_PRESS_OCR_MS
     e.preventDefault();
     e.stopPropagation();
   };
@@ -1028,6 +1104,7 @@ export function bindImageLayoutController({
   const startRightClickLongPress = (fig, e) => {
     e.preventDefault();
     e.stopPropagation();
+    pendingSelectSession = null;
     cancelRightLongPress();
     cancelTouchLongPress();
     cancelResizeSession(true);
@@ -1057,6 +1134,7 @@ export function bindImageLayoutController({
   const startEdgeResizeSession = (fig, edge, rh, e) => {
     e.preventDefault();
     if (rh) e.stopPropagation();
+    pendingSelectSession = null;
     cancelTouchLongPress();
     cancelRightLongPress();
     cleanupMoveSession(false);
@@ -1090,11 +1168,34 @@ export function bindImageLayoutController({
     };
   };
 
+  const startTouchLongPressTimer = (fig, sx, sy, pid) => {
+    cancelTouchLongPress();
+    touchLongPress = {
+      pointerId: pid,
+      fig,
+      startX: sx,
+      startY: sy,
+      timer: setTimeout(() => {
+        touchLongPress = null;
+        pendingSelectSession = null;
+        fig.classList.remove('is-ocr-holding');
+        if (moveSession && !moveSession.started) cleanupMoveSession(false);
+        if (resizeSession && !resizeSession.started) cancelResizeSession(false);
+        suppressImgClickUntil = Date.now() + 400;
+        imgActionsPill?.classList.add('hidden');
+        selectFigure(fig);
+        onContextOcrFigure?.(fig, { left: sx, right: sx, top: sy, bottom: sy });
+      }, TOUCH_LONG_PRESS_OCR_MS),
+    };
+  };
+
   const onPointerDown = (e) => {
     const rh = e.target.closest?.('.text-img-resize-handle');
     const fig = (rh || e.target)?.closest?.('figure.text-image-wrap');
     if (!fig || !editable.contains(fig)) return;
+    const isSelected = fig.classList.contains('is-selected');
 
+    // Desktop right-click (or macOS Ctrl + left-click) long-press OCR (works selected or unselected)
     if (e.pointerType !== 'touch' && (e.button === 2 || (e.button === 0 && e.ctrlKey))) {
       startRightClickLongPress(fig, e);
       return;
@@ -1103,6 +1204,7 @@ export function bindImageLayoutController({
     if (e.pointerType === 'touch') {
       activeTouches.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY, fig });
       if (activeTouches.size >= 2) {
+        pendingSelectSession = null;
         cancelTouchLongPress();
         cancelResizeSession(true);
         cleanupMoveSession(true);
@@ -1124,37 +1226,55 @@ export function bindImageLayoutController({
         return;
       }
 
+      const sx = e.clientX;
+      const sy = e.clientY;
+      const pid = e.pointerId;
+
+      // Unselected touch: pass 1-finger swipe through to native .text-editor-scroll pan-y; tap selects; stationary hold triggers OCR
+      if (!isSelected) {
+        cancelResizeSession(false);
+        cleanupMoveSession(false);
+        pendingSelectSession = {
+          fig,
+          pointerId: pid,
+          pointerType: 'touch',
+          downX: sx,
+          downY: sy,
+          exceeded: false,
+        };
+        startTouchLongPressTimer(fig, sx, sy, pid);
+        return;
+      }
+
       if (rh) {
         startEdgeResizeSession(fig, rh.dataset.edge || 'se', rh, e);
         return;
       }
 
-      cancelTouchLongPress();
-      selectFigure(fig);
-      const sx = e.clientX;
-      const sy = e.clientY;
-      const pid = e.pointerId;
-      preparePendingMoveSession(fig, sx, sy, pid, 'touch');
-      touchLongPress = {
-        pointerId: pid,
-        fig,
-        startX: sx,
-        startY: sy,
-        timer: setTimeout(() => {
-          touchLongPress = null;
-          fig.classList.remove('is-ocr-holding');
-          if (moveSession && !moveSession.started) cleanupMoveSession(false);
-          if (resizeSession && !resizeSession.started) cancelResizeSession(false);
-          suppressImgClickUntil = Date.now() + 400;
-          imgActionsPill?.classList.add('hidden');
-          selectFigure(fig);
-          onContextOcrFigure?.(fig, { left: sx, right: sx, top: sy, bottom: sy });
-        }, TOUCH_LONG_PRESS_OCR_MS),
-      };
+      pendingSelectSession = null;
+      preparePendingMoveSession(fig, sx, sy, pid, 'touch', true);
+      startTouchLongPressTimer(fig, sx, sy, pid);
       return;
     }
 
     if (e.button !== 0) return;
+
+    // Unselected mouse left-down: click-to-select candidate only (never starts moveSession or resizeSession)
+    if (!isSelected) {
+      e.preventDefault();
+      cancelRightLongPress();
+      cancelResizeSession(false);
+      cleanupMoveSession(false);
+      pendingSelectSession = {
+        fig,
+        pointerId: e.pointerId,
+        pointerType: e.pointerType || 'mouse',
+        downX: e.clientX,
+        downY: e.clientY,
+        exceeded: false,
+      };
+      return;
+    }
 
     const detectedEdge = rh?.dataset?.edge || detectFigureResizeEdge(fig.getBoundingClientRect(), e.clientX, e.clientY);
     if (detectedEdge) {
@@ -1162,10 +1282,12 @@ export function bindImageLayoutController({
       return;
     }
 
+    // Selected mouse left-down inside image interior -> 2D live move & wrap after >= IMAGE_MOVE_DEADZONE_PX (10px)
     e.preventDefault();
+    pendingSelectSession = null;
     cancelRightLongPress();
     selectFigure(fig);
-    preparePendingMoveSession(fig, e.clientX, e.clientY, e.pointerId, e.pointerType || 'mouse');
+    preparePendingMoveSession(fig, e.clientX, e.clientY, e.pointerId, e.pointerType || 'mouse', true);
   };
 
   const onPointerMove = (e) => {
@@ -1182,7 +1304,7 @@ export function bindImageLayoutController({
       rec.clientX = e.clientX;
       rec.clientY = e.clientY;
       if (touchLongPress && touchLongPress.pointerId === e.pointerId) {
-        if (Math.hypot(e.clientX - touchLongPress.startX, e.clientY - touchLongPress.startY) > 8) {
+        if (Math.hypot(e.clientX - touchLongPress.startX, e.clientY - touchLongPress.startY) >= 10) {
           cancelTouchLongPress();
         }
       }
@@ -1200,6 +1322,21 @@ export function bindImageLayoutController({
         if (touchPinchSession.badge) touchPinchSession.badge.textContent = `${pct}%`;
         return;
       }
+    }
+
+    if (pendingSelectSession) {
+      if (
+        e.pointerId === undefined ||
+        pendingSelectSession.pointerId === undefined ||
+        e.pointerId === pendingSelectSession.pointerId
+      ) {
+        const dist = Math.hypot(e.clientX - pendingSelectSession.downX, e.clientY - pendingSelectSession.downY);
+        const maxTapMove = pendingSelectSession.pointerType === 'touch' ? 10 : 12;
+        if (pendingSelectSession.pointerType === 'touch' ? dist >= maxTapMove : dist > maxTapMove) {
+          pendingSelectSession.exceeded = true;
+        }
+      }
+      return;
     }
 
     if (resizeSession) {
@@ -1255,8 +1392,8 @@ export function bindImageLayoutController({
       }
       if (!moveSession.started) {
         const dist = Math.hypot(e.clientX - moveSession.downX, e.clientY - moveSession.downY);
-        const deadzone = moveSession.pointerType === 'touch' ? 8 : IMAGE_DRAG_DEADZONE_PX;
-        if (moveSession.pointerType === 'touch' ? dist <= deadzone : dist < deadzone) return;
+        const deadzone = moveSession.pointerType === 'touch' ? TOUCH_MOVE_DEADZONE_PX : IMAGE_MOVE_DEADZONE_PX;
+        if (dist < deadzone) return;
         cancelTouchLongPress();
         cancelRightLongPress();
         activateMoveSession();
@@ -1266,6 +1403,7 @@ export function bindImageLayoutController({
       return;
     }
 
+    // Idle hover over figure: unselected -> pointer cursor; selected -> directional resize or grab cursor
     if (e.pointerType !== 'touch' && !rightLongPress) {
       const hoverRh = e.target?.closest?.('.text-img-resize-handle');
       const hoverFig = (hoverRh || e.target)?.closest?.('figure.text-image-wrap');
@@ -1273,16 +1411,7 @@ export function bindImageLayoutController({
         clearHoverEdgeCursor(lastHoverCursorFig);
       }
       if (hoverFig && editable.contains(hoverFig)) {
-        const edge =
-          hoverRh?.dataset?.edge || detectFigureResizeEdge(hoverFig.getBoundingClientRect(), e.clientX, e.clientY);
-        if (edge) {
-          hoverFig.dataset.hoverEdge = edge;
-          hoverFig.style.cursor = resizeCursorForEdge(edge);
-        } else {
-          delete hoverFig.dataset.hoverEdge;
-          hoverFig.style.cursor = 'grab';
-        }
-        lastHoverCursorFig = hoverFig;
+        updateHoverCursorForFigure(hoverFig, e.clientX, e.clientY, hoverRh);
       }
     }
   };
@@ -1312,6 +1441,33 @@ export function bindImageLayoutController({
       }
     }
 
+    if (pendingSelectSession) {
+      if (
+        e &&
+        e.pointerId !== undefined &&
+        pendingSelectSession.pointerId !== undefined &&
+        e.pointerId !== pendingSelectSession.pointerId
+      ) {
+        return;
+      }
+      const sess = pendingSelectSession;
+      pendingSelectSession = null;
+      const dist = e ? Math.hypot(e.clientX - sess.downX, e.clientY - sess.downY) : 0;
+      const isTouch = sess.pointerType === 'touch';
+      const withinTap = !sess.exceeded && (isTouch ? dist < 10 : dist <= 12);
+      if (withinTap && editable.contains(sess.fig)) {
+        if (isTouch) suppressImgClickUntil = Date.now() + 320;
+        selectFigure(sess.fig);
+        onSelectFigure?.(sess.fig);
+        if (!isTouch && e) {
+          updateHoverCursorForFigure(sess.fig, e.clientX, e.clientY);
+        }
+      } else {
+        suppressImgClickUntil = Date.now() + 320;
+      }
+      return;
+    }
+
     if (resizeSession) {
       if (e && e.pointerId !== undefined && resizeSession.pointerId !== undefined && e.pointerId !== resizeSession.pointerId) {
         return;
@@ -1330,6 +1486,8 @@ export function bindImageLayoutController({
         session.fig.style.cursor = '';
         session.badge?.remove();
         suppressImgClickUntil = Date.now() + 280;
+        selectFigure(session.fig);
+        onSelectFigure?.(session.fig);
         emitChange();
       } else {
         session.fig.style.cursor = '';
@@ -1361,15 +1519,24 @@ export function bindImageLayoutController({
         }
         selectFigure(fig);
         syncWrapButtons(fig);
+        onSelectFigure?.(fig);
         emitChange();
       } else if (prev?.fig) {
-        selectFigure(prev.fig);
-        onSelectFigure?.(prev.fig);
+        const dist = e ? Math.hypot(e.clientX - prev.downX, e.clientY - prev.downY) : 0;
+        if (prev.pointerType === 'touch' && prev.wasAlreadySelected && dist < TOUCH_MOVE_DEADZONE_PX) {
+          suppressImgClickUntil = Date.now() + 320;
+          selectFigure(prev.fig);
+          onPreviewFigure?.(prev.fig);
+        } else {
+          selectFigure(prev.fig);
+          onSelectFigure?.(prev.fig);
+        }
       }
     }
   };
 
   const onPointerCancel = (e) => {
+    pendingSelectSession = null;
     cancelRightLongPress();
     if (e && e.pointerType === 'touch') {
       cancelTouchLongPress();
@@ -1415,6 +1582,8 @@ export function bindImageLayoutController({
 
   document.addEventListener('pointerdown', onDocPointerDown, true);
   editable.addEventListener('pointerdown', onPointerDown);
+  editable.addEventListener('input', onEditableInput);
+  editable.addEventListener('keydown', onEditableKeyDown);
   editable.addEventListener('contextmenu', onContextMenu);
   editable.addEventListener('wheel', onWheel, { passive: false });
   editable.addEventListener('gesturestart', onGestureStart);
@@ -1440,6 +1609,7 @@ export function bindImageLayoutController({
       ),
     shouldSuppressImageClick: () => Date.now() < suppressImgClickUntil,
     destroy() {
+      pendingSelectSession = null;
       cancelRightLongPress();
       cancelTouchLongPress();
       clearWheelPinchState(false);
@@ -1449,6 +1619,8 @@ export function bindImageLayoutController({
       activeTouches.clear();
       document.removeEventListener('pointerdown', onDocPointerDown, true);
       editable.removeEventListener('pointerdown', onPointerDown);
+      editable.removeEventListener('input', onEditableInput);
+      editable.removeEventListener('keydown', onEditableKeyDown);
       editable.removeEventListener('contextmenu', onContextMenu);
       editable.removeEventListener('wheel', onWheel);
       editable.removeEventListener('gesturestart', onGestureStart);
@@ -1472,6 +1644,7 @@ export function bindMediaAndTableController({
   getHoveredFigure,
   clearHoveredFigure,
   onSelectFigure,
+  onPreviewFigure,
   onContextOcrFigure,
   emitChange,
   restoreEditableRange,
@@ -1683,6 +1856,7 @@ export function bindMediaAndTableController({
     getHoveredFigure,
     clearHoveredFigure,
     onSelectFigure,
+    onPreviewFigure,
     onContextOcrFigure,
     emitChange,
   });
