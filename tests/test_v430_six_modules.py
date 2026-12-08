@@ -150,7 +150,7 @@ def _make_synthetic_mp4_bytes(duration_ms: int = 2400) -> bytes:
 
             total_samples = int(16000 * (duration_ms / 1000.0))
             t = np.arange(total_samples, dtype=np.float32) / 16000.0
-            pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 0.35).reshape(1, -1)
+            pcm = (np.sin(2.0 * math.pi * 440.0 * t) * 0.35).reshape(1, -1)
             af = av.AudioFrame.from_ndarray(pcm, format="fltp", layout="mono")
             af.sample_rate = 16000
             for pkt in a_stream.encode(af):
@@ -666,8 +666,8 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.2")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.2")
+        self.assertEqual(runnote.__version__, "4.9.3")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.3")
         self.assertTrue(
             issubclass(
                 RunNoteApi,

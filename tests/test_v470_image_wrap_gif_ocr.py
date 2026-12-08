@@ -123,9 +123,9 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
         self.assertIn("TOUCH_LONG_PRESS_OCR_MS = 460", img_layout_js)
         self.assertIn("onContextOcrFigure: (fig, anchorRect) => runOcrOnFigure(fig, anchorRect)", te_js)
         self.assertIn("onRectify: isGif ? null : (curFmt) => runCropOnFigure(fig, curFmt)", te_js)
-        self.assertIn('data-img-wrap="none">上下包裹</button>', te_js)
-        self.assertIn('data-img-wrap="left">左环绕</button>', te_js)
-        self.assertIn('data-img-wrap="right">右环绕</button>', te_js)
+        self.assertIn('data-img-act="preview"><span>预览</span></button>', te_js)
+        self.assertIn('data-img-act="ocr-table"><span>识表</span></button>', te_js)
+        self.assertIn('data-img-act="delete"><span>删除</span></button>', te_js)
 
         # 3. Windows Inno Setup .iss generation & release.yml dual Windows assets contract
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -309,8 +309,8 @@ class TestV470ImageWrapGifOcr(unittest.TestCase):
             self.assertEqual(fb_res["text"], "润记（离线版），100%，立即完成。")
 
     def test_04_v470_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.2")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.2")
+        self.assertEqual(runnote.__version__, "4.9.3")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.3")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
