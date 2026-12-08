@@ -231,8 +231,10 @@ function markdownToHtml(md = '') {
         const altText = escapeHtml(parsedImg.alt);
         const assetId = assetImgMatch[2].toLowerCase();
         const wrapAttr = parsedImg.wrap !== 'none' ? ` data-wrap="${parsedImg.wrap}"` : '';
+        const xAttr = parsedImg.x !== undefined ? ` data-x="${parsedImg.x}"` : '';
+        const yAttr = parsedImg.y !== undefined ? ` data-y="${parsedImg.y}"` : '';
         out.push(
-          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="${parsedImg.width}" style="width:${parsedImg.width}%"${wrapAttr}>` +
+          `<figure class="text-image-wrap rn-image-block" contenteditable="false" data-asset-id="${assetId}" data-width="${parsedImg.width}" style="width:${parsedImg.width}%"${wrapAttr}${xAttr}${yAttr}>` +
             `<img data-asset-id="${assetId}" alt="${altText}" draggable="false" />` +
             `</figure>`
         );
@@ -322,7 +324,12 @@ function sanitizeHtml(html = '') {
         allowedAttrs.add('data-asset-id');
         allowedAttrs.add('data-width');
         allowedAttrs.add('data-wrap');
+        allowedAttrs.add('data-x');
+        allowedAttrs.add('data-y');
         allowedAttrs.add('contenteditable');
+      } else if (tag === 'span' && node.classList.contains('rn-wrap-strut')) {
+        node.remove();
+        continue;
       } else if (tag === 'div') {
         allowedAttrs.add('data-todo');
         allowedAttrs.add('data-due');
@@ -401,8 +408,25 @@ function sanitizeHtml(html = '') {
           const cleanWrap = val.trim().toLowerCase();
           if (cleanWrap === 'left' || cleanWrap === 'right') {
             node.setAttribute('data-wrap', cleanWrap);
+          } else if (cleanWrap === 'around') {
+            node.setAttribute('data-wrap', 'left');
+            if (!node.hasAttribute('data-x')) node.setAttribute('data-x', '27.5');
           } else {
             node.removeAttribute('data-wrap');
+          }
+        } else if (name === 'data-x') {
+          const xv = Number(val);
+          if (Number.isFinite(xv) && xv >= 0 && xv <= 85) {
+            node.setAttribute('data-x', String(Number(xv.toFixed(1))));
+          } else {
+            node.removeAttribute('data-x');
+          }
+        } else if (name === 'data-y') {
+          const yv = Number(val);
+          if (Number.isFinite(yv) && yv >= 0 && yv <= 50000) {
+            node.setAttribute('data-y', String(Math.round(yv)));
+          } else {
+            node.removeAttribute('data-y');
           }
         } else if (name === 'contenteditable') {
           if (val !== 'false') node.removeAttribute('contenteditable');
@@ -423,9 +447,20 @@ function sanitizeHtml(html = '') {
       }
       if (tag === 'figure' && (node.classList.contains('text-image-wrap') || node.classList.contains('rn-image-block'))) {
         node.classList.add('text-image-wrap');
-        node.classList.remove('is-selected', 'is-resizing', 'is-moving-source', 'is-live-reflow-slot', 'is-ocr-holding');
+        node.classList.remove(
+          'is-selected',
+          'is-resizing',
+          'is-moving-source',
+          'is-live-reflow-slot',
+          'is-ocr-holding',
+          'is-free-wrap'
+        );
         node.setAttribute('contenteditable', 'false');
         const wrapVal = node.getAttribute('data-wrap');
+        if (wrapVal !== 'left' && wrapVal !== 'right') {
+          node.removeAttribute('data-x');
+          node.removeAttribute('data-y');
+        }
         const rawW = Number(node.getAttribute('data-width'));
         const effW =
           Number.isFinite(rawW) && rawW >= 20 && rawW <= 100
@@ -551,7 +586,9 @@ function domToMarkdown(rootEl, embeds = []) {
       const parsedAlt = parseImageAltMeta(rawAlt);
       const w = Number(child.dataset.width) || parsedAlt.width || 100;
       const wr = child.dataset.wrap || parsedAlt.wrap || 'none';
-      lines.push(`![${formatImageAltMeta(parsedAlt.alt, w, wr)}](asset://${assetId})`);
+      const xVal = child.hasAttribute('data-x') ? Number(child.dataset.x) : (parsedAlt.x ?? null);
+      const yVal = child.hasAttribute('data-y') ? Number(child.dataset.y) : (parsedAlt.y ?? null);
+      lines.push(`![${formatImageAltMeta(parsedAlt.alt, w, wr, xVal, yVal)}](asset://${assetId})`);
     } else {
       const text = serializeInline(child).trim();
       if (text) lines.push(text);
@@ -748,6 +785,7 @@ export function createEditor(container, note, ctx) {
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
     <button type="button" class="text-tool-btn" data-img-act="preview"><span>预览</span></button>
+    <button type="button" class="text-tool-btn" data-img-wrap="around">四周环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="none">上下包裹</button>
     <button type="button" class="text-tool-btn" data-img-wrap="left">左环绕</button>
     <button type="button" class="text-tool-btn" data-img-wrap="right">右环绕</button>
@@ -1266,7 +1304,7 @@ export function createEditor(container, note, ctx) {
     const clone = rootEl.cloneNode(true);
     clone
       .querySelectorAll(
-        '.rn-doc-block, .rn-voice-block, .rn-video-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge, .text-img-drag-ghost, .note-drop-wrap-badge'
+        '.rn-doc-block, .rn-voice-block, .rn-video-block, .rn-img-toolbar, .rn-block-handle, .text-img-move-handle, .text-img-resize-handle, .text-img-size-badge, .text-img-drag-ghost, .note-drop-wrap-badge, .rn-wrap-strut'
       )
       .forEach((el) => el.remove());
     return clone.innerText || clone.textContent || '';
@@ -1403,6 +1441,7 @@ export function createEditor(container, note, ctx) {
       const url = await ctx.getAssetUrl(assetId);
       if (url) img.src = url;
     }
+    imageLayoutCtrl?.refreshWrapLayout?.();
   }
 
   function hydrateVoiceBlocks(autoRecordClipId = '') {
