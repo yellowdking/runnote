@@ -109,8 +109,10 @@ class TestV460ImageZoomAndSmartOcr(unittest.TestCase):
         self.assertIn("editable.addEventListener('dblclick', onEditableDblClick);", te_js)
         self.assertIn('draggable="false"', te_js)
 
-        # 3. CSS prevents native drag & prevents width CSS transition lag while highlighting selected image
+        # 3. CSS prevents native drag, sets interior grab cursor + edge resize handles, and highlights selected image
+        self.assertIn("cursor: grab;", app_css)
         self.assertIn("cursor: ew-resize;", app_css)
+        self.assertIn("cursor: nwse-resize;", app_css)
         self.assertIn("-webkit-user-drag: none;", app_css)
         self.assertIn(".text-content figure.text-image-wrap.is-selected", app_css)
 
@@ -268,8 +270,8 @@ class TestV460ImageZoomAndSmartOcr(unittest.TestCase):
         self.assertIn("“跨行引用。”", st_res["richHtml"])
 
     def test_04_v460_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.7.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.7.0")
+        self.assertEqual(runnote.__version__, "4.8.0")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.8.0")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
