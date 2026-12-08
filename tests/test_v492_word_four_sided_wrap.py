@@ -106,10 +106,12 @@ const formattedFlush = IL.formatImageAltMeta('图例', 45, 'left', 0, 0);
 console.log(JSON.stringify({{ placements, parsed, formatted, formattedFlush }}));
 """
             proc = subprocess.run(
-                [node_bin, "--input-type=module", "-e", js_probe],
+                [node_bin, "--input-type=module", "-"],
+                input=js_probe,
                 cwd=str(REPO_ROOT),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=True,
             )
             out = json.loads(proc.stdout.strip())
