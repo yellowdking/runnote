@@ -27,7 +27,6 @@ import {
 } from './modals.js';
 import { normalizeOcrConfig } from './ocr_settings.js';
 import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
-import { initTtsPlayer } from './tts_player.js';
 import {
   applyLockedNoteChrome,
   handleNoteLockButtonClick,
@@ -1360,13 +1359,6 @@ function initStaticUI() {
   if (els.btnQuickCapture) els.btnQuickCapture.innerHTML = `${icons.ui('zap', 13)}<span>速记</span>`;
   els.btnNewNote.innerHTML = `${icons.ui('plus', 14)}<span>新建</span>`;
   if (els.btnNotePreview) els.btnNotePreview.innerHTML = PRESENTER_ICON_SVG;
-  initTtsPlayer({
-    api,
-    notify,
-    getActiveNote: () => state.activeNote,
-    getActiveEditor: () => state.activeEditor,
-    isNoteLocked: () => Boolean(state.activeNoteLocked),
-  });
   if (els.btnNoteLock) els.btnNoteLock.innerHTML = icons.ui('unlock', 15);
   els.btnNotePin.innerHTML = icons.ui('pin', 15);
   els.btnNoteFav.innerHTML = icons.ui('star', 15);
