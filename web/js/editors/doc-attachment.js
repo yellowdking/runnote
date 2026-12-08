@@ -11,7 +11,6 @@ import {
   parsePdfAnnotationsAttr,
   serializePdfAnnotationsAttr,
 } from './text/pdf-viewer.js';
-import { startTtsForText } from '../tts_player.js';
 
 const EXT_INFO = {
   '.docx': { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', kind: 'doc' },
@@ -403,7 +402,6 @@ export async function openDocPreviewAndEditModal({
             ? `<button type="button" class="btn btn-primary btn-sm" data-m-act="save" ${saving ? 'disabled' : ''}>保存</button>
                <button type="button" class="btn btn-soft btn-sm" data-m-act="cancel-edit" ${saving ? 'disabled' : ''}>取消</button>`
             : `${canEdit ? '<button type="button" class="btn btn-primary btn-sm" data-m-act="edit">编辑</button>' : ''}
-               <button type="button" class="btn btn-soft btn-sm" data-m-act="tts">朗读</button>
                ${canOpenExt ? '<button type="button" class="btn btn-soft btn-sm" data-m-act="open-ext">外部打开</button>' : ''}
                <button type="button" class="btn btn-soft btn-sm" data-m-act="export">导出</button>
                <button type="button" class="btn btn-soft btn-sm" data-m-act="close">关闭</button>`
@@ -702,9 +700,6 @@ export async function openDocPreviewAndEditModal({
         renderAll();
       } else if (act === 'save') {
         await saveEdits();
-      } else if (act === 'tts') {
-        const speakSrc = parsed?.editableText || parsed?.previewText || docData?.previewText || draftText || '';
-        startTtsForText(speakSrc);
       } else if (act === 'open-ext' && ctx.api?.office_open_external) {
         const r = await ctx.api.office_open_external(docData.assetId, draftName || docData.fileName);
         if (!r?.ok) ctx.onNotify?.(r?.error || '打开失败', 'error');

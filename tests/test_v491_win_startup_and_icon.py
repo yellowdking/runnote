@@ -163,18 +163,18 @@ class TestV491WinStartupAndIcon(unittest.TestCase):
                 self.assertEqual(cx_px[3], 255)
                 self.assertGreater(cx_px[0], 200)
 
-            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.3")
+            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.4")
             ver_txt = ver_file.read_text(encoding="utf-8")
-            self.assertIn("filevers=(4, 9, 3, 0)", ver_txt)
+            self.assertIn("filevers=(4, 9, 4, 0)", ver_txt)
             self.assertIn("StringStruct('ProductName', '润记')", ver_txt)
 
             iss = build_portable.render_windows_inno_setup_iss(
-                td_p / "RunNote.exe", None, ico_path, "4.9.3", output_dir=td_p
+                td_p / "RunNote.exe", None, ico_path, "4.9.4", output_dir=td_p
             )
             self.assertIn("CloseApplications=yes", iss)
             self.assertIn("RestartApplications=no", iss)
             self.assertIn('WorkingDir: "{app}"', iss)
-            self.assertEqual(runnote.__version__, "4.9.3")
+            self.assertEqual(runnote.__version__, "4.9.4")
 
 
 if __name__ == "__main__":
