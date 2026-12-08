@@ -211,24 +211,31 @@ def normalize_voice_config_for_save(*_args: Any, **_kwargs: Any) -> dict[str, An
 
 
 def enable_windows_webview2_microphone(window: Any) -> None:
-    """Auto-grant Microphone `getUserMedia` permission for local RunNote WebView2 on Windows."""
+    """Auto-grant Microphone `getUserMedia` permission for local RunNote WebView2 on Windows (STA-safe)."""
     if window is None:
         return
-    with contextlib.suppress(Exception):
-        native = getattr(window, "native", None)
-        wv_ctrl = getattr(native, "webview", None) if native is not None else None
-        core = getattr(wv_ctrl, "CoreWebView2", None) if wv_ctrl is not None else None
-        if core is None or getattr(core, "_runnote_mic_hooked", False):
-            return
 
-        def _on_perm(_sender: Any, args: Any) -> None:
-            with contextlib.suppress(Exception):
-                kind_val = int(getattr(args, "PermissionKind", 0))
-                if kind_val == 1:
-                    args.State = 1
+    def _hook_on_sta() -> None:
+        with contextlib.suppress(Exception):
+            native = getattr(window, "native", None)
+            wv_ctrl = getattr(native, "webview", None) if native is not None else None
+            core = getattr(wv_ctrl, "CoreWebView2", None) if wv_ctrl is not None else None
+            if core is None or getattr(core, "_runnote_mic_hooked", False):
+                return
 
-        core.PermissionRequested += _on_perm
-        setattr(core, "_runnote_mic_hooked", True)
+            def _on_perm(_sender: Any, args: Any) -> None:
+                with contextlib.suppress(Exception):
+                    kind_val = int(getattr(args, "PermissionKind", 0))
+                    if kind_val == 1:
+                        args.State = 1
+
+            core.PermissionRequested += _on_perm
+            setattr(core, "_runnote_mic_hooked", True)
+            setattr(core, "_runnote_mic_handler", _on_perm)
+
+    from .win_dwm import call_on_winforms_ui
+
+    call_on_winforms_ui(window, _hook_on_sta)
 
 
 def html_table_to_markdown(table_inner: str, inline_fn: Any) -> str:
