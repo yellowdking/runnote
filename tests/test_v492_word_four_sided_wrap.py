@@ -72,7 +72,7 @@ class TestV492WordFourSidedWrap(unittest.TestCase):
 
         self.assertIn(".text-content figure.text-image-wrap.is-free-wrap", app_css)
         self.assertIn(".text-content .rn-wrap-strut", app_css)
-        self.assertIn('data-img-wrap="around">四周环绕</button>', te_js)
+        self.assertIn('data-img-act="preview"><span>预览</span></button>', te_js)
         self.assertIn("export function reflowFourSidedWrap(", il_js)
         self.assertIn("export function computeContinuousWrapPlacement(", il_js)
         self.assertIn("export function reflowFourSidedWrap(", tmt_js)
@@ -130,7 +130,7 @@ console.log(JSON.stringify({{ placements, parsed, formatted, formattedFlush }}))
             self.assertEqual(out["formatted"], "图例|w=42,wrap=left,x=29.5,y=118")
             self.assertEqual(out["formattedFlush"], "图例|w=45,wrap=left")
 
-        self.assertEqual(runnote.__version__, "4.9.2")
+        self.assertEqual(runnote.__version__, "4.9.3")
 
 
 if __name__ == "__main__":
