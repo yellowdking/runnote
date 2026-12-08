@@ -163,7 +163,7 @@ class TestV310Features(unittest.TestCase):
         te_src = (ROOT / "web" / "js" / "editors" / "text-editor.js").read_text(encoding="utf-8")
         self.assertIn('data-cmd="table"', te_src)
         self.assertIn('data-cmd="insert-image"', te_src)
-        self.assertIn('data-img-wrap="left"', te_src)
+        self.assertIn('data-img-act="ocr-table"', te_src)
 
 
 if __name__ == "__main__":
