@@ -226,9 +226,9 @@ class TestV494RemoveTts(unittest.TestCase):
         self.assertTrue(ocr_struct["ok"], ocr_struct)
 
     def test_04_version_494_vendored_sha256_and_architectural_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.4")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.4")
-        self.assertEqual(build_portable.read_app_version(), "4.9.4")
+        self.assertEqual(runnote.__version__, "4.9.5")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.5")
+        self.assertEqual(build_portable.read_app_version(), "4.9.5")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
