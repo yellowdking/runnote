@@ -29,7 +29,6 @@ from runnote.api import (
     RunNoteApi,
     SemanticVisionApiMixin,
     SketchSmartApiMixin,
-    TtsApiMixin,
     VideoNotesApiMixin,
     VoicePlusApiMixin,
 )
@@ -40,7 +39,6 @@ from runnote.domains import (
     ocr_layout_api,
     semantic_vision,
     sketch_smart_api,
-    tts_api,
     video_notes_api,
     voice_plus_api,
 )
@@ -196,13 +194,12 @@ class V430SixModulesTests(unittest.TestCase):
         offline_ai._mt_factory_override = None
         voice_plus_api._diarizer_override = None
         voice_plus_api._denoiser_override = None
-        tts_api._tts_override = None
         video_notes_api._video_probe_override = None
         self.api.shutdown()
         self._tmp.cleanup()
 
     def test_01_sensevoice_provisioner_speaker_diarization_and_speech_denoising(self) -> None:
-        # 1. Verify ensure_offline_models provisions SenseVoice, Pyannote, 3D-Speaker, GTCRN, and ONLY 8 Kokoro TTS files
+        # 1. Verify ensure_offline_models provisions SenseVoice, Pyannote, 3D-Speaker, and GTCRN while purging legacy tts/
         def _make_tar_bz2(entries: dict[str, bytes]) -> bytes:
             b = io.BytesIO()
             with tarfile.open(fileobj=b, mode="w:bz2") as tf:
@@ -219,10 +216,6 @@ class V430SixModulesTests(unittest.TestCase):
         pyannote_tar = _make_tar_bz2({
             "sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx": b"SEG_INT8",
         })
-        kokoro_entries = {f"kokoro-int8-multi-lang-v1_0/{fn}": f"KOKORO_{fn}".encode() for fn in offline_ai.TTS_FILES}
-        kokoro_entries["kokoro-int8-multi-lang-v1_0/espeak-ng-data/phontab"] = b"FORBIDDEN_ESPEAK"
-        kokoro_entries["kokoro-int8-multi-lang-v1_0/dict/hmm_model.utf8"] = b"FORBIDDEN_DICT"
-        kokoro_tar = _make_tar_bz2(kokoro_entries)
 
         def _fake_urlopen(req, timeout=60):
             url = req.full_url if hasattr(req, "full_url") else str(req)
@@ -230,21 +223,18 @@ class V430SixModulesTests(unittest.TestCase):
                 return io.BytesIO(sv_tar)
             if "pyannote-segmentation" in url:
                 return io.BytesIO(pyannote_tar)
-            if "kokoro-int8-multi-lang" in url:
-                return io.BytesIO(kokoro_tar)
             return io.BytesIO(f"BIN_{url.rsplit('/', 1)[-1]}".encode())
 
         mdir = self.root / "models_v430"
+        (mdir / "tts").mkdir(parents=True, exist_ok=True)
+        (mdir / "tts" / "model.int8.onnx").write_bytes(b"STALE_TTS")
         with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
             offline_ai.ensure_offline_models(mdir)
 
         self.assertTrue(offline_ai.offline_models_ready(mdir))
         self.assertTrue(offline_ai.diarization_models_ready(mdir))
         self.assertTrue(offline_ai.denoiser_models_ready(mdir))
-        self.assertTrue(offline_ai.tts_models_ready(mdir))
-        self.assertFalse((mdir / "tts" / "espeak-ng-data").exists())
-        self.assertFalse((mdir / "tts" / "dict").exists())
-        self.assertEqual(len(list((mdir / "tts").iterdir())), 8)
+        self.assertFalse((mdir / "tts").exists())
 
         # Verify _get_asr_engine prefers OfflineRecognizer.from_sense_voice(..., use_itn=True)
         fake_rec = mock.MagicMock()
@@ -349,66 +339,6 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertIn("| --- | --- | --- |", res["tableMarkdown"])
         self.assertGreaterEqual(len(res["formulas"]), 2)
         self.assertTrue(any(r"\sum" in f["latex"] and r"\sqrt" in f["latex"] for f in res["formulas"]))
-
-    def test_03_offline_kokoro_tts_wav_synthesis_and_speed_scaling(self) -> None:
-        def _fake_kokoro_synth(chunk: str, sid: int, speed: float):
-            sr = 24000
-            dur = max(0.15, (len(chunk) * 0.05) / max(0.5, speed))
-            n = int(round(sr * dur))
-            samples = [math.sin(2.0 * math.pi * 220.0 * (i / sr)) * 0.3 for i in range(n)]
-            return samples, sr
-
-        tts_api._tts_override = _fake_kokoro_synth
-        r_norm = self.api.tts_speak_text("润记支持本地自然语音朗读。English mixed speech works smoothly.", speed=1.0, sid=18)
-        self.assertTrue(r_norm["ok"], r_norm)
-        self.assertTrue(r_norm["audioDataUrl"].startswith("data:audio/wav;base64,"))
-        wav_raw = base64.b64decode(r_norm["audioDataUrl"].split(",", 1)[1])
-        self.assertEqual(wav_raw[:4], b"RIFF")
-        self.assertEqual(wav_raw[8:12], b"WAVE")
-
-        r_fast = self.api.tts_speak_text("润记支持本地自然语音朗读。English mixed speech works smoothly.", speed=1.5, sid=18)
-        self.assertTrue(r_fast["ok"], r_fast)
-        self.assertLess(r_fast["durationMs"], r_norm["durationMs"])
-
-        # Verify real Kokoro OfflineTtsConfig wiring (lexicon + rule_fsts) & unload_offline_models
-        tts_api._tts_override = None
-        mdir = self.root / "tts_models"
-        (mdir / "tts").mkdir(parents=True, exist_ok=True)
-        for fn in offline_ai.TTS_FILES:
-            (mdir / "tts" / fn).write_bytes(b"TTS_WEIGHT")
-
-        captured_cfgs: list[object] = []
-
-        class _FakeOfflineTts:
-            sample_rate = 24000
-
-            def __init__(self, cfg):
-                captured_cfgs.append(cfg)
-
-            def generate(self, text, sid=18, speed=1.0):
-                return types.SimpleNamespace(samples=[0.1, -0.1] * 1200, sample_rate=24000)
-
-        fake_sherpa_tts = types.SimpleNamespace(
-            OfflineTtsKokoroModelConfig=lambda **kw: types.SimpleNamespace(**kw),
-            OfflineTtsModelConfig=lambda **kw: types.SimpleNamespace(**kw),
-            OfflineTtsConfig=lambda **kw: types.SimpleNamespace(**kw),
-            OfflineTts=_FakeOfflineTts,
-        )
-        with (
-            mock.patch.dict(os.environ, {"RUNNOTE_MODELS_DIR": str(mdir)}),
-            mock.patch.dict(sys.modules, {"sherpa_onnx": fake_sherpa_tts}),
-        ):
-            res_eng = self.api.tts_speak_text("测试引擎配置加载", speed=1.25, sid=18)
-            self.assertTrue(res_eng["ok"], res_eng)
-            self.assertEqual(len(captured_cfgs), 1)
-            cfg0 = captured_cfgs[0]
-            self.assertIn("lexicon-us-en.txt", cfg0.model.kokoro.lexicon)
-            self.assertIn("lexicon-zh.txt", cfg0.model.kokoro.lexicon)
-            self.assertIn("phone-zh.fst", cfg0.rule_fsts)
-            self.assertIn("date-zh.fst", cfg0.rule_fsts)
-            self.assertIn("number-zh.fst", cfg0.rule_fsts)
-            offline_ai.unload_offline_models()
-            self.assertIsNone(tts_api._tts_cache["engine"])
 
     def test_04_multimodal_zero_text_photo_search_encryption_lock_and_related_notes(self) -> None:
         scenes = {
@@ -666,15 +596,14 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.3")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.3")
+        self.assertEqual(runnote.__version__, "4.9.4")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.4")
         self.assertTrue(
             issubclass(
                 RunNoteApi,
                 (
                     VoicePlusApiMixin,
                     OcrLayoutApiMixin,
-                    TtsApiMixin,
                     SemanticVisionApiMixin,
                     SketchSmartApiMixin,
                     VideoNotesApiMixin,
@@ -687,14 +616,15 @@ class V430SixModulesTests(unittest.TestCase):
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()
             self.assertEqual(actual, expected_sha, f"Modified vendored file {rel_path}!")
 
-        # 2. Verify Python 3.13 cross-platform wheel rule in requirements.txt & CI cache key v3
+        # 2. Verify Python 3.13 cross-platform wheel rule in requirements.txt & CI cache key v4
         req_txt = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
         self.assertIn("onnxruntime>=1.20.0,<1.23.0", req_txt)
         self.assertNotIn("sentencepiece", req_txt)
         wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertEqual(wf_yml.count("key: offline-models-v3"), 2)
+        self.assertEqual(wf_yml.count("key: offline-models-v4"), 2)
         self.assertNotIn("build-macos-x64", wf_yml)
         self.assertNotIn("offline-models-v1", wf_yml)
+        self.assertNotIn("offline-models-v3", wf_yml)
 
         # 3. Verify modular line & byte caps + pure LF line endings
         api_lines = len((REPO_ROOT / "runnote" / "api.py").read_text(encoding="utf-8").splitlines())
@@ -715,7 +645,6 @@ class V430SixModulesTests(unittest.TestCase):
         # 4. Verify new frontend modules exist, use pure LF, and strictly obey minimalist UI copy
         ui_files = [
             "web/index.html",
-            "web/js/tts_player.js",
             "web/js/semantic_related.js",
             "web/js/modals.js",
             "web/js/editors/sketch-smart-companion.js",
@@ -742,7 +671,7 @@ class V430SixModulesTests(unittest.TestCase):
                 self.assertNotIn(bad, src, f"Forbidden tech term {bad!r} found in {rel}")
 
         joined_ui = "\n".join(combined_ui)
-        for concise_label in ("降噪", "识表", "朗读", "搜图", "相关推荐", "图形规整", "撤回规整", "手写转文字", "视频", "打点", "提取字幕"):
+        for concise_label in ("降噪", "识表", "搜图", "相关推荐", "图形规整", "撤回规整", "手写转文字", "视频", "打点", "提取字幕"):
             self.assertIn(concise_label, joined_ui)
 
 
