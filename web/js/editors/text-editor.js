@@ -705,7 +705,7 @@ export function createEditor(container, note, ctx) {
         <button class="text-tool-btn" data-cmd="table" title="插入表格">表格</button>
       </div>
       <div class="text-toolbar-group">
-        <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">图片</button>
+        <button class="text-tool-btn" data-cmd="insert-image" title="插入图片">${icons.ui('image', 14)}<span>图片</span></button>
         <button class="text-tool-btn" data-cmd="insert-video" title="插入视频">${VIDEO_ICON_SVG}<span>视频</span></button>
         <button class="text-tool-btn" data-cmd="insert-doc" title="插入文档">${DOC_ICON_SVG}<span>文档</span></button>
         <button class="text-tool-btn" data-cmd="insert-voice" title="插入语音">${VOICE_ICON_SVG}<span>语音</span></button>
