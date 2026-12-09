@@ -404,8 +404,8 @@ class TestV450PpOcrV6Engine(unittest.TestCase):
         self.assertIn("顺序写", z_res["main"]["markdown"])
 
     def test_07_v450_models_sha256_warmup_unload_lossless_png_and_architecture_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.3")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.3")
+        self.assertEqual(runnote.__version__, "4.9.4")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.4")
 
         # 1. All 6 ONNX models verified by exact SHA-256
         mdir = REPO_ROOT / "vendor" / "offline_models"
