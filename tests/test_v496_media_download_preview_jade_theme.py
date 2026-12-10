@@ -162,14 +162,34 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
 
     def test_03_glacial_jade_theme_unified_icon_and_windows_only_ci(self) -> None:
         tokens = (REPO_ROOT / "web" / "styles" / "tokens.css").read_text(encoding="utf-8")
-        for tok in ("#EDF5F5", "#F7FCFC", "#2E8B8A", "#0F1A1D", "#18292E", "#5CC6C4"):
+        for tok in ("#DCE5E6", "#E8EFEF", "#2E8B8A", "#0F1A1D", "#18292E", "#5CC6C4"):
             self.assertIn(tok, tokens)
-        self.assertEqual(THEME_DWM_COLORS["light"]["caption"], "#EDF5F5")
+        self.assertEqual(THEME_DWM_COLORS["light"]["caption"], "#DCE5E6")
         self.assertEqual(THEME_DWM_COLORS["dark"]["caption"], "#0F1A1D")
 
         icons_js = (REPO_ROOT / "web" / "js" / "icons.js").read_text(encoding="utf-8")
         self.assertIn('viewBox="0 0 108 108"', icons_js)
         self.assertIn("M44.5 26.5V81.5", icons_js)
+
+        bp_src = (REPO_ROOT / "scripts" / "build_portable.py").read_text(encoding="utf-8")
+        self.assertNotIn('joint="curve"', bp_src)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            fake_exe = td_p / "RunNote.exe"
+            fake_ico = td_p / "runnote.ico"
+            fake_exe.write_bytes(b"MZ")
+            fake_ico.write_bytes(b"\x00\x00\x01\x00")
+            iss = build_portable.render_windows_inno_setup_iss(
+                fake_exe, None, fake_ico, "4.9.7", output_dir=td_p
+            )
+        self.assertIn("[InstallDelete]", iss)
+        self.assertIn("runnote_icon_4.9.7.ico", iss)
+        self.assertIn('IconFilename: "{app}\\runnote_icon_4.9.7.ico"', iss)
+        self.assertIn("ChangesAssociations=yes", iss)
+        self.assertIn("SHChangeNotify", iss)
+
+        app_src = (REPO_ROOT / "runnote" / "app.py").read_text(encoding="utf-8")
+        self.assertIn("SetCurrentProcessExplicitAppUserModelID", app_src)
 
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertNotIn("build-macos-arm64", release_yml)
@@ -177,15 +197,18 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
         self.assertIn("RunNote-windows-x64.zip", release_yml)
         self.assertIn("RunNote-windows-x64-setup.exe", release_yml)
 
-    def test_04_version_496_and_pure_lf_and_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.6")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.6")
-        self.assertEqual(build_portable.read_app_version(), "4.9.6")
+    def test_04_version_497_and_pure_lf_and_caps(self) -> None:
+        self.assertEqual(runnote.__version__, "4.9.7")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.7")
+        self.assertEqual(build_portable.read_app_version(), "4.9.7")
 
         for rel in (
             "VERSION",
             "runnote/__init__.py",
+            "runnote/app.py",
+            "runnote/win_dwm.py",
             "runnote/domains/media_office_api.py",
+            "scripts/build_portable.py",
             "web/js/bridge.js",
             "web/js/editors/text-editor.js",
             "web/js/editors/text/image-layout.js",
@@ -193,6 +216,7 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
             "web/styles/tokens.css",
             "web/styles/app.css",
             "web/styles/editors.css",
+            "web/styles/voice.css",
             "web/js/icons.js",
             ".github/workflows/release.yml",
         ):

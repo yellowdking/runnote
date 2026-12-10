@@ -16,9 +16,9 @@ DWMWCP_ROUND = 2
 THEME_DWM_COLORS = {
     "light": {
         "dark_mode": 0,
-        "caption": "#EDF5F5",
-        "text": "#142A2E",
-        "border": "#C9E0E1",
+        "caption": "#DCE5E6",
+        "text": "#162A2E",
+        "border": "#B8CCCE",
     },
     "dark": {
         "dark_mode": 1,

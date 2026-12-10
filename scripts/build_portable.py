@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -332,8 +333,8 @@ def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 102
             )
         return pts
 
-    top_right_curve = _qbez((rx, ty), c1, (hx1, hy))
-    bottom_left_curve = _qbez((hx0, hy), c2, (lx, by))
+    top_right_curve = _qbez((rx, ty), c1, (hx1, hy), n=240)
+    bottom_left_curve = _qbez((hx0, hy), c2, (lx, by), n=240)
 
     # Translucent crystalline facet fills inside symmetric wings
     facets = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -342,21 +343,17 @@ def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 102
     df.polygon(bottom_left_curve + [(lx, hy)], fill=(208, 248, 250, 58))
     canvas = Image.alpha_composite(canvas, facets)
 
-    def _draw_capsule_polyline(draw_obj, pts: list[tuple[float, float]], width: int, fill):
-        r = width * 0.5
-        if len(pts) >= 2:
-            draw_obj.line(pts, fill=fill, width=width, joint="curve")
-        for px, py in (pts[0], pts[-1]):
-            draw_obj.ellipse([px - r, py - r, px + r, py + r], fill=fill)
-
     strokes_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     ds = ImageDraw.Draw(strokes_layer)
     stroke_col = (244, 254, 254, 255)
-    _draw_capsule_polyline(ds, [(lx, ty), (lx, by)], stroke_w, stroke_col)
-    _draw_capsule_polyline(ds, [(rx, ty), (rx, by)], stroke_w, stroke_col)
-    _draw_capsule_polyline(ds, [(hx0, hy), (hx1, hy)], stroke_w, stroke_col)
-    _draw_capsule_polyline(ds, top_right_curve, stroke_w, stroke_col)
-    _draw_capsule_polyline(ds, bottom_left_curve, stroke_w, stroke_col)
+    r = stroke_w * 0.5
+    ds.rounded_rectangle([lx - r, ty - r, lx + r, by + r], radius=r, fill=stroke_col)
+    ds.rounded_rectangle([rx - r, ty - r, rx + r, by + r], radius=r, fill=stroke_col)
+    ds.rounded_rectangle([hx0 - r, hy - r, hx1 + r, hy + r], radius=r, fill=stroke_col)
+    for px, py in top_right_curve:
+        ds.ellipse([px - r, py - r, px + r, py + r], fill=stroke_col)
+    for px, py in bottom_left_curve:
+        ds.ellipse([px - r, py - r, px + r, py + r], fill=stroke_col)
 
     # Subtle cool drop shadow beneath monogram strokes
     if not compact:
@@ -990,8 +987,12 @@ def render_windows_inno_setup_iss(
         if has_zh_isl
         else r'Name: "default"; MessagesFile: "compiler:Default.isl"'
     )
+    ver_slug = re.sub(r"[^0-9A-Za-z._-]", "_", str(version).strip()) or "latest"
+    icon_dest_name = f"runnote_icon_{ver_slug}.ico"
     file_lines = [
         f'Source: "{exe_path}"; DestDir: "{{app}}"; DestName: "RunNote.exe"; Flags: ignoreversion',
+        f'Source: "{ico_path}"; DestDir: "{{app}}"; DestName: "{icon_dest_name}"; Flags: ignoreversion',
+        f'Source: "{ico_path}"; DestDir: "{{app}}"; DestName: "runnote.ico"; Flags: ignoreversion',
     ]
     has_models = bool(
         models_dir is not None
@@ -1015,7 +1016,8 @@ def render_windows_inno_setup_iss(
         f"OutputDir={out_dir}",
         "OutputBaseFilename=RunNote-windows-x64-setup",
         f"SetupIconFile={ico_path}",
-        r"UninstallDisplayIcon={app}\RunNote.exe",
+        f"UninstallDisplayIcon={{app}}\\{icon_dest_name}",
+        "ChangesAssociations=yes",
         "Compression=zip",
         "SolidCompression=no",
         "ArchitecturesAllowed=x64",
@@ -1030,17 +1032,22 @@ def render_windows_inno_setup_iss(
         "[Languages]",
         lang_line,
         "",
+        "[InstallDelete]",
+        r'Type: files; Name: "{app}\runnote_icon_*.ico"',
+        "",
         "[Files]",
         *file_lines,
         "",
         "[Icons]",
-        r'Name: "{autoprograms}\润记"; Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"',
-        r'Name: "{autodesktop}\润记"; Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"',
+        f'Name: "{{autoprograms}}\\润记"; Filename: "{{app}}\\RunNote.exe"; WorkingDir: "{{app}}"; IconFilename: "{{app}}\\{icon_dest_name}"',
+        f'Name: "{{autodesktop}}\\润记"; Filename: "{{app}}\\RunNote.exe"; WorkingDir: "{{app}}"; IconFilename: "{{app}}\\{icon_dest_name}"',
         "",
         "[Run]",
         r'Filename: "{app}\RunNote.exe"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent',
         "",
         "[Code]",
+        "procedure SHChangeNotify(wEventId: Longint; uFlags: Cardinal; dwItem1, dwItem2: Longint); external 'SHChangeNotify@shell32.dll stdcall';",
+        "",
         "function GetPreviousUninstaller(): String;",
         "var",
         "  RegKey: String;",
@@ -1067,6 +1074,10 @@ def render_windows_inno_setup_iss(
         "    begin",
         "      Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);",
         "    end;",
+        "  end;",
+        "  if CurStep = ssPostInstall then",
+        "  begin",
+        "    SHChangeNotify($08000000, $0000, 0, 0);",
         "  end;",
         "end;",
         "",

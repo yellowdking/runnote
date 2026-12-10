@@ -559,9 +559,9 @@ export async function renderTextNoteLongCanvas({ editable, embeds = [], note = {
   const padX = 44;
   const contentW = logicalW - padX * 2;
   const isDark = theme === 'dark';
-  const paperBg = isDark ? '#18292E' : '#F7FCFC';
-  const fg = isDark ? '#E6F4F5' : '#142A2E';
-  const muted = isDark ? '#94B5BA' : '#47666B';
+  const paperBg = isDark ? '#18292E' : '#E8EFEF';
+  const fg = isDark ? '#E6F4F5' : '#162A2E';
+  const muted = isDark ? '#94B5BA' : '#415B60';
   const accent = isDark ? '#5CC6C4' : '#2E8B8A';
   const ruleCol = isDark ? 'rgba(176,232,236,0.14)' : '#D5E6E7';
 

@@ -28,7 +28,7 @@
 
 .voice-card,
 .rn-voice-card-inner {
-  background: var(--bg-elevated, #F7FCFC);
+  background: var(--bg-elevated, #E8EFEF);
   border: 1px solid var(--border-subtle, #E4E0D6);
   border-radius: 14px;
   padding: 14px 16px;
@@ -158,7 +158,7 @@
   height: 8px;
   border-radius: 50%;
   background: #D9822B;
-  border: 1.5px solid var(--bg-elevated, #F7FCFC);
+  border: 1.5px solid var(--bg-elevated, #E8EFEF);
   transform: translate(-50%, -50%);
   cursor: pointer;
   z-index: 2;
@@ -289,7 +289,7 @@
 
 .voice-textarea:focus {
   border-color: var(--accent-primary, #2E8B8A);
-  background: var(--bg-elevated, #F7FCFC);
+  background: var(--bg-elevated, #E8EFEF);
 }
 
 .voice-lang-pills {

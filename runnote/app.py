@@ -388,6 +388,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RunNote.Desktop.App")
+        except Exception:
+            pass
+
     sweep_stale_webview_temps()
     ephemeral_dir = create_ephemeral_webview_dir()
 
@@ -459,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         width=1280,
         height=820,
         min_size=(960, 640),
-        background_color="#EDF5F5",
+        background_color="#DCE5E6",
         text_select=True,
     )
     api.attach_window(window)

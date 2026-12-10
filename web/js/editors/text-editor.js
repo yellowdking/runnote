@@ -2799,11 +2799,11 @@ export function createEditor(container, note, ctx) {
     g.scale(2, 2);
 
     const isDark = theme === 'dark';
-    g.fillStyle = isDark ? '#0F1A1D' : '#EDF5F5';
+    g.fillStyle = isDark ? '#0F1A1D' : '#DCE5E6';
     g.fillRect(0, 0, w, h);
 
     // 圆角冰玉纸面
-    g.fillStyle = isDark ? '#18292E' : '#F7FCFC';
+    g.fillStyle = isDark ? '#18292E' : '#E8EFEF';
     g.beginPath();
     if (typeof g.roundRect === 'function') {
       g.roundRect(28, 28, w - 56, h - 56, 22);
@@ -2825,7 +2825,7 @@ export function createEditor(container, note, ctx) {
     g.font = `600 22px ${CANVAS_FONT_SANS}`;
     g.fillText(note.title || '润记图文笔记', 58, 82);
 
-    g.fillStyle = isDark ? '#E6F4F5' : '#142A2E';
+    g.fillStyle = isDark ? '#E6F4F5' : '#162A2E';
     g.font = `15px ${CANVAS_FONT_SANS}`;
     let y = 122;
     for (const line of lines) {
@@ -2837,9 +2837,9 @@ export function createEditor(container, note, ctx) {
 
   async function exportSVG() {
     const isDark = theme === 'dark';
-    const bg = isDark ? '#0F1A1D' : '#EDF5F5';
-    const card = isDark ? '#18292E' : '#F7FCFC';
-    const fg = isDark ? '#E6F4F5' : '#142A2E';
+    const bg = isDark ? '#0F1A1D' : '#DCE5E6';
+    const card = isDark ? '#18292E' : '#E8EFEF';
+    const fg = isDark ? '#E6F4F5' : '#162A2E';
     const accent = isDark ? '#5CC6C4' : '#2E8B8A';
     const lines = (extractCleanPlainText(editable).trim() || '（空白图文笔记）').split('\n').slice(0, 26);
     const h = Math.max(460, 140 + lines.length * 28);

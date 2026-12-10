@@ -1810,7 +1810,7 @@ html[data-platform="macos"] body {
   height: 176px;
   padding: 10px;
   border-radius: var(--radius-card);
-  background: #F7FCFC;
+  background: #E8EFEF;
   border: 1px solid var(--border-soft);
   box-shadow: var(--shadow-sm);
   display: flex;

@@ -7,41 +7,41 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  /* 浅色主题「冰玉清霜」 (Glacial Jade & Ice Frost) */
-  --bg-window: #EDF5F5;
-  --bg-app: #EDF5F5;
-  --bg-sidebar: #E3EFEF;
-  --bg-surface: #F7FCFC;
-  --bg-surface-hover: #ECF6F6;
-  --bg-pill: rgba(247, 252, 252, 0.86);
-  --bg-float: rgba(247, 252, 252, 0.86);
-  --bg-inset: #E6F2F2;
+  /* 浅色主题「霜玉雾灰」 (Misty Gray Glacial-Jade) */
+  --bg-window: #DCE5E6;
+  --bg-app: #DCE5E6;
+  --bg-sidebar: #D1DDDE;
+  --bg-surface: #E8EFEF;
+  --bg-surface-hover: #DFE9EA;
+  --bg-pill: rgba(232, 239, 239, 0.88);
+  --bg-float: rgba(232, 239, 239, 0.88);
+  --bg-inset: #D5E1E2;
   --bg-overlay: rgba(14, 32, 36, 0.30);
 
-  --border-soft: rgba(24, 72, 78, 0.10);
-  --border-strong: rgba(24, 72, 78, 0.18);
+  --border-soft: rgba(22, 54, 58, 0.13);
+  --border-strong: rgba(22, 54, 58, 0.22);
 
-  --text-primary: #142A2E;
-  --text-secondary: #47666B;
-  --text-muted: #7B999E;
+  --text-primary: #162A2E;
+  --text-secondary: #415B60;
+  --text-muted: #688287;
 
   --accent: #2E8B8A;
   --accent-jade: #2E8B8A;
   --accent-hover: #237473;
-  --on-accent: #F5FFFF;
-  --accent-soft: #DCF2F1;
+  --on-accent: #EFF7F7;
+  --accent-soft: #CBE4E3;
   --accent-ring: rgba(46, 139, 138, 0.28);
 
   --amber: #C4884E;
-  --amber-soft: #F6ECE1;
+  --amber-soft: #E9DFD4;
   --danger: #C6585A;
-  --danger-soft: #F9E9EA;
+  --danger-soft: #ECDCDD;
   --info: #387CA6;
-  --info-soft: #E1F0F8;
+  --info-soft: #D2E2EC;
   --success: #2E8E7A;
-  --success-soft: #DDF3EC;
+  --success-soft: #CEE5DE;
 
-  --glaze-top: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --glaze-top: inset 0 1px 0 rgba(255, 255, 255, 0.52);
   --dot-grid: rgba(24, 72, 78, 0.15);
   --line-grid: rgba(24, 72, 78, 0.065);
 

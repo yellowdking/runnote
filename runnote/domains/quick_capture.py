@@ -180,7 +180,7 @@ class QuickCaptureWindowController:
         win = factory(
             title="速记", url=str(self._resolve_qc_html()), js_api=self._api,
             width=QC_WINDOW_WIDTH, height=QC_WINDOW_HEIGHT, min_size=QC_MIN_SIZE,
-            on_top=True, background_color="#0F1A1D" if theme == "dark" else "#EDF5F5", text_select=True,
+            on_top=True, background_color="#0F1A1D" if theme == "dark" else "#DCE5E6", text_select=True,
         )
 
         def _on_closing():
