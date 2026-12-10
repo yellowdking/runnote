@@ -25,6 +25,39 @@ SAFE_EXTERNAL_DOC_EXTS: frozenset[str] = frozenset({
     ".docx", ".doc", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".pdf", ".txt", ".md", ".rtf",
 })
 
+_MEDIA_MIME_EXT: dict[str, tuple[str, str]] = {
+    "image/gif": ("image/gif", ".gif"),
+    "image/png": ("image/png", ".png"),
+    "image/jpeg": ("image/jpeg", ".jpg"),
+    "image/jpg": ("image/jpeg", ".jpg"),
+    "image/webp": ("image/webp", ".webp"),
+    "image/bmp": ("image/bmp", ".bmp"),
+    "image/svg+xml": ("image/svg+xml", ".svg"),
+    "image/avif": ("image/avif", ".avif"),
+}
+
+
+def _sniff_media_mime_and_ext(raw: bytes, stored_mime: str = "", file_name: str = "") -> tuple[str, str]:
+    """Sniff image/GIF MIME type and file extension from magic bytes first, then declared metadata."""
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", ".gif"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if raw.startswith(b"BM"):
+        return "image/bmp", ".bmp"
+    clean_mime = str(stored_mime or "").split(";")[0].strip().lower()
+    if clean_mime in _MEDIA_MIME_EXT:
+        return _MEDIA_MIME_EXT[clean_mime]
+    ext = Path(str(file_name or "").strip()).suffix.lower()
+    for m_val, e_val in _MEDIA_MIME_EXT.values():
+        if ext == e_val:
+            return m_val, e_val
+    return "image/png", ".png"
+
 
 class MediaOfficeApiMixin:
     """Image/GIF encrypted assets, Office document preview/edit/external launch, and PDF session management."""
@@ -94,6 +127,45 @@ class MediaOfficeApiMixin:
             return {"ok": True, "assetId": asset_id, "dataUrl": data_url, "mime": mime}
 
         return self._safe_call(_run)
+
+    def export_media_asset(
+        self,
+        asset_id: str = "",
+        file_name: str = "",
+        data_url: str = "",
+    ) -> dict[str, Any]:
+        aid = str(asset_id or "").strip().lower()
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+            try:
+                if aid:
+                    raw, stored_mime = self._vault.get_asset_bytes(aid)
+                elif data_url:
+                    raw, stored_mime = _decode_data_url(str(data_url), fallback_mime="image/png")
+                else:
+                    return _err("缺少图片资源", code="ASSET_ERROR")
+            except Exception as exc:
+                return _err(str(exc) or "读取图片失败", code="ASSET_ERROR")
+
+        mime, ext = _sniff_media_mime_and_ext(raw, stored_mime, file_name)
+        clean_in = unicodedata.normalize("NFC", os.path.basename((file_name or "").strip()))
+        clean_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clean_in).rstrip(". ")
+        stem = Path(clean_base).stem if clean_base else f"runnote_{'gif' if ext == '.gif' else 'image'}_{aid[:8] or 'media'}"
+        safe_name = f"{stem}{ext}"
+        kind_label = "动图" if ext == ".gif" else "图片"
+        chosen = self._pick_save_path(safe_name, (f"{kind_label} (*{ext})", "所有文件 (*.*)"))
+        if not chosen:
+            return _err("已取消", code="CANCELLED", cancelled=True)
+        with self._lock:
+            if not self._vault.is_unlocked:
+                return _err("请先解锁", code="VAULT_LOCKED")
+        try:
+            atomic_write_bytes(Path(chosen), raw)
+            diag_logger.record("DOC", "MEDIA-EXPORT", "export_media_asset", ok=True, detail=ext)
+            return {"ok": True, "path": chosen, "mime": mime, "ext": ext, "sizeBytes": len(raw)}
+        except OSError as exc:
+            return _err(str(exc) or "保存失败", code="IO_ERROR")
 
     def replace_note_asset(
         self,

@@ -88,7 +88,7 @@ html[data-platform="macos"] body {
 .btn-primary {
   background: var(--accent);
   color: var(--on-accent);
-  box-shadow: 0 4px 14px rgba(75, 139, 120, 0.28), var(--glaze-top);
+  box-shadow: 0 4px 14px rgba(46, 139, 138, 0.28), var(--glaze-top);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -260,7 +260,7 @@ html[data-platform="macos"] body {
   height: 460px;
   right: -120px;
   bottom: -140px;
-  background: radial-gradient(circle, var(--amber-soft) 0%, transparent 72%);
+  background: radial-gradient(circle, var(--info-soft) 0%, transparent 72%);
 }
 
 [data-theme="dark"] .auth-blob {
@@ -777,7 +777,7 @@ html[data-platform="macos"] body {
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  box-shadow: 0 3px 10px rgba(75, 139, 120, 0.25), var(--glaze-top);
+  box-shadow: 0 3px 10px rgba(46, 139, 138, 0.25), var(--glaze-top);
   transition: background var(--dur-fast) var(--ease-run), transform var(--dur-fast) var(--ease-run);
   flex-shrink: 0;
 }
@@ -1810,7 +1810,7 @@ html[data-platform="macos"] body {
   height: 176px;
   padding: 10px;
   border-radius: var(--radius-card);
-  background: #FCFBF8;
+  background: #F7FCFC;
   border: 1px solid var(--border-soft);
   box-shadow: var(--shadow-sm);
   display: flex;
@@ -2416,7 +2416,7 @@ body.is-dragging-text-img * {
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
   border: 1.5px dashed var(--accent-ring);
-  box-shadow: -8px 16px 40px rgba(28, 40, 34, 0.14), 0 4px 12px rgba(28, 40, 34, 0.06), var(--glaze-top);
+  box-shadow: -8px 16px 40px rgba(16, 46, 52, 0.14), 0 4px 12px rgba(16, 46, 52, 0.06), var(--glaze-top);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3047,7 +3047,9 @@ body.is-dragging-text-img * {
   position: fixed;
   inset: 0;
   z-index: 2100;
-  background: rgba(14, 18, 16, 0.92);
+  background: rgba(8, 20, 24, 0.90);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3068,7 +3070,7 @@ body.is-dragging-text-img * {
   max-width: 92vw;
   max-height: 88vh;
   object-fit: contain;
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
   transform-origin: center center;
   will-change: transform;
@@ -3078,14 +3080,17 @@ body.is-dragging-text-img * {
   position: fixed;
   top: 18px;
   right: 22px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 8px;
+  padding: 5px 10px;
   border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-soft);
-  box-shadow: var(--shadow-md);
+  background: var(--bg-pill);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md), var(--glaze-top);
 }
 
 /* 锁定预览与演示标注舞台 */
@@ -4486,7 +4491,7 @@ body.is-dragging-text-img * {
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(75, 139, 120, 0.14);
+  background: var(--accent-soft);
   color: var(--accent);
   font-size: 11.5px;
   font-weight: 500;
@@ -4504,7 +4509,7 @@ body.is-dragging-text-img * {
 .rn-video-stage {
   border-radius: 10px;
   overflow: hidden;
-  background: #161b19;
+  background: #0F1A1D;
 }
 .rn-video-player {
   display: block;

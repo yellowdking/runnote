@@ -780,11 +780,12 @@ export function createEditor(container, note, ctx) {
   `;
   wrap.appendChild(selPill);
 
-  // 图片悬停/选中操作胶囊 (预览 / 识表 / 识图 / 删除)
+  // 图片悬停/选中操作胶囊 (预览 / 下载 / 识表 / 识图 / 删除)
   const imgActionsPill = document.createElement('div');
   imgActionsPill.className = 'text-image-actions hidden';
   imgActionsPill.innerHTML = `
     <button type="button" class="text-tool-btn" data-img-act="preview"><span>预览</span></button>
+    <button type="button" class="text-tool-btn" data-img-act="download"><span>下载</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr-table"><span>识表</span></button>
     <button type="button" class="text-tool-btn" data-img-act="ocr">${icons.ui('scan', 13)}<span>识图</span></button>
     <button type="button" class="text-tool-btn danger-text" data-img-act="delete"><span>删除</span></button>
@@ -813,10 +814,36 @@ export function createEditor(container, note, ctx) {
     }
   }
 
-  function openLightbox(src) {
+  function openLightbox(src, meta = {}) {
     if (!src) return;
     closeLightbox();
-    activeLightbox = openZoomLightbox(src, icons);
+    activeLightbox = openZoomLightbox(src, icons, { onDownload: meta.onDownload });
+  }
+
+  async function downloadFigureMedia(fig, srcOverride = '') {
+    const imgEl = fig?.querySelector('img');
+    const assetId = fig?.dataset?.assetId || imgEl?.dataset?.assetId || '';
+    const src = srcOverride || imgEl?.getAttribute('src') || '';
+    const isGif = isGifFigure(fig) || /^data:image\/gif/i.test(src);
+    const shortId = (assetId || Date.now().toString(36)).slice(0, 8);
+    const suggestedName = isGif ? `runnote_gif_${shortId}.gif` : `runnote_img_${shortId}.png`;
+    const fn = ctx.api?.export_media_asset || ctx.api?.exportMediaAsset;
+    if (typeof fn === 'function') {
+      const res = await fn(assetId, suggestedName, assetId ? '' : src);
+      if (res?.ok) ctx.onNotify?.('已保存', 'info');
+      else if (!res?.cancelled) ctx.onNotify?.(res?.error || '保存失败', 'error');
+      return;
+    }
+    const dataUrl = src || (await resolveFigureDataUrl(fig));
+    if (!dataUrl) {
+      ctx.onNotify?.('保存失败', 'error');
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = suggestedName;
+    a.click();
+    ctx.onNotify?.('已保存', 'info');
   }
 
   const MAX_OCR_FILE_BYTES = 15 * 1024 * 1024;
@@ -1280,7 +1307,18 @@ export function createEditor(container, note, ctx) {
     const targetFig = hoveredFigure || editable.querySelector('figure.text-image-wrap.is-selected');
     if (!act || !targetFig) return;
     if (act === 'preview' || act === 'zoom') {
-      openLightbox(targetFig.querySelector('img')?.getAttribute('src'));
+      const src = targetFig.querySelector('img')?.getAttribute('src');
+      if (src) {
+        openLightbox(src, { onDownload: () => downloadFigureMedia(targetFig, src) });
+      } else {
+        resolveFigureDataUrl(targetFig).then((resolved) => {
+          if (resolved && !destroyed) {
+            openLightbox(resolved, { onDownload: () => downloadFigureMedia(targetFig, resolved) });
+          }
+        });
+      }
+    } else if (act === 'download') {
+      downloadFigureMedia(targetFig);
     } else if (act === 'crop') {
       runCropOnFigure(targetFig);
     } else if (act === 'ocr-table') {
@@ -2374,10 +2412,12 @@ export function createEditor(container, note, ctx) {
     onPreviewFigure: (fig) => {
       const src = fig?.querySelector('img')?.getAttribute('src');
       if (src) {
-        openLightbox(src);
+        openLightbox(src, { onDownload: () => downloadFigureMedia(fig, src) });
       } else {
         resolveFigureDataUrl(fig).then((resolved) => {
-          if (resolved && !destroyed) openLightbox(resolved);
+          if (resolved && !destroyed) {
+            openLightbox(resolved, { onDownload: () => downloadFigureMedia(fig, resolved) });
+          }
         });
       }
     },
@@ -2621,7 +2661,16 @@ export function createEditor(container, note, ctx) {
     const fig = e.target.closest('.text-image-wrap');
     const img = fig?.querySelector('img');
     if (img && !imageLayoutCtrl.shouldSuppressImageClick()) {
-      openLightbox(img.getAttribute('src'));
+      const src = img.getAttribute('src');
+      if (src) {
+        openLightbox(src, { onDownload: () => downloadFigureMedia(fig, src) });
+      } else {
+        resolveFigureDataUrl(fig).then((resolved) => {
+          if (resolved && !destroyed) {
+            openLightbox(resolved, { onDownload: () => downloadFigureMedia(fig, resolved) });
+          }
+        });
+      }
     }
   };
 
@@ -2750,11 +2799,11 @@ export function createEditor(container, note, ctx) {
     g.scale(2, 2);
 
     const isDark = theme === 'dark';
-    g.fillStyle = isDark ? '#161B19' : '#F4F2EC';
+    g.fillStyle = isDark ? '#0F1A1D' : '#EDF5F5';
     g.fillRect(0, 0, w, h);
 
-    // 圆角羊脂/墨玉纸面
-    g.fillStyle = isDark ? '#212A26' : '#FCFBF8';
+    // 圆角冰玉纸面
+    g.fillStyle = isDark ? '#18292E' : '#F7FCFC';
     g.beginPath();
     if (typeof g.roundRect === 'function') {
       g.roundRect(28, 28, w - 56, h - 56, 22);
@@ -2768,15 +2817,15 @@ export function createEditor(container, note, ctx) {
       g.closePath();
     }
     g.fill();
-    g.strokeStyle = isDark ? 'rgba(220,236,228,0.12)' : 'rgba(45,58,52,0.1)';
+    g.strokeStyle = isDark ? 'rgba(176,232,236,0.14)' : 'rgba(24,72,78,0.10)';
     g.lineWidth = 1;
     g.stroke();
 
-    g.fillStyle = isDark ? '#6BB39B' : '#4B8B78';
+    g.fillStyle = isDark ? '#5CC6C4' : '#2E8B8A';
     g.font = `600 22px ${CANVAS_FONT_SANS}`;
     g.fillText(note.title || '润记图文笔记', 58, 82);
 
-    g.fillStyle = isDark ? '#E7EFEA' : '#232B27';
+    g.fillStyle = isDark ? '#E6F4F5' : '#142A2E';
     g.font = `15px ${CANVAS_FONT_SANS}`;
     let y = 122;
     for (const line of lines) {
@@ -2788,10 +2837,10 @@ export function createEditor(container, note, ctx) {
 
   async function exportSVG() {
     const isDark = theme === 'dark';
-    const bg = isDark ? '#161B19' : '#F4F2EC';
-    const card = isDark ? '#212A26' : '#FCFBF8';
-    const fg = isDark ? '#E7EFEA' : '#232B27';
-    const accent = isDark ? '#6BB39B' : '#4B8B78';
+    const bg = isDark ? '#0F1A1D' : '#EDF5F5';
+    const card = isDark ? '#18292E' : '#F7FCFC';
+    const fg = isDark ? '#E6F4F5' : '#142A2E';
+    const accent = isDark ? '#5CC6C4' : '#2E8B8A';
     const lines = (extractCleanPlainText(editable).trim() || '（空白图文笔记）').split('\n').slice(0, 26);
     const h = Math.max(460, 140 + lines.length * 28);
     const tspans = lines

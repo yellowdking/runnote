@@ -41,9 +41,9 @@ FAST_KDF = {
 }
 
 EXPECTED_IOS_VENDORED_SHA256: dict[str, str] = {
-    "web/styles/tokens.css": "A8A4D6080933824FF494207F6CA331D183ED68A27383B24D002E2B6A9474E900",
-    "web/styles/editors.css": "4E3DD6353EA01DE4C30298F6724B7B5FEC8A857C28FF7390C6A43A1EEA036C5E",
-    "web/js/icons.js": "1DAA08CD1665F23D9FB0790A0DD015B166D0A3CD89CC1D5026FEC4EBD649DB1B",
+    "web/styles/tokens.css": "F586F0DE6466F9C72C99F9AFBCD7DEB7C1D48C9D65147AA543CD9D3A56E603A2",
+    "web/styles/editors.css": "B751C3B7C7BA9ABF137A1D313AFB6F745612A24BA3BBEF87E26439A55167B9CC",
+    "web/js/icons.js": "FD66F14C81A3A7666D3E6B008AF7D1AFD1F474EDE07F0ED4135C187718E18087",
     "web/js/editors/sketch-editor.js": "650175874C9D33BB70B3618948DCCF58034E39E7FE4F9E531C29E0B528802BAA",
     "web/js/editors/mindmap-editor.js": "BC4A09B65DB153A33649C3C6DDBA37F8D3D69214CB73A9284C731D84811ED44B",
     "web/js/editors/topology-editor.js": "F3F5C5C6112EAFC2EDF1577F09EFEF1AD95735EF0E579ABA5AD9F8C1FDD8E7E9",
@@ -270,8 +270,8 @@ class TestV460ImageZoomAndSmartOcr(unittest.TestCase):
         self.assertIn("“跨行引用。”", st_res["richHtml"])
 
     def test_04_v460_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.5")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.5")
+        self.assertEqual(runnote.__version__, "4.9.6")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.6")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()

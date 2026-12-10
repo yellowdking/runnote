@@ -980,8 +980,8 @@
 
 .ocr-dark-btn:hover,
 .ocr-dark-btn.active {
-  background: rgba(75, 139, 120, 0.32) !important;
-  border-color: #4B8B78 !important;
+  background: rgba(46, 139, 138, 0.34) !important;
+  border-color: #5CC6C4 !important;
   color: #FFFFFF !important;
 }
 
@@ -1027,7 +1027,7 @@
 
 .ocr-crop-poly {
   fill: none;
-  stroke: #4B8B78;
+  stroke: #5CC6C4;
   stroke-width: 3;
   vector-effect: non-scaling-stroke;
 }
@@ -1050,7 +1050,7 @@
   transform: translate(-50%, -50%);
   border-radius: 50%;
   border: 2.5px solid #FFFFFF;
-  background: rgba(75, 139, 120, 0.85);
+  background: rgba(46, 139, 138, 0.88);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
   cursor: grab;
 }
@@ -1061,7 +1061,7 @@
   height: 8px;
   border-radius: 6px;
   border: 1.5px solid #FFFFFF;
-  background: rgba(75, 139, 120, 0.85);
+  background: rgba(46, 139, 138, 0.88);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
   cursor: move;
 }
@@ -1094,7 +1094,7 @@
 }
 
 .ocr-dark-tabs .ocr-fmt-btn.active {
-  background: #4B8B78;
+  background: #2E8B8A;
   color: #FFFFFF;
 }
 
@@ -1166,9 +1166,9 @@
 
 .pdf-zone-box {
   position: absolute;
-  border: 2px solid var(--z-color, #4B8B78);
-  background: rgba(75, 139, 120, 0.14);
-  background: color-mix(in srgb, var(--z-color, #4B8B78) 14%, transparent);
+  border: 2px solid var(--z-color, #2E8B8A);
+  background: rgba(46, 139, 138, 0.14);
+  background: color-mix(in srgb, var(--z-color, #2E8B8A) 14%, transparent);
   box-sizing: border-box;
   cursor: move;
 }
@@ -1179,7 +1179,7 @@
   left: 2px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--z-color, #4B8B78);
+  background: var(--z-color, #2E8B8A);
   color: #fff;
   font-size: 10.5px;
   font-weight: 600;
@@ -1192,7 +1192,7 @@
   height: 9px;
   border-radius: 50%;
   background: #fff;
-  border: 2px solid var(--z-color, #4B8B78);
+  border: 2px solid var(--z-color, #2E8B8A);
 }
 .pdf-zone-grip[data-dir="nw"] { top: -5px; left: -5px; cursor: nwse-resize; }
 .pdf-zone-grip[data-dir="n"]  { top: -5px; left: calc(50% - 4.5px); cursor: ns-resize; }
@@ -1251,7 +1251,7 @@
 }
 
 .pdf-zone-chip.active {
-  background: var(--accent-soft, rgba(75, 139, 120, 0.14));
+  background: var(--accent-soft, rgba(46, 139, 138, 0.14));
   background: color-mix(in srgb, var(--z-color) 16%, var(--bg-surface));
   border-color: var(--z-color);
   color: var(--z-color);

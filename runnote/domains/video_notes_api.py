@@ -48,11 +48,11 @@ def _encode_pil_poster_jpeg(pil_img: Any) -> tuple[bytes, int, int]:
 def _make_default_poster_jpeg(width: int = 640, height: int = 360) -> tuple[bytes, int, int]:
     from PIL import Image, ImageDraw  # type: ignore
 
-    canvas = Image.new("RGB", (width, height), (36, 46, 42))
+    canvas = Image.new("RGB", (width, height), (20, 42, 46))
     draw = ImageDraw.Draw(canvas)
     cx, cy = width // 2, height // 2
-    draw.ellipse((cx - 38, cy - 38, cx + 38, cy + 38), fill=(75, 139, 120))
-    draw.polygon([(cx - 12, cy - 18), (cx - 12, cy + 18), (cx + 18, cy)], fill=(252, 251, 248))
+    draw.ellipse((cx - 38, cy - 38, cx + 38, cy + 38), fill=(46, 139, 138))
+    draw.polygon([(cx - 12, cy - 18), (cx - 12, cy + 18), (cx + 18, cy)], fill=(245, 255, 255))
     buf = io.BytesIO()
     canvas.save(buf, format="JPEG", quality=84)
     return buf.getvalue(), width, height

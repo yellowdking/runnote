@@ -218,7 +218,7 @@ _ICON_MASTER_CACHE: dict[tuple[bool, int], Any] = {}
 
 
 def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 1024):
-    """Render supersampled celadon-jade squircle + rice-paper notebook & stylus RGBA master."""
+    """Render supersampled glacial-jade squircle + beautified RunNote monogram RGBA master."""
     key = (bool(compact), int(master_size))
     cached = _ICON_MASTER_CACHE.get(key)
     if cached is not None:
@@ -249,14 +249,14 @@ def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 102
         ins = np.minimum(np.maximum(ax, ays), 0.0)
         sdf_sh = ((dx ** p + dys ** p) ** (1.0 / p)) - rad + ins
         sh_a = (np.clip(1.0 - np.maximum(sdf_sh, 0.0) / (S * 0.032), 0.0, 1.0) ** 2.2) * np.where(
-            sdf_bg > -1.0, 0.20, 0.0
+            sdf_bg > -1.0, 0.22, 0.0
         )
         canvas = Image.fromarray(
             np.dstack(
                 [
-                    np.full((S, S), 12, dtype=np.uint8),
+                    np.full((S, S), 8, dtype=np.uint8),
                     np.full((S, S), 26, dtype=np.uint8),
-                    np.full((S, S), 22, dtype=np.uint8),
+                    np.full((S, S), 30, dtype=np.uint8),
                     (sh_a * 255).astype(np.uint8),
                 ]
             ),
@@ -265,21 +265,28 @@ def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 102
 
     aa_w = max(1.0, S / 256.0)
     bg_alpha = np.clip(0.5 - sdf_bg / aa_w, 0.0, 1.0)
-    t_diag = np.clip(((xx - (cx - half)) + (yy - (cy - half)) * 1.15) / (2.15 * 2.0 * half), 0.0, 1.0)
-    glow_d = np.sqrt(((xx - S * 0.30) / (S * 0.62)) ** 2 + ((yy - S * 0.24) / (S * 0.58)) ** 2)
-    glow = np.clip(1.0 - glow_d, 0.0, 1.0) ** 1.8
+    t_diag = np.clip(((xx - (cx - half)) + (yy - (cy - half)) * 1.08) / (2.08 * 2.0 * half), 0.0, 1.0)
+    glow_d = np.sqrt(((xx - S * 0.28) / (S * 0.62)) ** 2 + ((yy - S * 0.22) / (S * 0.56)) ** 2)
+    glow = np.clip(1.0 - glow_d, 0.0, 1.0) ** 1.9
 
-    r_bg = 94.0 * (1.0 - t_diag) + 38.0 * t_diag + 22.0 * glow
-    g_bg = 165.0 * (1.0 - t_diag) + 92.0 * t_diag + 24.0 * glow
-    b_bg = 143.0 * (1.0 - t_diag) + 78.0 * t_diag + 19.0 * glow
+    # Glacial-jade gradient ("冰玉底釉"): #7DD0CE -> #2E8B8A -> #154752
+    r_bg = 96.0 * (1.0 - t_diag) + 21.0 * t_diag + 34.0 * glow
+    g_bg = 192.0 * (1.0 - t_diag) + 76.0 * t_diag + 32.0 * glow
+    b_bg = 190.0 * (1.0 - t_diag) + 86.0 * t_diag + 30.0 * glow
+
+    # Translucent glacial facet sheen across upper-left diagonal
+    sheen = np.clip(1.0 - ((xx + yy * 0.85) / (S * 1.15)), 0.0, 1.0) ** 2.4 * 0.14
+    r_bg = r_bg * (1.0 - sheen) + 230.0 * sheen
+    g_bg = g_bg * (1.0 - sheen) + 252.0 * sheen
+    b_bg = b_bg * (1.0 - sheen) + 252.0 * sheen
 
     inner_gate = np.clip((-sdf_bg - S * 0.004) / (S * 0.008), 0.0, 1.0)
     rim_band = np.clip(1.0 - np.abs(sdf_bg + S * 0.011) / (S * 0.008), 0.0, 1.0) * inner_gate
-    top_w = np.clip(1.0 - (yy - (cy - half)) / (half * 1.25), 0.0, 1.0)
-    rim = rim_band * top_w * 0.24
-    r_bg = np.clip(r_bg * (1.0 - rim) + 220.0 * rim, 0, 255)
-    g_bg = np.clip(g_bg * (1.0 - rim) + 242.0 * rim, 0, 255)
-    b_bg = np.clip(b_bg * (1.0 - rim) + 234.0 * rim, 0, 255)
+    top_w = np.clip(1.0 - (yy - (cy - half)) / (half * 1.30), 0.0, 1.0)
+    rim = rim_band * top_w * 0.34
+    r_bg = np.clip(r_bg * (1.0 - rim) + 226.0 * rim, 0, 255)
+    g_bg = np.clip(g_bg * (1.0 - rim) + 252.0 * rim, 0, 255)
+    b_bg = np.clip(b_bg * (1.0 - rim) + 252.0 * rim, 0, 255)
 
     bg_img = Image.fromarray(
         np.dstack(
@@ -294,126 +301,83 @@ def _render_runnote_icon_master(*, compact: bool = False, master_size: int = 102
     )
     canvas = Image.alpha_composite(canvas, bg_img)
 
-    card_x0 = int(S * (0.225 if compact else 0.252))
-    card_y0 = int(S * (0.188 if compact else 0.212))
-    card_x1 = int(S * (0.750 if compact else 0.728))
-    card_y1 = int(S * (0.815 if compact else 0.792))
-    card_r = int(S * 0.084)
+    # Canonical 108-unit monogram coordinates mapped onto S x S
+    scale = S / 108.0
+    if compact:
+        # Slightly bolder & wider proportions for <=32px taskbar/tray legibility
+        lx, rx = 43.0 * scale, 65.0 * scale
+        ty, by = 24.5 * scale, 83.5 * scale
+        hx0, hx1, hy = 24.5 * scale, 83.5 * scale, 54.0 * scale
+        c1 = (75.2 * scale, 37.8 * scale)
+        c2 = (32.8 * scale, 70.2 * scale)
+        stroke_w = max(2, int(round(6.6 * scale)))
+    else:
+        lx, rx = 44.5 * scale, 63.5 * scale
+        ty, by = 26.5 * scale, 81.5 * scale
+        hx0, hx1, hy = 27.5 * scale, 80.5 * scale, 54.0 * scale
+        c1 = (73.8 * scale, 38.8 * scale)
+        c2 = (34.2 * scale, 69.2 * scale)
+        stroke_w = max(3, int(round(5.4 * scale)))
 
-    card_sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(card_sh).rounded_rectangle(
-        [card_x0, card_y0 + int(S * 0.020), card_x1, card_y1 + int(S * 0.022)],
-        radius=card_r,
-        fill=(14, 38, 31, 82),
-    )
-    card_sh = card_sh.filter(ImageFilter.GaussianBlur(radius=S * 0.018))
-    sh_arr = np.array(card_sh)
-    sh_arr[..., 3] = (sh_arr[..., 3].astype(np.float32) * bg_alpha).astype(np.uint8)
-    canvas = Image.alpha_composite(canvas, Image.fromarray(sh_arr, mode="RGBA"))
+    def _qbez(p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], n: int = 48):
+        pts = []
+        for i in range(n + 1):
+            t = i / n
+            mt = 1.0 - t
+            pts.append(
+                (
+                    mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0],
+                    mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1],
+                )
+            )
+        return pts
 
-    card_mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(card_mask).rounded_rectangle([card_x0, card_y0, card_x1, card_y1], radius=card_r, fill=255)
-    cm = np.array(card_mask, dtype=np.float32) / 255.0
-    ct = np.clip((yy - card_y0) / max(1.0, (card_y1 - card_y0)), 0.0, 1.0)
-    card_img = Image.fromarray(
-        np.dstack(
-            [
-                (253.0 * (1.0 - ct) + 243.0 * ct).astype(np.uint8),
-                (251.0 * (1.0 - ct) + 240.0 * ct).astype(np.uint8),
-                (247.0 * (1.0 - ct) + 231.0 * ct).astype(np.uint8),
-                (cm * 255).astype(np.uint8),
-            ]
-        ),
-        mode="RGBA",
-    )
-    canvas = Image.alpha_composite(canvas, card_img)
+    top_right_curve = _qbez((rx, ty), c1, (hx1, hy))
+    bottom_left_curve = _qbez((hx0, hy), c2, (lx, by))
 
-    fg = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    dfg = ImageDraw.Draw(fg)
-    bm_x0 = card_x0 + int(S * 0.068)
-    bm_w = int(S * (0.064 if compact else 0.056))
-    bm_y1 = card_y0 + int(S * 0.114)
-    dfg.polygon(
-        [
-            (bm_x0, card_y0),
-            (bm_x0 + bm_w, card_y0),
-            (bm_x0 + bm_w, bm_y1),
-            (bm_x0 + bm_w // 2, bm_y1 - int(S * 0.025)),
-            (bm_x0, bm_y1),
-        ],
-        fill=(75, 139, 120, 238),
-    )
+    # Translucent crystalline facet fills inside symmetric wings
+    facets = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    df = ImageDraw.Draw(facets)
+    df.polygon(top_right_curve + [(rx, hy)], fill=(230, 253, 253, 74))
+    df.polygon(bottom_left_curve + [(lx, hy)], fill=(208, 248, 250, 58))
+    canvas = Image.alpha_composite(canvas, facets)
 
-    lx0 = card_x0 + int(S * 0.082)
-    lh = int(S * (0.044 if compact else 0.037))
-    lr = lh // 2
-    cw = card_x1 - card_x0
-    for ry, rw, col in (
-        (0.240, 0.76, (56, 110, 94, 232)),
-        (0.362, 0.69, (72, 134, 116, 204)),
-        (0.484, 0.50, (72, 134, 116, 185)),
-    ):
-        ly = card_y0 + int((card_y1 - card_y0) * ry)
-        dfg.rounded_rectangle([lx0, ly, card_x0 + int(cw * rw), ly + lh], radius=lr, fill=col)
-    canvas = Image.alpha_composite(canvas, fg)
+    def _draw_capsule_polyline(draw_obj, pts: list[tuple[float, float]], width: int, fill):
+        r = width * 0.5
+        if len(pts) >= 2:
+            draw_obj.line(pts, fill=fill, width=width, joint="curve")
+        for px, py in (pts[0], pts[-1]):
+            draw_obj.ellipse([px - r, py - r, px + r, py + r], fill=fill)
 
-    PW = int(S * 0.58)
-    pen_up = Image.new("RGBA", (PW, PW), (0, 0, 0, 0))
-    dp = ImageDraw.Draw(pen_up)
-    pcx = PW // 2
-    bw = int(S * (0.102 if compact else 0.090))
-    hbw = bw // 2
-    top_y, fer_y, nib_y = int(PW * 0.10), int(PW * 0.64), int(PW * 0.85)
-    dp.rounded_rectangle([pcx - hbw, top_y, pcx + hbw, fer_y + int(S * 0.02)], radius=hbw, fill=(32, 54, 47, 255))
-    dp.rounded_rectangle([pcx - hbw, top_y, pcx + hbw, top_y + int(S * 0.088)], radius=hbw, fill=(218, 156, 98, 255))
-    dp.rectangle([pcx - hbw, top_y + int(S * 0.052), pcx + hbw, top_y + int(S * 0.088)], fill=(200, 138, 82, 255))
-    dp.rounded_rectangle(
-        [pcx - hbw + int(S * 0.014), top_y + int(S * 0.102), pcx - int(S * 0.008), fer_y - int(S * 0.024)],
-        radius=int(S * 0.010),
-        fill=(102, 162, 143, 96),
-    )
-    dp.rectangle([pcx - hbw, fer_y - int(S * 0.026), pcx + hbw, fer_y + int(S * 0.006)], fill=(224, 164, 108, 255))
-    dp.polygon(
-        [
-            (pcx - hbw + int(S * 0.006), fer_y + int(S * 0.006)),
-            (pcx + hbw - int(S * 0.006), fer_y + int(S * 0.006)),
-            (pcx + int(S * 0.014), nib_y - int(S * 0.022)),
-            (pcx - int(S * 0.014), nib_y - int(S * 0.022)),
-        ],
-        fill=(239, 189, 134, 255),
-    )
-    dp.polygon(
-        [
-            (pcx - int(S * 0.015), nib_y - int(S * 0.026)),
-            (pcx + int(S * 0.015), nib_y - int(S * 0.026)),
-            (pcx, nib_y + int(S * 0.006)),
-        ],
-        fill=(32, 54, 47, 255),
-    )
+    strokes_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ds = ImageDraw.Draw(strokes_layer)
+    stroke_col = (244, 254, 254, 255)
+    _draw_capsule_polyline(ds, [(lx, ty), (lx, by)], stroke_w, stroke_col)
+    _draw_capsule_polyline(ds, [(rx, ty), (rx, by)], stroke_w, stroke_col)
+    _draw_capsule_polyline(ds, [(hx0, hy), (hx1, hy)], stroke_w, stroke_col)
+    _draw_capsule_polyline(ds, top_right_curve, stroke_w, stroke_col)
+    _draw_capsule_polyline(ds, bottom_left_curve, stroke_w, stroke_col)
 
-    pen_rot = pen_up.rotate(-38, resample=Image.Resampling.BICUBIC, expand=True)
-    px = int(S * 0.660) - pen_rot.width // 2
-    py = int(S * 0.570) - pen_rot.height // 2
+    # Subtle cool drop shadow beneath monogram strokes
+    if not compact:
+        sh_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        sh_alpha = strokes_layer.getchannel("A").point(lambda a: int(a * 0.34))
+        sh_tinted = Image.merge(
+            "RGBA",
+            (
+                Image.new("L", (S, S), 7),
+                Image.new("L", (S, S), 30),
+                Image.new("L", (S, S), 36),
+                sh_alpha,
+            ),
+        )
+        sh_layer.paste(sh_tinted, (0, int(round(1.6 * scale))))
+        sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=S * 0.012))
+        sh_arr = np.array(sh_layer)
+        sh_arr[..., 3] = (sh_arr[..., 3].astype(np.float32) * bg_alpha).astype(np.uint8)
+        canvas = Image.alpha_composite(canvas, Image.fromarray(sh_arr, mode="RGBA"))
 
-    pen_sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    sh_p = Image.merge(
-        "RGBA",
-        (
-            Image.new("L", pen_rot.size, 12),
-            Image.new("L", pen_rot.size, 28),
-            Image.new("L", pen_rot.size, 24),
-            pen_rot.getchannel("A").point(lambda a: int(a * 0.34)),
-        ),
-    )
-    pen_sh.paste(sh_p, (px + int(S * 0.008), py + int(S * 0.020)), sh_p)
-    pen_sh = pen_sh.filter(ImageFilter.GaussianBlur(radius=S * 0.014))
-    psa = np.array(pen_sh)
-    psa[..., 3] = (psa[..., 3].astype(np.float32) * bg_alpha).astype(np.uint8)
-    canvas = Image.alpha_composite(canvas, Image.fromarray(psa, mode="RGBA"))
-
-    pen_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    pen_layer.paste(pen_rot, (px, py), pen_rot)
-    result = Image.alpha_composite(canvas, pen_layer)
+    result = Image.alpha_composite(canvas, strokes_layer)
     _ICON_MASTER_CACHE[key] = result
     return result
 

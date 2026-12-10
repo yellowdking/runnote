@@ -130,7 +130,7 @@ console.log(JSON.stringify({{ placements, parsed, formatted, formattedFlush }}))
             self.assertEqual(out["formatted"], "图例|w=42,wrap=left,x=29.5,y=118")
             self.assertEqual(out["formattedFlush"], "图例|w=45,wrap=left")
 
-        self.assertEqual(runnote.__version__, "4.9.5")
+        self.assertEqual(runnote.__version__, "4.9.6")
 
 
 if __name__ == "__main__":

@@ -459,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         width=1280,
         height=820,
         min_size=(960, 640),
-        background_color="#F4F2EC",
+        background_color="#EDF5F5",
         text_select=True,
     )
     api.attach_window(window)

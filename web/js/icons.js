@@ -4,30 +4,30 @@
  */
 
 export const PALETTE = [
-  { key: 'ink', name: '墨玉', light: '#2B3530', dark: '#E7EFEA' },
-  { key: 'jade', name: '青瓷', light: '#4B8B78', dark: '#6BB39B' },
-  { key: 'blue', name: '远山蓝', light: '#4E7FA8', dark: '#6FA2CC' },
-  { key: 'amber', name: '琥珀', light: '#C88A52', dark: '#DFA26A' },
+  { key: 'ink', name: '寒墨', light: '#142A2E', dark: '#E6F4F5' },
+  { key: 'jade', name: '冰玉', light: '#2E8B8A', dark: '#5CC6C4' },
+  { key: 'blue', name: '冰川蓝', light: '#387CA6', dark: '#66B0DC' },
+  { key: 'amber', name: '琥珀', light: '#C4884E', dark: '#E0A36A' },
   { key: 'rose', name: '胭脂', light: '#C4686D', dark: '#DC8388' },
   { key: 'plum', name: '藕荷', light: '#8772A8', dark: '#A893C7' },
-  { key: 'bamboo', name: '竹青', light: '#6C9A5E', dark: '#86B778' },
-  { key: 'stone', name: '浅石', light: '#8F9994', dark: '#9FAEA7' },
+  { key: 'bamboo', name: '翠竹', light: '#549674', dark: '#7BC29E' },
+  { key: 'stone', name: '雾石', light: '#7B999E', dark: '#94B5BA' },
 ];
 
 export function getPaletteColor(key, theme = 'light') {
-  if (!key) return theme === 'dark' ? '#6BB39B' : '#4B8B78';
+  if (!key) return theme === 'dark' ? '#5CC6C4' : '#2E8B8A';
   const found = PALETTE.find((p) => p.key === key);
   if (found) return theme === 'dark' ? found.dark : found.light;
-  // 若传入自定义 hex 且等于浅色墨玉，深色模式自动反色
-  if (theme === 'dark' && key.toUpperCase() === '#2B3530') return '#E7EFEA';
-  if (theme === 'light' && key.toUpperCase() === '#E7EFEA') return '#2B3530';
+  // 若传入自定义 hex 且等于浅色寒墨，深色模式自动反色
+  if (theme === 'dark' && key.toUpperCase() === '#142A2E') return '#E6F4F5';
+  if (theme === 'light' && key.toUpperCase() === '#E6F4F5') return '#142A2E';
   return key;
 }
 
 const S = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
 
 export const UI_ICONS = {
-  logo: `<svg viewBox="0 0 28 28" fill="none"><rect x="3" y="4" width="22" height="20" rx="9" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.9"/><path d="M9.5 11.5c1.5-2 4-2.8 6.5-1.8M9.5 16.5c2 1.2 5.5 1.2 8.5-1.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="19" cy="10.5" r="1.5" fill="currentColor"/></svg>`,
+  logo: `<svg viewBox="0 0 108 108" fill="none"><path d="M63.5 26.5Q73.8 38.8 80.5 54L63.5 54Z" fill="currentColor" fill-opacity="0.22"/><path d="M27.5 54Q34.2 69.2 44.5 81.5L44.5 54Z" fill="currentColor" fill-opacity="0.16"/><path d="M44.5 26.5V81.5M63.5 26.5V81.5M27.5 54H80.5M63.5 26.5Q73.8 38.8 80.5 54M27.5 54Q34.2 69.2 44.5 81.5" stroke="currentColor" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   sidebar: `<svg viewBox="0 0 24 24" ${S}><rect x="3" y="4" width="18" height="16" rx="4"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
   search: `<svg viewBox="0 0 24 24" ${S}><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-3.8-3.8"/></svg>`,
   plus: `<svg viewBox="0 0 24 24" ${S}><path d="M12 5v14M5 12h14"/></svg>`,

@@ -52,15 +52,17 @@ class TestV493DesktopUiAndInstaller(unittest.TestCase):
         pill_html = m.group(1)
 
         btns = re.findall(r"<button\b[^>]*>[\s\S]*?</button>", pill_html)
-        self.assertEqual(len(btns), 4, f"Expected exactly 4 buttons in imgActionsPill, got {len(btns)}: {pill_html}")
+        self.assertEqual(len(btns), 5, f"Expected 5 buttons in imgActionsPill, got {len(btns)}: {pill_html}")
         self.assertIn('data-img-act="preview"', btns[0])
         self.assertIn("预览", btns[0])
-        self.assertIn('data-img-act="ocr-table"', btns[1])
-        self.assertIn("识表", btns[1])
-        self.assertIn('data-img-act="ocr"', btns[2])
-        self.assertIn("识图", btns[2])
-        self.assertIn('data-img-act="delete"', btns[3])
-        self.assertIn("删除", btns[3])
+        self.assertIn('data-img-act="download"', btns[1])
+        self.assertIn("下载", btns[1])
+        self.assertIn('data-img-act="ocr-table"', btns[2])
+        self.assertIn("识表", btns[2])
+        self.assertIn('data-img-act="ocr"', btns[3])
+        self.assertIn("识图", btns[3])
+        self.assertIn('data-img-act="delete"', btns[4])
+        self.assertIn("删除", btns[4])
 
         # Wrap modes & crop button are NOT duplicated in imgActionsPill, while 区域矫正 remains inside showOcrResultCard
         self.assertNotIn("data-img-wrap=", pill_html)
@@ -78,7 +80,7 @@ class TestV493DesktopUiAndInstaller(unittest.TestCase):
                 fake_exe,
                 None,
                 fake_ico,
-                "4.9.5",
+                "4.9.6",
                 output_dir=td_path,
             )
         self.assertIn("UsePreviousAppDir=yes", iss)
@@ -94,7 +96,7 @@ class TestV493DesktopUiAndInstaller(unittest.TestCase):
 
         vp = voice_ping()
         self.assertIsInstance(vp.get("ok"), bool)
-        self.assertEqual(runnote.__version__, "4.9.5")
+        self.assertEqual(runnote.__version__, "4.9.6")
 
 
 if __name__ == "__main__":

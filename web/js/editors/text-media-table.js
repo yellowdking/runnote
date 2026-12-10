@@ -893,8 +893,9 @@ export function transcodeFileToPngDataUrl(file) {
   });
 }
 
-export function openZoomLightbox(src, icons) {
+export function openZoomLightbox(src, icons, opts = {}) {
   if (!src) return null;
+  const hasDownload = typeof opts?.onDownload === 'function';
   const lb = document.createElement('div');
   lb.className = 'lightbox-backdrop lightbox-zoomable';
   lb.innerHTML = `
@@ -905,7 +906,7 @@ export function openZoomLightbox(src, icons) {
       <button type="button" class="text-tool-btn" data-lb="out">−</button>
       <button type="button" class="text-tool-btn" data-lb="reset">100%</button>
       <button type="button" class="text-tool-btn" data-lb="in">+</button>
-      <button type="button" class="icon-btn lightbox-close" data-lb="close" title="关闭">${icons.ui('close', 16)}</button>
+      ${hasDownload ? '<button type="button" class="text-tool-btn" data-lb="download">下载</button>' : ''}
     </div>
   `;
 
@@ -919,11 +920,19 @@ export function openZoomLightbox(src, icons) {
   let startX = 0;
   let startY = 0;
   let moved = false;
+  let clickCloseTimer = null;
+
+  const clearClickClose = () => {
+    if (clickCloseTimer) {
+      clearTimeout(clickCloseTimer);
+      clickCloseTimer = null;
+    }
+  };
 
   const applyTransform = () => {
     img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
     if (resetBtn) resetBtn.textContent = `${Math.round(scale * 100)}%`;
-    stage.style.cursor = scale > 1.02 ? (panning ? 'grabbing' : 'grab') : 'zoom-in';
+    stage.style.cursor = scale > 1.02 ? (panning ? 'grabbing' : 'grab') : 'default';
   };
 
   const setScale = (next) => {
@@ -974,26 +983,47 @@ export function openZoomLightbox(src, icons) {
   stage.addEventListener('pointerup', endPan);
   stage.addEventListener('pointercancel', endPan);
 
-  img.addEventListener('dblclick', (e) => {
+  const toggleZoom = (e) => {
     e.stopPropagation();
+    clearClickClose();
     setScale(scale > 1.1 ? 1 : 2.2);
-  });
+  };
+  img.addEventListener('dblclick', toggleZoom);
+  stage.addEventListener('dblclick', toggleZoom);
 
   lb.addEventListener('click', (e) => {
     if (moved) {
       moved = false;
       return;
     }
-    const act = e.target.closest('[data-lb]')?.dataset.lb;
-    if (act === 'in') setScale(scale * 1.25);
-    else if (act === 'out') setScale(scale / 1.25);
-    else if (act === 'reset') {
-      tx = 0;
-      ty = 0;
-      setScale(1);
-    } else if (act === 'close' || e.target === lb || e.target === stage) {
-      lb.remove();
+    const toolbarBtn = e.target.closest('.lightbox-toolbar [data-lb]');
+    if (toolbarBtn) {
+      clearClickClose();
+      const act = toolbarBtn.dataset.lb;
+      if (act === 'in') setScale(scale * 1.25);
+      else if (act === 'out') setScale(scale / 1.25);
+      else if (act === 'reset') {
+        tx = 0;
+        ty = 0;
+        setScale(1);
+      } else if (act === 'download') {
+        opts.onDownload?.();
+      }
+      return;
     }
+    if (e.target.closest('.lightbox-toolbar')) {
+      clearClickClose();
+      return;
+    }
+    if (e.detail >= 2) {
+      clearClickClose();
+      return;
+    }
+    clearClickClose();
+    clickCloseTimer = setTimeout(() => {
+      clickCloseTimer = null;
+      closeLb();
+    }, 240);
   });
 
   let lbClosed = false;
@@ -1009,6 +1039,7 @@ export function openZoomLightbox(src, icons) {
   const closeLb = () => {
     if (lbClosed) return;
     lbClosed = true;
+    clearClickClose();
     window.removeEventListener('runnote:close-modals', closeLb);
     window.removeEventListener('keydown', onLbKey, true);
     origRemove();

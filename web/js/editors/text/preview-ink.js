@@ -3,11 +3,11 @@
  */
 
 export const PEN_COLORS = [
-  { key: 'red', hex: '#D94B4B' },
-  { key: 'amber', hex: '#E08A2E' },
-  { key: 'jade', hex: '#4B8B78' },
-  { key: 'blue', hex: '#3B7DD8' },
-  { key: 'ink', hex: '#232B27' },
+  { key: 'red', hex: '#C6585A' },
+  { key: 'amber', hex: '#C4884E' },
+  { key: 'jade', hex: '#2E8B8A' },
+  { key: 'blue', hex: '#387CA6' },
+  { key: 'ink', hex: '#142A2E' },
 ];
 
 export const PRESENTER_ICON_SVG =

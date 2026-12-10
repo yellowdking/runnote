@@ -16,15 +16,15 @@ DWMWCP_ROUND = 2
 THEME_DWM_COLORS = {
     "light": {
         "dark_mode": 0,
-        "caption": "#F4F2EC",
-        "text": "#232B27",
-        "border": "#E3E0D7",
+        "caption": "#EDF5F5",
+        "text": "#142A2E",
+        "border": "#C9E0E1",
     },
     "dark": {
         "dark_mode": 1,
-        "caption": "#161B19",
-        "text": "#E7EFEA",
-        "border": "#26302B",
+        "caption": "#0F1A1D",
+        "text": "#E6F4F5",
+        "border": "#22383E",
     },
 }
 

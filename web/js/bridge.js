@@ -939,6 +939,16 @@ function browserFallback(method, ...args) {
     case 'pdf_attachment_export_annotated':
     case 'export_note_pdf':
       return { ok: false, error: '仅桌面版支持 PDF 渲染与导出' };
+    case 'export_media_asset': {
+      const [assetId = '', fileName = '', dataUrl = ''] = args;
+      const resolvedUrl = (assetId && _fb.assets.get(assetId)?.dataUrl) || dataUrl;
+      if (!resolvedUrl) return { ok: false, error: '未找到图片资源' };
+      const a = document.createElement('a');
+      a.href = resolvedUrl;
+      a.download = fileName || (resolvedUrl.startsWith('data:image/gif') ? 'runnote.gif' : 'runnote.png');
+      a.click();
+      return { ok: true, path: a.download };
+    }
     case 'export_note_long_image': {
       const [, dataUrl = ''] = args;
       if (!dataUrl) return { ok: false, error: '仅桌面版支持导出长图' };
@@ -1140,6 +1150,10 @@ export const api = {
   office_save_edited: (payload, fileName = '', mime = '') =>
     callPy('office_save_edited', payload, fileName, mime),
   office_export_asset: (assetId, fileName = '') => callPy('office_export_asset', assetId, fileName),
+  export_media_asset: (assetId = '', fileName = '', dataUrl = '') =>
+    callPy('export_media_asset', assetId, fileName, dataUrl),
+  exportMediaAsset: (assetId = '', fileName = '', dataUrl = '') =>
+    callPy('export_media_asset', assetId, fileName, dataUrl),
   office_open_external: (assetId, fileName = '') => callPy('office_open_external', assetId, fileName),
   pdf_attachment_render_page: (assetId, pageIndex = 0, scale = 1.8) =>
     callPy('pdf_attachment_render_page', assetId, pageIndex, scale),

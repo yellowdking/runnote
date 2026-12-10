@@ -269,31 +269,43 @@ def parse_macos_carbon_hotkey(hotkey_str: str) -> tuple[int, int]:
 
 
 def make_template_tray_png(size: int = 36) -> bytes:
-    """Generate a crisp monochrome RGBA PNG template icon for macOS NSStatusBar (zero deps)."""
+    """Generate a crisp monochrome RGBA PNG template icon with the RunNote monogram (zero deps)."""
     s = max(16, int(size))
-    cx = cy = (s - 1) / 2.0
-    radius = s * 0.42
-    corner = s * 0.22
-    rows = bytearray()
+    sc = s / 108.0
+    lx, rx = 43.0 * sc, 65.0 * sc
+    ty, by = 24.0 * sc, 84.0 * sc
+    hx0, hx1, hy = 24.0 * sc, 84.0 * sc, 54.0 * sc
+    half_w = max(1.2, 4.2 * sc)
 
+    def _dist_seg(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+        vx, vy = x1 - x0, y1 - y0
+        l2 = vx * vx + vy * vy
+        t = max(0.0, min(1.0, ((px - x0) * vx + (py - y0) * vy) / l2)) if l2 > 0 else 0.0
+        return ((px - (x0 + t * vx)) ** 2 + (py - (y0 + t * vy)) ** 2) ** 0.5
+
+    def _sample_q(p0, p1, p2, n=16):
+        pts = []
+        for i in range(n + 1):
+            t = i / n
+            mt = 1.0 - t
+            pts.append((mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0], mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1]))
+        return [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(n)]
+
+    segs = [
+        (lx, ty, lx, by),
+        (rx, ty, rx, by),
+        (hx0, hy, hx1, hy),
+        *_sample_q((rx, ty), (75.0 * sc, 37.5 * sc), (hx1, hy)),
+        *_sample_q((hx0, hy), (33.0 * sc, 70.5 * sc), (lx, by)),
+    ]
+
+    rows = bytearray()
     for y in range(s):
         rows.append(0)
         for x in range(s):
-            dx = abs(x - cx) - (radius - corner)
-            dy = abs(y - cy) - (radius - corner)
-            outside = ((max(dx, 0.0) ** 2 + max(dy, 0.0) ** 2) ** 0.5) - corner
-            inside = min(max(dx, dy), 0.0)
-            dist = outside + inside
-            outer_a = max(0.0, min(1.0, 0.5 - dist))
-            if outer_a <= 0.0:
-                rows.extend((0, 0, 0, 0))
-                continue
-            inner_d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
-            # Carve out inner jade ring so template mask looks refined in light & dark menu bars
-            ring_band = abs(inner_d - s * 0.19)
-            cutout = max(0.0, min(1.0, (s * 0.055 - ring_band) * 1.6))
-            alpha = int(max(0.0, outer_a * (1.0 - cutout)) * 235)
-            rows.extend((0, 0, 0, alpha))
+            d = min(_dist_seg(x + 0.5, y + 0.5, x0, y0, x1, y1) for x0, y0, x1, y1 in segs)
+            cov = max(0.0, min(1.0, half_w + 0.6 - d))
+            rows.extend((0, 0, 0, int(cov * 240)))
 
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         return (

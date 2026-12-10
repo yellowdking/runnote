@@ -157,24 +157,30 @@ class TestV491WinStartupAndIcon(unittest.TestCase):
             with Image.open(ico_path) as im:
                 im256 = im.convert("RGBA")
                 self.assertEqual(im256.size, (256, 256))
-                # Outer corner (0, 0) is transparent; center paper area is warm opaque rice-paper
+                # Outer corner (0, 0) is transparent; plate is glacial-jade; center crossbar is bright ice-white
                 self.assertEqual(im256.getpixel((0, 0))[3], 0)
-                cx_px = im256.getpixel((110, 140))
-                self.assertEqual(cx_px[3], 255)
-                self.assertGreater(cx_px[0], 200)
+                plate_px = im256.getpixel((84, 84))
+                self.assertEqual(plate_px[3], 255)
+                self.assertGreater(plate_px[1], plate_px[0])
+                self.assertGreater(plate_px[2], plate_px[0])
+                stroke_px = im256.getpixel((128, 128))
+                self.assertEqual(stroke_px[3], 255)
+                self.assertGreater(stroke_px[0], 220)
+                self.assertGreater(stroke_px[1], 235)
+                self.assertGreater(stroke_px[2], 235)
 
-            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.5")
+            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.6")
             ver_txt = ver_file.read_text(encoding="utf-8")
-            self.assertIn("filevers=(4, 9, 5, 0)", ver_txt)
+            self.assertIn("filevers=(4, 9, 6, 0)", ver_txt)
             self.assertIn("StringStruct('ProductName', '润记')", ver_txt)
 
             iss = build_portable.render_windows_inno_setup_iss(
-                td_p / "RunNote.exe", None, ico_path, "4.9.5", output_dir=td_p
+                td_p / "RunNote.exe", None, ico_path, "4.9.6", output_dir=td_p
             )
             self.assertIn("CloseApplications=yes", iss)
             self.assertIn("RestartApplications=no", iss)
             self.assertIn('WorkingDir: "{app}"', iss)
-            self.assertEqual(runnote.__version__, "4.9.5")
+            self.assertEqual(runnote.__version__, "4.9.6")
 
 
 if __name__ == "__main__":
