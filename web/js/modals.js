@@ -1278,7 +1278,7 @@ export function openRelayInlineModal(noteTitle, onSaved) {
   backdrop.innerHTML = `
     <div class="modal-card" style="max-width:540px;">
       <div class="modal-header">
-        <h2 class="modal-title">配置自定义中继</h2>
+        <h2 class="modal-title">配置中继</h2>
         <button class="icon-btn" id="rly-close">${icons.ui('close', 16)}</button>
       </div>
       <div class="modal-body" style="gap:12px;">

@@ -411,7 +411,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(st["relayMode"], "builtin")
             self.assertTrue(st["hasBuiltinRelay"])
             self.assertEqual(st["deviceLabel"], default_device_label())
-            self.assertEqual(st["statusText"], "官方中继")
+            self.assertEqual(st["statusText"], "未配置中继")
             self.assertEqual(st["relayHost"], "")
 
             chk = self.engine.check_inbox()
@@ -460,7 +460,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             ok_cn = self.engine.use_cn_relay(cn_code, device_label="主力电脑")
             self.assertTrue(ok_cn["ok"])
             self.assertEqual(ok_cn["relayMode"], "builtin_cn")
-            self.assertEqual(ok_cn["status"]["statusText"], "真·官方中继")
+            self.assertEqual(ok_cn["status"]["statusText"], "官方默认中继")
             self.assertEqual(len(seen_calls), 1)
             self.assertIn("init", seen_calls[0][0])
             self.assertIn("--stdin", seen_calls[0][0])
@@ -501,9 +501,9 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertEqual(rst["relayMode"], "builtin")
             self.assertTrue(rst["hasBuiltinRelay"])
             self.assertEqual(rst["deviceLabel"], "我的主力机")
-            self.assertEqual(rst["statusText"], "官方中继")
+            self.assertEqual(rst["statusText"], "未配置中继")
             self.assertEqual(rst["status"]["relayMode"], "builtin")
-            self.assertEqual(rst["status"]["statusText"], "官方中继")
+            self.assertEqual(rst["status"]["statusText"], "未配置中继")
             self.assertEqual(self.engine.ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
             self.assertEqual(len(seen_calls), calls_before_rst)
 
@@ -517,7 +517,7 @@ class TestSyncEngineMocked(unittest.TestCase):
             api_def = api.sync_use_default_relay("润记 Windows")
             self.assertTrue(api_def["ok"])
             self.assertEqual(api_def["relayMode"], "builtin")
-            self.assertEqual(api_def["status"]["statusText"], "官方中继")
+            self.assertEqual(api_def["status"]["statusText"], "未配置中继")
 
             # 7. Pasted shell command with quoted URI extracts clean URI into stdin
             pasted_cmd = f"echo '{custom_uri}' | synctool init --stdin\n"
@@ -1102,7 +1102,7 @@ class TestRealSynctoolBinary(unittest.TestCase):
             self.assertTrue(st["configured"])
             self.assertEqual(st["relayMode"], "builtin")
             self.assertTrue(st["hasBuiltinRelay"])
-            self.assertEqual(st["statusText"], "官方中继")
+            self.assertEqual(st["statusText"], "未配置中继")
             self.assertEqual(st["relayHost"], "")
 
             dis_ping = engine.ping()

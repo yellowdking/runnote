@@ -1,7 +1,12 @@
 import api from './bridge.js';
 import icons, { MODE_META } from './icons.js';
 import { openQuickCaptureModal, openRelayInlineModal } from './modals.js';
-import { createSevenTapTracker, openCnRelayPasscodePrompt } from './core/relay-card.js';
+import {
+  createSevenTapTracker,
+  openCnRelayPasscodePrompt,
+  renderRelayConfigCardHtml,
+  wireRelayConfigCard,
+} from './core/relay-card.js';
 import {
   bindHistoryContext,
   openNewNotebookModal,
@@ -143,19 +148,25 @@ async function openSyncModal(initialTab = '') {
   closeModals();
 
   let activeTab = initialTab || '';
-  let relayChoice = 'builtin';
-  let customUriDraft = '';
-  let deviceLabelDraft = DEFAULT_DEVICE_LABEL;
-  let syncStatus = {
-    available: true,
-    configured: true,
-    relayMode: 'builtin',
-    hasBuiltinRelay: true,
-    deviceLabel: DEFAULT_DEVICE_LABEL,
-    statusText: '官方中继',
+  const relayCardState = {
+    status: {
+      available: true,
+      configured: true,
+      relayMode: 'builtin',
+      hasBuiltinRelay: true,
+      deviceLabel: DEFAULT_DEVICE_LABEL,
+      statusText: '未配置中继',
+    },
+    pingText: '',
+    pingOk: null,
+    customUriDraft: '',
+    deviceLabelDraft: DEFAULT_DEVICE_LABEL,
+    editingLabel: false,
+    configOpen: false,
+    guideOpen: false,
+    isMounted: () => backdrop.isConnected,
   };
-  let pingText = '';
-  let pingOk = null;
+  let syncStatus = relayCardState.status;
   const builtinTapTracker = createSevenTapTracker(null, 2500);
   let devices = [];
   let inboxItems = [];
@@ -208,14 +219,12 @@ async function openSyncModal(initialTab = '') {
 
   const copyText = (txt) => copyToClipboard(txt, '已复制');
 
-  const loadSyncData = async (syncChoice = false) => {
+  const loadSyncData = async () => {
     const st = await api.sync_get_status();
     if (st.ok) {
       syncStatus = st;
-      deviceLabelDraft = st.deviceLabel || deviceLabelDraft || DEFAULT_DEVICE_LABEL;
-      if (syncChoice) {
-        relayChoice = st.relayMode === 'custom' ? 'custom' : 'builtin';
-      }
+      relayCardState.status = st;
+      relayCardState.deviceLabelDraft = st.deviceLabel || relayCardState.deviceLabelDraft || DEFAULT_DEVICE_LABEL;
     }
     if (syncStatus.available) {
       const [devRes, inbRes] = await Promise.all([api.sync_list_devices(), api.sync_list_inbox()]);
@@ -417,99 +426,39 @@ async function openSyncModal(initialTab = '') {
   };
 
   const renderSyncBody = () => {
-    const dotCls = !syncStatus.available
-      ? 'err'
-      : pingOk === true
-      ? 'ok'
-      : pingOk === false
-      ? 'err'
-      : '';
-    const defaultStatusText =
-      syncStatus.statusText || (syncStatus.relayMode === 'custom' ? '自定义中继' : syncStatus.relayMode === 'builtin_cn' ? '真·官方中继' : '官方中继');
-    const statusLabel = !syncStatus.available
-      ? '未检测到同步组件'
-      : pingText
-      ? pingText
-      : defaultStatusText;
-    const isCustomSaved = syncStatus.relayMode === 'custom';
-    const currentLabelVal = deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
+    const currentLabelVal = relayCardState.deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
     const recvTabLabel = inboxItems.length > 0 ? `接收 (${inboxItems.length})` : '接收';
-
-    bodyEl.innerHTML = `<div class="relay-bar"><div class="relay-bar-head"><span class="relay-status-chip"><span class="relay-dot${dotCls ? ` ${dotCls}` : ''}"></span><span>${escapeHtml(statusLabel)}</span></span><div class="relay-bar-controls"><div class="pill-tabs pill-tabs-sm" role="tablist" aria-label="同步中继模式"><button id="btn-relay-mode-builtin" class="pill-tab${relayChoice === 'builtin' ? ' active' : ''}" data-relay-mode="builtin" type="button" ${syncStatus.available ? '' : 'disabled'}>官方默认</button><button id="btn-relay-mode-custom" class="pill-tab${relayChoice === 'custom' ? ' active' : ''}" data-relay-mode="custom" type="button" ${syncStatus.available ? '' : 'disabled'}>自定义中继</button></div><button id="btn-sync-ping" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>测试</button></div></div><div class="relay-builtin-row"><input id="sync-device-label" class="run-input" type="text" maxlength="64" placeholder="本机名称" value="${escapeHtml(currentLabelVal)}" autocomplete="off" /><button id="btn-sync-save-label" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>保存</button></div>${relayChoice === 'custom' ? `<div class="relay-custom-panel"><input id="sync-relay-uri" class="run-input" type="text" placeholder="粘贴中继链接" value="${escapeHtml(customUriDraft)}" autocomplete="off" /><div style="display:flex;gap:8px;justify-content:flex-end;">${isCustomSaved ? `<button id="btn-sync-reset-default" class="btn btn-soft btn-sm" type="button">恢复默认</button>` : ''}<button id="btn-sync-save-relay" class="btn btn-primary btn-sm" type="button">保存</button></div>${renderRelayDeployGuideHtml('btn-sync-copy-cmd')}</div>` : ''}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
-
-    $('sync-device-label')?.addEventListener('input', (e) => {
-      deviceLabelDraft = e.target.value;
-    });
-    $('sync-relay-uri')?.addEventListener('input', (e) => {
-      customUriDraft = e.target.value;
-    });
-
-    $('btn-sync-copy-cmd')?.addEventListener('click', () => {
-      copyToClipboard(RELAY_DEPLOY_CMD, '已复制命令');
-    });
-
-    const saveDeviceLabelOnly = async () => {
-      const label = ($('sync-device-label')?.value || '').trim().slice(0, 64) || DEFAULT_DEVICE_LABEL;
-      deviceLabelDraft = label;
-      const res = await api.sync_set_device_label(label);
-      if (!res?.ok) return notify(res?.error || '保存失败', 'error');
-      await loadSyncData(false);
-      notify('已保存', 'info');
-      renderSyncBody();
-    };
-
-    $('btn-sync-save-label')?.addEventListener('click', saveDeviceLabelOnly);
-    $('sync-device-label')?.addEventListener('keydown', (e) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        saveDeviceLabelOnly();
-      }
+    const relayCardHtml = renderRelayConfigCardHtml({
+      prefix: 'sync-relay',
+      status: relayCardState.status,
+      pingText: relayCardState.pingText,
+      pingOk: relayCardState.pingOk,
+      deviceLabel: currentLabelVal,
+      editingLabel: relayCardState.editingLabel,
+      configOpen: relayCardState.configOpen,
+      customUriDraft: relayCardState.customUriDraft,
+      guideOpen: relayCardState.guideOpen,
+      deployGuideHtml: renderRelayDeployGuideHtml('btn-sync-copy-cmd'),
+      escapeHtml,
     });
 
-    $('btn-relay-mode-builtin')?.addEventListener('click', async () => {
-      relayChoice = 'builtin';
+    bodyEl.innerHTML = `<div class="relay-bar">${relayCardHtml}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
-      if (builtinTapTracker.tap()) {
-        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
-        if (syncStatus.relayMode === 'builtin_cn') {
-          const res = await api.sync_use_default_relay(label);
-          if (!res.ok) return notify(res.error || '切换失败', 'error');
-          pingText = '';
-          pingOk = null;
-          await loadSyncData(true);
-          notify('已切换为官方中继', 'info');
-          renderSyncBody();
-          return;
-        }
-        const code = await openCnRelayPasscodePrompt();
-        if (code === null) return;
-        const res = await api.sync_use_cn_relay(code, label);
-        if (!res.ok) return notify(res.error || '口令错误', 'error');
-        pingText = '';
-        pingOk = null;
-        await loadSyncData(true);
-        notify('已切换为真·官方中继', 'info');
-        renderSyncBody();
-        return;
-      }
-
-      if (syncStatus.relayMode === 'custom') {
-        const label = deviceLabelDraft.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
-        const res = await api.sync_use_default_relay(label);
-        if (!res.ok) return notify(res.error || '切换失败', 'error');
-        pingText = '';
-        pingOk = null;
-        await loadSyncData(true);
-        notify('已切换为官方中继', 'info');
-      }
-      renderSyncBody();
-    });
-
-    $('btn-relay-mode-custom')?.addEventListener('click', () => {
-      builtinTapTracker.reset();
-      relayChoice = 'custom';
-      renderSyncBody();
+    wireRelayConfigCard({
+      $,
+      prefix: 'sync-relay',
+      copyBtnId: 'btn-sync-copy-cmd',
+      deployCmd: RELAY_DEPLOY_CMD,
+      api,
+      notify,
+      copyToClipboard,
+      defaultDeviceLabel: DEFAULT_DEVICE_LABEL,
+      tapTracker: builtinTapTracker,
+      state: relayCardState,
+      onStatusUpdated: async () => {
+        await loadSyncData();
+      },
+      render: renderSyncBody,
     });
 
     bodyEl.querySelectorAll('[data-stab]').forEach((btn) => {
@@ -517,56 +466,6 @@ async function openSyncModal(initialTab = '') {
         activeTab = btn.dataset.stab;
         renderSyncBody();
       });
-    });
-
-    $('btn-sync-save-relay')?.addEventListener('click', async () => {
-      const label = ($('sync-device-label')?.value || '').trim().slice(0, 64) || DEFAULT_DEVICE_LABEL;
-      deviceLabelDraft = label;
-      const uri = $('sync-relay-uri')?.value.trim() || '';
-      if (!uri) {
-        return notify('请粘贴中继链接', 'warn');
-      }
-      if (!/synctool:\/\/relay/i.test(uri)) {
-        return notify('中继链接无效', 'warn');
-      }
-      const res = await api.sync_configure_relay(uri, label);
-      if (!res.ok) return notify(res.error || '配置失败', 'error');
-      pingText = '';
-      pingOk = null;
-      customUriDraft = '';
-      await loadSyncData(true);
-      notify('已切换自定义中继', 'info');
-      renderSyncBody();
-    });
-
-    $('btn-sync-reset-default')?.addEventListener('click', async () => {
-      const label = $('sync-device-label')?.value.trim() || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
-      deviceLabelDraft = label;
-      const res = await api.sync_use_default_relay(label);
-      if (!res.ok) return notify(res.error || '恢复失败', 'error');
-      pingText = '';
-      pingOk = null;
-      relayChoice = 'builtin';
-      await loadSyncData(true);
-      notify('已切换为官方中继', 'info');
-      renderSyncBody();
-    });
-
-    $('btn-sync-ping')?.addEventListener('click', async () => {
-      pingText = '测试中…';
-      pingOk = null;
-      renderSyncBody();
-      const res = await api.sync_ping();
-      if (!backdrop.isConnected) return;
-      if (res.ok) {
-        pingOk = true;
-        const base = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
-        pingText = syncStatus.relayMode === 'builtin_cn' ? `真·官方中继 · ${base}` : base;
-      } else {
-        pingOk = false;
-        pingText = res.error || '连接失败';
-      }
-      renderSyncBody();
     });
 
     $('btn-sync-send-dev')?.addEventListener('click', async () => {

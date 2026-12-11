@@ -489,10 +489,14 @@ class V360OfflineAiTests(unittest.TestCase):
         self.assertNotIn("下载离线包", voice_js)
         self.assertNotIn("btn-set-voice-dl", voice_js)
         self.assertFalse(hasattr(voice_client, "VOICE_DEPLOY_CMD"))
-        # Sync relay controls in ocr_settings.js remain 2 pills (官方默认 / 自定义中继)
-        self.assertIn(">官方默认</button>", ocr_js)
-        self.assertIn(">自定义中继</button>", ocr_js)
+        # Sync relay card uses shared renderRelayConfigCardHtml without segmented 官方默认/自定义中继 tabs
+        relay_card_js = (REPO_ROOT / "web" / "js" / "core" / "relay-card.js").read_text(encoding="utf-8")
+        self.assertIn("renderRelayConfigCardHtml", ocr_js)
+        self.assertNotIn("btn-set-relay-builtin", ocr_js)
+        self.assertNotIn("btn-set-relay-custom", ocr_js)
         self.assertNotIn("btn-set-relay-offline", ocr_js)
+        for token in ("未配置中继", "官方默认中继", "连接测试", "配置中继", "修改名称", "自建中继"):
+            self.assertIn(token, relay_card_js)
 
         # Verify release.yml uploads only self-contained RunNote-windows-x64.zip (no bare RunNote.exe asset)
         wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

@@ -73,10 +73,10 @@ class TestV310Features(unittest.TestCase):
             self.assertNotIn(old_sync_host, src, f"Plaintext old IP leaked in {src_path.name}")
             self.assertNotIn(cn_code, src, f"Plaintext passcode leaked in {src_path.name}")
 
-        # Default Sync status is 官方中继 (disabled by default), while OCR is pure local on-device ("offline")
+        # Default Sync status is 未配置中继 (disabled by default), while OCR is pure local on-device ("offline")
         st0 = self.api.sync_get_status()
         self.assertEqual(st0["relayMode"], "builtin")
-        self.assertEqual(st0["statusText"], "官方中继")
+        self.assertEqual(st0["statusText"], "未配置中继")
         self.assertEqual(self.api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
         ocr_cfg = self.api.ocr_get_config()
         self.assertEqual(ocr_cfg["mode"], "offline")
@@ -114,7 +114,7 @@ class TestV310Features(unittest.TestCase):
             self.assertTrue(ok_cn["ok"])
             self.assertEqual(ok_cn["relayMode"], "builtin_cn")
             self.assertEqual(ok_cn["status"]["relayMode"], "builtin_cn")
-            self.assertEqual(ok_cn["status"]["statusText"], "真·官方中继")
+            self.assertEqual(ok_cn["status"]["statusText"], "官方默认中继")
             self.assertEqual(seen_stdin[-1], cn_uri + "\n")
 
             # Switch back to disabled default official relay (zero CLI calls!)
@@ -122,8 +122,8 @@ class TestV310Features(unittest.TestCase):
             back = self.api.sync_use_default_relay("主力机")
             self.assertTrue(back["ok"])
             self.assertEqual(back["relayMode"], "builtin")
-            self.assertEqual(back["statusText"], "官方中继")
-            self.assertEqual(back["status"]["statusText"], "官方中继")
+            self.assertEqual(back["statusText"], "未配置中继")
+            self.assertEqual(back["status"]["statusText"], "未配置中继")
             self.assertEqual(len(seen_stdin), prev_calls)
             self.assertEqual(self.api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
 

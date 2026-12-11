@@ -75,14 +75,14 @@ class RelayGate:
         if norm == "offline":
             return "本地离线"
         if norm == "builtin":
-            return "官方中继"
+            return "未配置中继"
         if norm == "builtin_cn":
-            return "真·官方中继"
+            return "官方默认中继"
         if target:
             return f"自定义中继: {target}"
         if configured:
             return "自定义中继"
-        return "未配置自定义中继"
+        return "未配置中继"
 
     @classmethod
     def disabled_error_code(cls, service: str) -> str:

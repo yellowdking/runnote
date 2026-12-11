@@ -114,7 +114,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "4.9.7")
+        self.assertEqual(parsed_json["appVersion"], "4.9.8")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
@@ -144,12 +144,12 @@ class V350ModularArchitectureTests(unittest.TestCase):
             st_builtin = RelayGate.describe_state(svc, "builtin")
             self.assertEqual(st_builtin["mode"], "builtin")
             self.assertTrue(st_builtin["networkBlocked"])
-            self.assertEqual(st_builtin["statusText"], "官方中继")
+            self.assertEqual(st_builtin["statusText"], "未配置中继")
 
             st_cn = RelayGate.describe_state(svc, "builtin_cn")
             self.assertEqual(st_cn["mode"], "builtin_cn")
             self.assertFalse(st_cn["networkBlocked"])
-            self.assertEqual(st_cn["statusText"], "真·官方中继")
+            self.assertEqual(st_cn["statusText"], "官方默认中继")
 
             st_custom = RelayGate.describe_state(svc, "custom", custom_target="relay.internal.example:18620")
             self.assertEqual(st_custom["mode"], "custom")
@@ -158,7 +158,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
 
             st_unconf = RelayGate.describe_state(svc, "custom", custom_target="")
             self.assertFalse(st_unconf["configured"])
-            self.assertEqual(st_unconf["statusText"], "未配置自定义中继")
+            self.assertEqual(st_unconf["statusText"], "未配置中继")
 
         self.assertTrue(RelayGate.is_network_blocked("builtin"))
         self.assertTrue(RelayGate.is_network_blocked("offline"))

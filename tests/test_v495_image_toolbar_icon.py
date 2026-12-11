@@ -44,9 +44,9 @@ class TestV495ImageToolbarIcon(unittest.TestCase):
             self.assertIn("<span>", inner, f"Toolbar button {cmd} is missing a <span> label wrapper")
 
     def test_02_version_495_consistency(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.7")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.7")
-        self.assertEqual(build_portable.read_app_version(), "4.9.7")
+        self.assertEqual(runnote.__version__, "4.9.8")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.8")
+        self.assertEqual(build_portable.read_app_version(), "4.9.8")
 
 
 if __name__ == "__main__":

@@ -180,11 +180,11 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
             fake_exe.write_bytes(b"MZ")
             fake_ico.write_bytes(b"\x00\x00\x01\x00")
             iss = build_portable.render_windows_inno_setup_iss(
-                fake_exe, None, fake_ico, "4.9.7", output_dir=td_p
+                fake_exe, None, fake_ico, "4.9.8", output_dir=td_p
             )
         self.assertIn("[InstallDelete]", iss)
-        self.assertIn("runnote_icon_4.9.7.ico", iss)
-        self.assertIn('IconFilename: "{app}\\runnote_icon_4.9.7.ico"', iss)
+        self.assertIn("runnote_icon_4.9.8.ico", iss)
+        self.assertIn('IconFilename: "{app}\\runnote_icon_4.9.8.ico"', iss)
         self.assertIn("ChangesAssociations=yes", iss)
         self.assertIn("SHChangeNotify", iss)
 
@@ -198,9 +198,9 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
         self.assertIn("RunNote-windows-x64-setup.exe", release_yml)
 
     def test_04_version_497_and_pure_lf_and_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.7")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.7")
-        self.assertEqual(build_portable.read_app_version(), "4.9.7")
+        self.assertEqual(runnote.__version__, "4.9.8")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.8")
+        self.assertEqual(build_portable.read_app_version(), "4.9.8")
 
         for rel in (
             "VERSION",

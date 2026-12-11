@@ -1,5 +1,5 @@
 /**
- * 润记 (RunNote) — 统一中继状态文案、7 连击计时器与口令验证弹窗
+ * 润记 (RunNote) — 统一中继状态卡片、7 连击计时器与口令验证弹窗
  */
 
 import icons from '../icons.js';
@@ -47,13 +47,242 @@ export function createSevenTapTracker(onThreshold = null, windowMs = 2500, requi
 export function resolveRelayStatusLabel(mode = 'builtin', { customConfigured = false, customTarget = '' } = {}) {
   const norm = String(mode || 'builtin').trim().toLowerCase();
   if (norm === 'offline') return '本地离线';
-  if (norm === 'builtin_cn') return '真·官方中继';
+  if (norm === 'builtin_cn') return '官方默认中继';
   if (norm === 'custom') {
     const cleanTarget = String(customTarget || '').trim();
     if (cleanTarget) return `自定义中继: ${cleanTarget}`;
-    return customConfigured ? '自定义中继' : '未配置自定义中继';
+    return customConfigured ? '自定义中继' : '未配置中继';
   }
-  return '官方中继';
+  return '未配置中继';
+}
+
+export function renderRelayConfigCardHtml({
+  prefix,
+  status,
+  pingText = '',
+  pingOk = null,
+  deviceLabel = '',
+  editingLabel = false,
+  configOpen = false,
+  customUriDraft = '',
+  guideOpen = false,
+  deployGuideHtml = '',
+  escapeHtml,
+}) {
+  const available = Boolean(status?.available);
+  const isCustomSaved = status?.relayMode === 'custom';
+  const isCnSaved = status?.relayMode === 'builtin_cn';
+  const badgeLabel = !available
+    ? '未检测到同步组件'
+    : isCustomSaved
+    ? '自定义中继'
+    : isCnSaved
+    ? '官方默认中继'
+    : '未配置中继';
+  const badgeCls = isCnSaved ? ' is-official' : isCustomSaved ? ' is-custom' : '';
+  const dotCls = !available ? ' err' : pingOk === true ? ' ok' : pingOk === false ? ' err' : '';
+  const disAttr = available ? '' : ' disabled';
+
+  return `
+    <div class="relay-bar-head">
+      <div class="relay-status-group">
+        ${icons.ui('server', 15)}
+        <span id="${prefix}-status-badge" class="relay-status-badge${badgeCls}">${escapeHtml(badgeLabel)}</span>
+        ${
+          pingText
+            ? `<span class="relay-ping-status"><span class="relay-dot${dotCls}"></span><span>${escapeHtml(pingText)}</span></span>`
+            : ''
+        }
+      </div>
+    </div>
+    <div class="relay-bar-controls">
+      <button id="${prefix}-ping" class="btn btn-soft btn-sm" type="button"${disAttr}>${icons.ui('radar', 13)}<span>连接测试</span></button>
+      <button id="${prefix}-config" class="btn btn-soft btn-sm${configOpen ? ' active' : ''}" type="button"${disAttr}><span>配置中继</span></button>
+    </div>
+    ${
+      configOpen
+        ? `
+      <div class="relay-custom-panel">
+        <input id="${prefix}-uri" class="run-input" type="text" placeholder="${isCustomSaved ? '已保存自定义中继，粘贴新链接可替换' : '粘贴中继链接'}" value="${escapeHtml(customUriDraft)}" autocomplete="off" />
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="${prefix}-config-cancel" class="btn btn-soft btn-sm" type="button">取消</button>
+          ${isCustomSaved ? `<button id="${prefix}-clear" class="btn btn-soft btn-sm" type="button">清除配置</button>` : ''}
+          <button id="${prefix}-save-uri" class="btn btn-primary btn-sm" type="button">保存</button>
+        </div>
+      </div>
+    `
+        : ''
+    }
+    <div class="relay-divider"></div>
+    <div class="relay-device-row">
+      ${
+        editingLabel
+          ? `
+        <input id="${prefix}-label" class="run-input" type="text" maxlength="64" placeholder="本机名称" value="${escapeHtml(deviceLabel)}" autocomplete="off" />
+        <button id="${prefix}-save-label" class="btn btn-primary btn-sm" type="button"${disAttr}>保存</button>
+        <button id="${prefix}-cancel-label" class="btn btn-soft btn-sm" type="button">取消</button>
+      `
+          : `
+        <span class="relay-device-label">本机名称：<strong>${escapeHtml(deviceLabel)}</strong></span>
+        <button id="${prefix}-edit-label" class="relay-link-btn" type="button"${disAttr}>${icons.ui('pen', 13)}<span>修改名称</span></button>
+      `
+      }
+    </div>
+    <details id="${prefix}-guide-fold" class="relay-guide-fold"${guideOpen ? ' open' : ''}>
+      <summary class="relay-guide-summary"><span>自建中继</span></summary>
+      ${deployGuideHtml}
+    </details>
+  `;
+}
+
+export function wireRelayConfigCard({
+  $,
+  prefix,
+  copyBtnId,
+  deployCmd,
+  api,
+  notify,
+  copyToClipboard,
+  defaultDeviceLabel,
+  tapTracker,
+  state,
+  onStatusUpdated,
+  render,
+}) {
+  const getLabel = () => (state.deviceLabelDraft || state.status.deviceLabel || defaultDeviceLabel).trim().slice(0, 64) || defaultDeviceLabel;
+
+  $(`${prefix}-uri`)?.addEventListener('input', (e) => {
+    state.customUriDraft = e.target.value;
+  });
+  $(`${prefix}-label`)?.addEventListener('input', (e) => {
+    state.deviceLabelDraft = e.target.value;
+  });
+  $(`${prefix}-guide-fold`)?.addEventListener('toggle', (e) => {
+    state.guideOpen = Boolean(e.currentTarget.open);
+  });
+  $(copyBtnId)?.addEventListener('click', () => {
+    copyToClipboard(deployCmd, '已复制命令');
+  });
+
+  // 静默 7 连击状态徽章：前 6 次点击没有任何视觉/提示反馈，第 7 次触发口令验证切换官方默认中继
+  $(`${prefix}-status-badge`)?.addEventListener('click', async () => {
+    if (!state.status?.available || !tapTracker.tap()) return;
+    const lbl = getLabel();
+    if (state.status.relayMode === 'builtin_cn') {
+      const res = await api.sync_use_default_relay(lbl);
+      if (!res?.ok) return notify(res?.error || '切换失败', 'error');
+      state.pingText = '';
+      state.pingOk = null;
+      await onStatusUpdated(res);
+      notify('已取消官方默认中继', 'info');
+      render();
+      return;
+    }
+    const code = await promptRelayPasscodeModal();
+    if (code === null) return;
+    const res = await api.sync_use_cn_relay(code, lbl);
+    if (!res?.ok) return notify(res?.error || '口令错误', 'error');
+    state.pingText = '';
+    state.pingOk = null;
+    state.configOpen = false;
+    await onStatusUpdated(res);
+    notify('已切换为官方默认中继', 'info');
+    render();
+  });
+
+  $(`${prefix}-ping`)?.addEventListener('click', async () => {
+    tapTracker.reset();
+    state.pingText = '测试中…';
+    state.pingOk = null;
+    render();
+    const res = await api.sync_ping();
+    if (!state.isMounted()) return;
+    if (res?.ok) {
+      state.pingOk = true;
+      state.pingText = res.statusText || `已连通 ${res.latencyMs ?? 0}ms`;
+    } else {
+      state.pingOk = false;
+      state.pingText = res?.error || '连接失败';
+    }
+    render();
+  });
+
+  $(`${prefix}-config`)?.addEventListener('click', () => {
+    tapTracker.reset();
+    state.configOpen = !state.configOpen;
+    render();
+    if (state.configOpen) {
+      setTimeout(() => $(`${prefix}-uri`)?.focus(), 20);
+    }
+  });
+
+  $(`${prefix}-config-cancel`)?.addEventListener('click', () => {
+    state.configOpen = false;
+    render();
+  });
+
+  $(`${prefix}-save-uri`)?.addEventListener('click', async () => {
+    const uri = ($(`${prefix}-uri`)?.value || '').trim();
+    if (!uri) return notify('请粘贴中继链接', 'warn');
+    if (!/synctool:\/\/relay/i.test(uri)) return notify('中继链接无效', 'warn');
+    const res = await api.sync_configure_relay(uri, getLabel());
+    if (!res?.ok) return notify(res?.error || '配置失败', 'error');
+    state.pingText = '';
+    state.pingOk = null;
+    state.customUriDraft = '';
+    state.configOpen = false;
+    await onStatusUpdated(res);
+    notify('已切换自定义中继', 'info');
+    render();
+  });
+
+  $(`${prefix}-clear`)?.addEventListener('click', async () => {
+    const res = await api.sync_use_default_relay(getLabel());
+    if (!res?.ok) return notify(res?.error || '操作失败', 'error');
+    state.pingText = '';
+    state.pingOk = null;
+    state.customUriDraft = '';
+    state.configOpen = false;
+    await onStatusUpdated(res);
+    notify('已清除中继配置', 'info');
+    render();
+  });
+
+  $(`${prefix}-edit-label`)?.addEventListener('click', () => {
+    state.editingLabel = true;
+    render();
+    setTimeout(() => $(`${prefix}-label`)?.focus(), 20);
+  });
+
+  $(`${prefix}-cancel-label`)?.addEventListener('click', () => {
+    state.deviceLabelDraft = state.status.deviceLabel || defaultDeviceLabel;
+    state.editingLabel = false;
+    render();
+  });
+
+  const saveLabel = async () => {
+    const lbl = ($(`${prefix}-label`)?.value || '').trim().slice(0, 64) || defaultDeviceLabel;
+    state.deviceLabelDraft = lbl;
+    const res = await api.sync_set_device_label(lbl);
+    if (!res?.ok) return notify(res?.error || '保存失败', 'error');
+    state.editingLabel = false;
+    await onStatusUpdated(res);
+    notify('已保存', 'info');
+    render();
+  };
+
+  $(`${prefix}-save-label`)?.addEventListener('click', saveLabel);
+  $(`${prefix}-label`)?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      if (isImeEnter(e)) return;
+      e.preventDefault();
+      saveLabel();
+    } else if (e.key === 'Escape') {
+      state.deviceLabelDraft = state.status.deviceLabel || defaultDeviceLabel;
+      state.editingLabel = false;
+      render();
+    }
+  });
 }
 
 export function promptRelayPasscodeModal() {

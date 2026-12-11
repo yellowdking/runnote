@@ -77,8 +77,8 @@ class TestV440PureLocalAi(unittest.TestCase):
         offline_ai.unload_offline_models()
 
     def test_01_zero_remote_ocr_or_voice_endpoints_in_runnote_and_web(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.7")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.7")
+        self.assertEqual(runnote.__version__, "4.9.8")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.8")
 
         forbidden_tokens = (
             ".".join(("43", "155", "231", "14")),
@@ -272,7 +272,7 @@ class TestV440PureLocalAi(unittest.TestCase):
                 # 2. Multi-Device Sync still enforces default-blocked official relay + 7-tap passcode unlock!
                 st0 = api.sync_get_status()
                 self.assertEqual(st0["relayMode"], "builtin")
-                self.assertEqual(st0["statusText"], "官方中继")
+                self.assertEqual(st0["statusText"], "未配置中继")
                 self.assertEqual(api.sync_ping(), {"ok": False, "code": "RELAY_DISABLED", "error": "连接失败"})
 
                 cn_passcode = "".join(map(chr, (49, 48, 48, 49, 120, 120, 98, 111, 120)))
@@ -304,7 +304,7 @@ class TestV440PureLocalAi(unittest.TestCase):
                     ok_sync_cn = api.sync_use_cn_relay(cn_passcode, "桌面端")
                     self.assertTrue(ok_sync_cn["ok"], ok_sync_cn)
                     self.assertEqual(ok_sync_cn["relayMode"], "builtin_cn")
-                    self.assertEqual(ok_sync_cn["status"]["statusText"], "真·官方中继")
+                    self.assertEqual(ok_sync_cn["status"]["statusText"], "官方默认中继")
             finally:
                 api.shutdown()
                 sync_engine.close()

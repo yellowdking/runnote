@@ -709,9 +709,9 @@ class SyncEngine:
             if not configured:
                 status_text = "未配置中继"
             elif relay_mode == "builtin_cn":
-                status_text = "真·官方中继"
+                status_text = "官方默认中继"
             elif relay_mode == "builtin":
-                status_text = "官方中继"
+                status_text = "未配置中继"
             else:
                 status_text = "自定义中继"
             return {
@@ -847,7 +847,7 @@ class SyncEngine:
             "relayMode": "builtin",
             "hasBuiltinRelay": _has_builtin_relay(),
             "deviceLabel": label,
-            "statusText": "官方中继",
+            "statusText": "未配置中继",
             "status": self.get_status(),
         }
 

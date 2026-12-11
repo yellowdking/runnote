@@ -456,7 +456,7 @@ function browserFallback(method, ...args) {
       return { ok: false, error: '仅桌面版支持扫描' };
     case 'sync_get_status': {
       const mode = _fb.sync.relayMode || 'builtin';
-      const statusText = mode === 'custom' ? '自定义中继' : mode === 'builtin_cn' ? '真·官方中继' : '官方中继';
+      const statusText = mode === 'custom' ? '自定义中继' : mode === 'builtin_cn' ? '官方默认中继' : '未配置中继';
       return {
         ok: true,
         available: true,
@@ -505,7 +505,7 @@ function browserFallback(method, ...args) {
         relayMode: 'builtin',
         hasBuiltinRelay: true,
         deviceLabel: _fb.sync.deviceLabel,
-        statusText: '官方中继',
+        statusText: '未配置中继',
         status: browserFallback('sync_get_status'),
       };
     }
