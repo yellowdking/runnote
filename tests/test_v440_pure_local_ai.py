@@ -324,8 +324,10 @@ class TestV440PureLocalAi(unittest.TestCase):
         self.assertNotIn("语音与翻译", modals_js)
         self.assertNotIn("语音与翻译", voice_editor_js)
         self.assertIn('id="set-sync-relay-box"', modals_js)
-        self.assertIn("sync_use_cn_relay", ocr_settings_js)
-        self.assertIn("sync_use_cn_relay", sync_modal_js)
+        relay_card_js = (REPO_ROOT / "web" / "js" / "core" / "relay-card.js").read_text(encoding="utf-8")
+        self.assertIn("sync_use_cn_relay", relay_card_js)
+        self.assertIn("wireRelayConfigCard", ocr_settings_js)
+        self.assertIn("wireRelayConfigCard", sync_modal_js)
 
         # 6 iOS-vendored files untouched
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():

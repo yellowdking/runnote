@@ -604,8 +604,10 @@ class TestV210Features(unittest.TestCase):
         self.assertIn("WINDOW_BLOCKED_EVENTS", hp_js)
 
         sm_js = (ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
+        relay_card_js = (ROOT / "web" / "js" / "core" / "relay-card.js").read_text(encoding="utf-8")
         self.assertIn("等待对方输入 6 位码", sm_js)
-        self.assertIn("sync_set_device_label", sm_js)
+        self.assertIn("wireRelayConfigCard", sm_js)
+        self.assertIn("sync_set_device_label", relay_card_js)
         self.assertIn("接收 (${inboxItems.length})", sm_js)
         self.assertIn("待接收 ${inboxItems.length} 篇", sm_js)
 
