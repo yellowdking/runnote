@@ -15,7 +15,7 @@ from ..mac_window import apply_macos_window_theme, call_on_main_thread, clamp_ma
 from ..templates import get_template_list
 from ..vault import VaultLockedError
 from ..vault_codec import extract_search_and_excerpt, html_to_markdown
-from ..win_dwm import apply_window_theme, call_on_winforms_ui, get_webview_hwnd
+from ..win_dwm import apply_webview_window_theme
 from .diag import _err, diag_logger
 from .note_lock_api import build_locked_note_payload
 
@@ -433,19 +433,13 @@ class NotesApiMixin:
 
     def _apply_theme_internal(self, theme: str) -> None:
         self._current_theme = "dark" if theme == "dark" else "light"
+        if sys.platform == "darwin":
+            apply_macos_window_theme(self._window, self._current_theme)
+        else:
+            apply_webview_window_theme(self._window, self._current_theme)
         qc_ctrl = getattr(self, "_qc_controller", None)
         if qc_ctrl is not None:
             qc_ctrl.sync_theme(self._current_theme)
-        if sys.platform == "darwin":
-            apply_macos_window_theme(self._window, self._current_theme)
-            return
-
-        def _apply_win() -> None:
-            hwnd = get_webview_hwnd(self._window)
-            if hwnd:
-                apply_window_theme(hwnd, self._current_theme)
-
-        call_on_winforms_ui(self._window, _apply_win)
 
     def set_window_theme(self, theme: str = "light") -> dict[str, Any]:
         def _run():

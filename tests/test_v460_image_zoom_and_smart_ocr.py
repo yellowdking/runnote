@@ -270,8 +270,8 @@ class TestV460ImageZoomAndSmartOcr(unittest.TestCase):
         self.assertIn("“跨行引用。”", st_res["richHtml"])
 
     def test_04_v460_version_vendored_hashes_pure_lf_and_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.8")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.8")
+        self.assertEqual(runnote.__version__, "4.9.9")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.9")
 
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
             actual = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest().upper()

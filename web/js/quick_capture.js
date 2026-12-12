@@ -1,4 +1,5 @@
 import { api } from './bridge.js';
+import { runAtomicThemeSwitch } from './core/theme-transition.js';
 
 const IS_MAC = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -60,7 +61,11 @@ function showToast(msg) {
 }
 
 function setTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  const next = theme === 'dark' ? 'dark' : 'light';
+  if (document.documentElement.getAttribute('data-theme') === next) return;
+  runAtomicThemeSwitch(() => {
+    document.documentElement.setAttribute('data-theme', next);
+  });
 }
 
 function pickRecorderMime() {

@@ -141,11 +141,20 @@ def get_webview_hwnd(window) -> int | None:
 
 
 def apply_webview_window_theme(window, theme: str = "light") -> None:
-    """Apply Win11 DWM rounded corners & caption theme safely on the WinForms STA UI thread."""
+    """Apply Win11 DWM rounded corners, caption theme & WinForms BackColor safely on the STA UI thread."""
     if sys.platform != "win32" or window is None:
         return
 
     def _apply_on_sta() -> None:
+        palette = THEME_DWM_COLORS.get(theme, THEME_DWM_COLORS["light"])
+        native = getattr(window, "native", None)
+        if native is not None:
+            try:
+                from System.Drawing import ColorTranslator  # type: ignore[import-not-found]
+
+                native.BackColor = ColorTranslator.FromHtml(palette["caption"])
+            except Exception:
+                pass
         hwnd = get_webview_hwnd(window)
         if hwnd:
             apply_window_theme(hwnd, theme)

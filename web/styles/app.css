@@ -20,7 +20,14 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
-  transition: background var(--dur-mid) var(--ease-run), color var(--dur-mid) var(--ease-run);
+}
+
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+  animation-duration: 0s !important;
 }
 
 html[data-platform="macos"],

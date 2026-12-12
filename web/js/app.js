@@ -1,6 +1,7 @@
 import api, { clearAssetCache, exportDiagnostics } from './bridge.js';
 import { noteTypeRegistry } from './core/registry.js';
 import { createSevenTapTracker, promptRelayPasscodeModal } from './core/relay-card.js';
+import { applyWorkspaceTheme } from './core/theme-transition.js';
 import icons, { MODE_META } from './icons.js';
 
 export { createSevenTapTracker, noteTypeRegistry, promptRelayPasscodeModal };
@@ -224,19 +225,19 @@ function mergePreservedNodeLinks(nextContent, prevContent) {
 
 /* ---------- 主题与 Win11 DWM 同步 ---------- */
 function applyTheme(theme, persist = false) {
-  const next = theme === 'dark' ? 'dark' : 'light';
-  state.config.theme = next;
-  document.documentElement.setAttribute('data-theme', next);
-  els.btnThemeToggle.innerHTML = icons.ui(next === 'dark' ? 'sun' : 'moon', 16);
-  els.btnThemeToggle.title = next === 'dark' ? '浅色' : '深色';
-  api.set_window_theme(next);
-  if (state.activeEditor?.setTheme) {
-    state.activeEditor.setTheme(next);
-  }
-  state.graphViewCtrl?.setTheme?.(next);
-  if (persist && state.status?.unlocked) {
-    api.save_config({ theme: next });
-  }
+  state.config.theme = applyWorkspaceTheme(theme, {
+    persist: persist && Boolean(state.status?.unlocked),
+    onNativeSync: (next) => api.set_window_theme(next),
+    onCommitDom: (next, iconOnly = false) => {
+      els.btnThemeToggle.innerHTML = icons.ui(next === 'dark' ? 'sun' : 'moon', 16);
+      els.btnThemeToggle.title = next === 'dark' ? '浅色' : '深色';
+      if (!iconOnly) {
+        state.activeEditor?.setTheme?.(next);
+        state.graphViewCtrl?.setTheme?.(next);
+      }
+    },
+    onSave: (next) => api.save_config({ theme: next }),
+  });
 }
 
 /* ---------- 弹出菜单工具 ---------- */
