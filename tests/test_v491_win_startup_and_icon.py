@@ -100,14 +100,14 @@ class TestV491WinStartupAndIcon(unittest.TestCase):
                 mock.patch("runnote.win_dwm.sys.platform", "win32"),
                 mock.patch("runnote.win_dwm.apply_window_theme", return_value=True) as m_theme,
             ):
-                apply_webview_window_theme(fake_window, "dark")
+                apply_webview_window_theme(fake_window)
                 self.assertEqual(fake_form.cross_thread_handle_reads, 0)
                 m_theme.assert_not_called()
                 self.assertEqual(len(fake_form.queued_delegates), 2)
 
                 # Pump STA message loop: delegates run on STA thread cleanly
                 fake_form.pump_sta_queue()
-                m_theme.assert_called_once_with(0x787766, "dark")
+                m_theme.assert_called_once_with(0x787766)
 
             # After STA execution, HWND is cached as a plain Python int (readable off-STA with 0 CLR calls)
             self.assertEqual(get_webview_hwnd(fake_window), 0x787766)
@@ -169,18 +169,18 @@ class TestV491WinStartupAndIcon(unittest.TestCase):
                 self.assertGreater(stroke_px[1], 235)
                 self.assertGreater(stroke_px[2], 235)
 
-            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.9")
+            ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.10")
             ver_txt = ver_file.read_text(encoding="utf-8")
-            self.assertIn("filevers=(4, 9, 9, 0)", ver_txt)
+            self.assertIn("filevers=(4, 9, 10, 0)", ver_txt)
             self.assertIn("StringStruct('ProductName', '润记')", ver_txt)
 
             iss = build_portable.render_windows_inno_setup_iss(
-                td_p / "RunNote.exe", None, ico_path, "4.9.9", output_dir=td_p
+                td_p / "RunNote.exe", None, ico_path, "4.9.10", output_dir=td_p
             )
             self.assertIn("CloseApplications=yes", iss)
             self.assertIn("RestartApplications=no", iss)
             self.assertIn('WorkingDir: "{app}"', iss)
-            self.assertEqual(runnote.__version__, "4.9.9")
+            self.assertEqual(runnote.__version__, "4.9.10")
 
 
 if __name__ == "__main__":

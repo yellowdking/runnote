@@ -20,12 +20,6 @@ THEME_DWM_COLORS = {
         "text": "#162A2E",
         "border": "#B8CCCE",
     },
-    "dark": {
-        "dark_mode": 1,
-        "caption": "#0F1A1D",
-        "text": "#E6F4F5",
-        "border": "#22383E",
-    },
 }
 
 
@@ -56,10 +50,10 @@ def _set_dwm_attr(hwnd: int, attr: int, value: int) -> bool:
 
 
 def apply_window_theme(hwnd: int | None, theme: str = "light") -> bool:
-    """Apply rounded corners + synced light/dark caption colors to a Win11 HWND."""
+    """Apply rounded corners + fixed light caption colors to a Win11 HWND."""
     if sys.platform != "win32" or not hwnd:
         return False
-    palette = THEME_DWM_COLORS.get(theme, THEME_DWM_COLORS["light"])
+    palette = THEME_DWM_COLORS["light"]
     ok_round = _set_dwm_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
     ok_dark = _set_dwm_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, palette["dark_mode"])
     ok_cap = _set_dwm_attr(hwnd, DWMWA_CAPTION_COLOR, hex_to_colorref(palette["caption"]))
@@ -141,12 +135,12 @@ def get_webview_hwnd(window) -> int | None:
 
 
 def apply_webview_window_theme(window, theme: str = "light") -> None:
-    """Apply Win11 DWM rounded corners, caption theme & WinForms BackColor safely on the STA UI thread."""
+    """Apply Win11 DWM rounded corners, fixed light caption & WinForms BackColor safely on the STA UI thread."""
     if sys.platform != "win32" or window is None:
         return
 
     def _apply_on_sta() -> None:
-        palette = THEME_DWM_COLORS.get(theme, THEME_DWM_COLORS["light"])
+        palette = THEME_DWM_COLORS["light"]
         native = getattr(window, "native", None)
         if native is not None:
             try:
@@ -157,6 +151,6 @@ def apply_webview_window_theme(window, theme: str = "light") -> None:
                 pass
         hwnd = get_webview_hwnd(window)
         if hwnd:
-            apply_window_theme(hwnd, theme)
+            apply_window_theme(hwnd)
 
     call_on_winforms_ui(window, _apply_on_sta)

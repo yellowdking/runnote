@@ -90,7 +90,6 @@ class RunNoteApi(
         self._vault = vault
         self._lock = threading.RLock()
         self._window: Any = None
-        self._current_theme: str = "light"
         self._on_tray_settings = on_tray_settings
         self._qc_controller: QuickCaptureWindowController | None = None
         self._clipboard_provider_override = clipboard_provider_override

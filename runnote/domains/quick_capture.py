@@ -143,12 +143,12 @@ class QuickCaptureWindowController:
         from ..app import resolve_web_dir
         return resolve_web_dir() / "quick_capture.html"
 
-    def _apply_native_chrome(self, win: Any, theme: str) -> None:
+    def _apply_native_chrome(self, win: Any) -> None:
         if sys.platform == "win32":
-            apply_webview_window_theme(win, theme)
+            apply_webview_window_theme(win)
             enable_windows_webview2_microphone(win)
         elif sys.platform == "darwin":
-            apply_macos_window_theme(win, theme)
+            apply_macos_window_theme(win, "light")
             enable_macos_wkwebview_microphone(win)
 
     def _focus_floating_only(self, win: Any) -> None:
@@ -172,7 +172,7 @@ class QuickCaptureWindowController:
                 user32.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0043)
                 user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
 
-    def _create_window(self, theme: str) -> Any:
+    def _create_window(self) -> Any:
         factory = self._window_factory
         if factory is None:
             import webview
@@ -180,7 +180,7 @@ class QuickCaptureWindowController:
         win = factory(
             title="速记", url=str(self._resolve_qc_html()), js_api=self._api,
             width=QC_WINDOW_WIDTH, height=QC_WINDOW_HEIGHT, min_size=QC_MIN_SIZE,
-            on_top=True, background_color="#0F1A1D" if theme == "dark" else "#DCE5E6", text_select=True,
+            on_top=True, background_color="#DCE5E6", text_select=True,
         )
 
         def _on_closing():
@@ -192,10 +192,9 @@ class QuickCaptureWindowController:
             return False
 
         def _on_ready():
-            cur_theme = getattr(self._api, "_current_theme", "light")
-            self._apply_native_chrome(win, cur_theme)
+            self._apply_native_chrome(win)
             with contextlib.suppress(Exception):
-                win.evaluate_js(f"window.__qcOnShow && window.__qcOnShow({json.dumps(cur_theme)})")
+                win.evaluate_js("window.__qcOnShow && window.__qcOnShow()")
 
         if (events := getattr(win, "events", None)) is not None:
             for evt_name, handler in (("closing", _on_closing), ("shown", _on_ready), ("loaded", _on_ready)):
@@ -204,19 +203,18 @@ class QuickCaptureWindowController:
                     evt += handler
         return win
 
-    def show(self, theme: str = "light") -> dict[str, Any]:
-        eff_theme = "dark" if theme == "dark" else "light"
+    def show(self) -> dict[str, Any]:
         with self._lock:
             if self._destroying:
                 return _err("正在退出", code="SHUTTING_DOWN")
             if created_now := (self._window is None):
-                self._window = self._create_window(eff_theme)
+                self._window = self._create_window()
             win, self._visible = self._window, True
         if not created_now:
-            self._apply_native_chrome(win, eff_theme)
+            self._apply_native_chrome(win)
         self._focus_floating_only(win)
         with contextlib.suppress(Exception):
-            win.evaluate_js(f"window.__qcOnShow && window.__qcOnShow({json.dumps(eff_theme)})")
+            win.evaluate_js("window.__qcOnShow && window.__qcOnShow()")
         return {"ok": True, "visible": True, "action": "shown"}
 
     def hide(self, *, reset: bool = False) -> dict[str, Any]:
@@ -229,19 +227,10 @@ class QuickCaptureWindowController:
             _ui_dispatch(win.hide, win)
         return {"ok": True, "visible": False, "action": "hidden"}
 
-    def toggle(self, theme: str = "light") -> dict[str, Any]:
+    def toggle(self) -> dict[str, Any]:
         with self._lock:
             vis = self.is_visible
-        return self.hide(reset=False) if vis else self.show(theme=theme)
-
-    def sync_theme(self, theme: str = "light") -> None:
-        with self._lock:
-            win = self._window
-        if win is not None:
-            eff = "dark" if theme == "dark" else "light"
-            self._apply_native_chrome(win, eff)
-            with contextlib.suppress(Exception):
-                win.evaluate_js(f"window.__qcSetTheme && window.__qcSetTheme({json.dumps(eff)})")
+        return self.hide(reset=False) if vis else self.show()
 
     def destroy(self) -> None:
         with self._lock:
@@ -257,7 +246,6 @@ class QuickCaptureApiMixin:
     _vault: Any
     _lock: threading.RLock
     _window: Any
-    _current_theme: str
     _qc_controller: QuickCaptureWindowController | None
     _clipboard_provider_override: Callable[[], dict[str, Any]] | None
 
@@ -269,7 +257,7 @@ class QuickCaptureApiMixin:
 
     def trigger_global_quick_capture(self, bring_main_front_fn: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
-            unlocked, theme = bool(self._vault.is_unlocked), getattr(self, "_current_theme", "light")
+            unlocked = bool(self._vault.is_unlocked)
         if not unlocked:
             self.quick_capture_hide(reset=True)
             if bring_main_front_fn is not None:
@@ -279,14 +267,13 @@ class QuickCaptureApiMixin:
                 with contextlib.suppress(Exception):
                     self._window.evaluate_js("window.__runnoteOpenQuickCapture && window.__runnoteOpenQuickCapture()")
             return {"ok": True, "visible": False, "action": "unlock_required"}
-        return self._ensure_qc_controller().toggle(theme=theme)
+        return self._ensure_qc_controller().toggle()
 
     def quick_capture_toggle(self) -> dict[str, Any]:
         with self._lock:
             if not self._vault.is_unlocked:
                 return _err("请先解锁", code="VAULT_LOCKED")
-            theme = getattr(self, "_current_theme", "light")
-        return self._ensure_qc_controller().toggle(theme=theme)
+        return self._ensure_qc_controller().toggle()
 
     def quick_capture_hide(self, reset: bool = False) -> dict[str, Any]:
         ctrl = getattr(self, "_qc_controller", None)

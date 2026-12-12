@@ -1,8 +1,7 @@
 /* 润记 (RunNote) — 语音笔记、内嵌录音回放、时间点批注与多语种翻译样式 */
 
 :root,
-[data-theme="light"],
-[data-theme="dark"] {
+[data-theme="light"] {
   --accent-primary: var(--accent, #2E6F5E);
   --bg-elevated: var(--bg-surface, #FCFBF8);
   --border-subtle: var(--border-soft, rgba(45, 58, 52, 0.12));
@@ -36,12 +35,6 @@
   flex-direction: column;
   gap: 12px;
   box-shadow: 0 2px 8px rgba(24, 34, 30, 0.04);
-}
-
-[data-theme="dark"] .voice-card,
-[data-theme="dark"] .rn-voice-card-inner {
-  background: var(--bg-surface, #1E2522);
-  border-color: var(--border-subtle, #2B3531);
 }
 
 .rn-voice-block {
@@ -197,10 +190,6 @@
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary, #142A2E);
-}
-
-[data-theme="dark"] .voice-section-title {
-  color: var(--text-primary, #E6F4F5);
 }
 
 .voice-ann-form {

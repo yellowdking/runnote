@@ -68,9 +68,9 @@ class TestV498SyncRelayCard(unittest.TestCase):
         self.assertIn(".relay-guide-summary", app_css)
 
     def test_03_version_498_lf_and_js_size_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.9")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.9")
-        self.assertEqual(build_portable.read_app_version(), "4.9.9")
+        self.assertEqual(runnote.__version__, "4.9.10")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.10")
+        self.assertEqual(build_portable.read_app_version(), "4.9.10")
 
         for rel in (
             "VERSION",

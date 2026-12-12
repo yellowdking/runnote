@@ -448,8 +448,6 @@ function browserFallback(method, ...args) {
       const a = _fb.assets.get(args[0]);
       return a ? { ok: true, assetId: args[0], ...a } : { ok: false, error: '资源不存在' };
     }
-    case 'set_window_theme':
-      return { ok: true, theme: args[0] };
     case 'list_note_history':
       return { ok: true, versions: [] };
     case 'scan_lan_topology':
@@ -1053,7 +1051,6 @@ export const api = {
   open_data_dir: () => callPy('open_data_dir'),
   export_diagnostics: () => callPy('export_diagnostics'),
   exportDiagnostics: () => callPy('export_diagnostics'),
-  set_window_theme: (theme) => callPy('set_window_theme', theme),
 
   /* ---------- v2 历史版本 ---------- */
   list_note_history: (noteId) => callPy('list_note_history', noteId),

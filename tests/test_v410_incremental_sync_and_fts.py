@@ -35,7 +35,7 @@ FAST_KDF = {
 }
 
 EXPECTED_IOS_VENDORED_SHA256 = {
-    "web/styles/tokens.css": "2C09A5589AA57E54FF0EFA89A198F108FCECA23D126591081B88E3B137E8E321",
+    "web/styles/tokens.css": "73290488460499FEABB361829D066C7000217310FC4E12934F3835027A5C5A05",
     "web/styles/editors.css": "B751C3B7C7BA9ABF137A1D313AFB6F745612A24BA3BBEF87E26439A55167B9CC",
     "web/js/icons.js": "FD66F14C81A3A7666D3E6B008AF7D1AFD1F474EDE07F0ED4135C187718E18087",
     "web/js/editors/sketch-editor.js": "650175874C9D33BB70B3618948DCCF58034E39E7FE4F9E531C29E0B528802BAA",
@@ -532,8 +532,8 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         self.assertTrue(after_names - before_names, "Expected unlock_vault to auto-create fresh snapshot after >=24h")
 
     def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.9")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.9")
+        self.assertEqual(runnote.__version__, "4.9.10")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.10")
         self.assertTrue(issubclass(RunNoteApi, SnapshotsApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched

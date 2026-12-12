@@ -162,10 +162,19 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
 
     def test_03_glacial_jade_theme_unified_icon_and_windows_only_ci(self) -> None:
         tokens = (REPO_ROOT / "web" / "styles" / "tokens.css").read_text(encoding="utf-8")
-        for tok in ("#DCE5E6", "#E8EFEF", "#2E8B8A", "#0F1A1D", "#18292E", "#5CC6C4"):
+        for tok in ("#DCE5E6", "#E8EFEF", "#2E8B8A"):
             self.assertIn(tok, tokens)
+        self.assertNotIn('[data-theme="dark"]', tokens)
         self.assertEqual(THEME_DWM_COLORS["light"]["caption"], "#DCE5E6")
-        self.assertEqual(THEME_DWM_COLORS["dark"]["caption"], "#0F1A1D")
+        self.assertNotIn("dark", THEME_DWM_COLORS)
+
+        self.assertFalse((REPO_ROOT / "web" / "js" / "core" / "theme-transition.js").exists())
+        self.assertNotIn("btn-theme-toggle", (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8"))
+        self.assertNotIn("set-theme", (REPO_ROOT / "web" / "js" / "modals.js").read_text(encoding="utf-8"))
+        self.assertNotIn("set_window_theme", (REPO_ROOT / "web" / "js" / "bridge.js").read_text(encoding="utf-8"))
+        self.assertNotIn("set_window_theme", (REPO_ROOT / "runnote" / "domains" / "notes_api.py").read_text(encoding="utf-8"))
+        self.assertNotIn("theme-switching", (REPO_ROOT / "web" / "styles" / "app.css").read_text(encoding="utf-8"))
+        self.assertNotIn("theme-switching", (REPO_ROOT / "web" / "quick_capture.html").read_text(encoding="utf-8"))
 
         icons_js = (REPO_ROOT / "web" / "js" / "icons.js").read_text(encoding="utf-8")
         self.assertIn('viewBox="0 0 108 108"', icons_js)
@@ -180,11 +189,11 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
             fake_exe.write_bytes(b"MZ")
             fake_ico.write_bytes(b"\x00\x00\x01\x00")
             iss = build_portable.render_windows_inno_setup_iss(
-                fake_exe, None, fake_ico, "4.9.9", output_dir=td_p
+                fake_exe, None, fake_ico, "4.9.10", output_dir=td_p
             )
         self.assertIn("[InstallDelete]", iss)
-        self.assertIn("runnote_icon_4.9.9.ico", iss)
-        self.assertIn('IconFilename: "{app}\\runnote_icon_4.9.9.ico"', iss)
+        self.assertIn("runnote_icon_4.9.10.ico", iss)
+        self.assertIn('IconFilename: "{app}\\runnote_icon_4.9.10.ico"', iss)
         self.assertIn("ChangesAssociations=yes", iss)
         self.assertIn("SHChangeNotify", iss)
 
@@ -198,9 +207,9 @@ class TestV496MediaDownloadPreviewJadeTheme(unittest.TestCase):
         self.assertIn("RunNote-windows-x64-setup.exe", release_yml)
 
     def test_04_version_497_and_pure_lf_and_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.9")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.9")
-        self.assertEqual(build_portable.read_app_version(), "4.9.9")
+        self.assertEqual(runnote.__version__, "4.9.10")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.10")
+        self.assertEqual(build_portable.read_app_version(), "4.9.10")
 
         for rel in (
             "VERSION",

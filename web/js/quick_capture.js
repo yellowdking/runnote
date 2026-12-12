@@ -1,5 +1,4 @@
 import { api } from './bridge.js';
-import { runAtomicThemeSwitch } from './core/theme-transition.js';
 
 const IS_MAC = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -58,14 +57,6 @@ function showToast(msg) {
       toastEl.textContent = '';
     }, 2000);
   }
-}
-
-function setTheme(theme) {
-  const next = theme === 'dark' ? 'dark' : 'light';
-  if (document.documentElement.getAttribute('data-theme') === next) return;
-  runAtomicThemeSwitch(() => {
-    document.documentElement.setAttribute('data-theme', next);
-  });
 }
 
 function pickRecorderMime() {
@@ -363,9 +354,7 @@ window.addEventListener('keydown', async (e) => {
   }
 });
 
-window.__qcSetTheme = setTheme;
-window.__qcOnShow = (theme) => {
-  if (theme) setTheme(theme);
+window.__qcOnShow = () => {
   setTimeout(() => inputEl?.focus(), 20);
 };
 window.__qcReset = () => {
@@ -375,10 +364,6 @@ window.__qcReset = () => {
 
 async function init() {
   await api.ready(1500);
-  const cfgRes = await api.get_config();
-  if (cfgRes?.ok && cfgRes.config?.theme) {
-    setTheme(cfgRes.config.theme);
-  }
   inputEl?.focus();
 }
 

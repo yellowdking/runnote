@@ -68,21 +68,6 @@
   color: #ffffff;
 }
 
-[data-theme="dark"] .doc-kind-badge.is-doc {
-  background: rgba(92, 156, 245, 0.2);
-  color: #7eb4ff;
-}
-
-[data-theme="dark"] .doc-kind-badge.is-ppt {
-  background: rgba(240, 160, 75, 0.2);
-  color: #f4b168;
-}
-
-[data-theme="dark"] .doc-kind-badge.is-pdf {
-  background: #d94b4b;
-  color: #ffffff;
-}
-
 .rn-doc-card-meta {
   display: flex;
   flex-direction: column;

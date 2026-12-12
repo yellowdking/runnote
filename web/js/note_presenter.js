@@ -206,7 +206,7 @@ export async function openNotePresenter({ state, flushPendingSave, closePopovers
     editorInst = mod.createEditor(stageEl, noteSnap, {
       api: previewApi,
       readOnly: true,
-      theme: state.config?.theme || 'light',
+      theme: 'light',
       icons,
       onChange() {},
       async onFlushSave() {},

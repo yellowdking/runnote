@@ -80,7 +80,7 @@ class TestV493DesktopUiAndInstaller(unittest.TestCase):
                 fake_exe,
                 None,
                 fake_ico,
-                "4.9.9",
+                "4.9.10",
                 output_dir=td_path,
             )
         self.assertIn("UsePreviousAppDir=yes", iss)
@@ -96,7 +96,7 @@ class TestV493DesktopUiAndInstaller(unittest.TestCase):
 
         vp = voice_ping()
         self.assertIsInstance(vp.get("ok"), bool)
-        self.assertEqual(runnote.__version__, "4.9.9")
+        self.assertEqual(runnote.__version__, "4.9.10")
 
 
 if __name__ == "__main__":

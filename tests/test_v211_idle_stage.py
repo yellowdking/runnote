@@ -77,9 +77,9 @@ def _extract_js_function(src: str, signature_prefix: str) -> str:
 class V211IdleStageTests(unittest.TestCase):
     def test_version_bumped_to_2_1_1(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "4.9.9")
-        self.assertEqual(runnote.__version__, "4.9.9")
-        self.assertEqual(read_app_version(), "4.9.9")
+        self.assertEqual(version_text, "4.9.10")
+        self.assertEqual(runnote.__version__, "4.9.10")
+        self.assertEqual(read_app_version(), "4.9.10")
 
     def test_lf_line_endings_and_module_size_caps(self) -> None:
         checked_paths = [
@@ -335,8 +335,7 @@ class V211IdleStageTests(unittest.TestCase):
             self.assertNotIn("放行 TCP", src)
         self.assertNotIn("羊脂浅色", modals_js)
         self.assertNotIn("墨玉深色", modals_js)
-        self.assertIn('<option value="light">浅色</option>', modals_js)
-        self.assertIn('<option value="dark">深色</option>', modals_js)
+        self.assertNotIn("set-theme", modals_js)
         self.assertIn("-webkit-appearance: none;", app_css)
         self.assertIn("-webkit-backdrop-filter: blur(8px);", app_css)
 

@@ -24,7 +24,6 @@ if (typeof window !== 'undefined') {
 let escapeHtml = (s = '') => String(s);
 let formatTime = (iso) => String(iso || '');
 let notify = () => {};
-let applyTheme = () => {};
 let updateVaultStatusUI = () => {};
 let syncNoteChromeVisibility = () => {};
 let closePopovers = () => {};
@@ -56,7 +55,6 @@ export function bindModalsContext(ctx) {
   escapeHtml = ctx.escapeHtml;
   formatTime = ctx.formatTime;
   notify = ctx.notify;
-  applyTheme = ctx.applyTheme;
   updateVaultStatusUI = ctx.updateVaultStatusUI;
   syncNoteChromeVisibility = ctx.syncNoteChromeVisibility;
   closePopovers = ctx.closePopovers;
@@ -571,13 +569,6 @@ export function openSettingsModal(focusPassword = false) {
             </select>
           </div>
           <div class="setting-row">
-            <span>主题</span>
-            <select id="set-theme" class="run-select">
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </div>
-          <div class="setting-row">
             <span>${IS_MAC ? '关闭窗口时隐藏到菜单栏' : '关闭时最小化到托盘'}</span>
             <label class="run-switch">
               <input id="set-tray-min" type="checkbox" />
@@ -628,11 +619,9 @@ export function openSettingsModal(focusPassword = false) {
   els.modalRoot.appendChild(backdrop);
 
   const idleSelect = $('set-idle-lock');
-  const themeSelect = $('set-theme');
   const trayMinToggle = $('set-tray-min');
   const trayHotkeySelect = $('set-tray-hotkey');
   idleSelect.value = isProtected ? String(state.config.idleLockMin ?? 0) : '0';
-  themeSelect.value = state.config.theme || 'light';
   trayMinToggle.checked = Boolean(state.config.minimizeToTray);
   const curHotkey = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
   if (![...trayHotkeySelect.options].some((o) => o.value === curHotkey)) {
@@ -682,10 +671,6 @@ export function openSettingsModal(focusPassword = false) {
     state.config.idleLockMin = Number(idleSelect.value);
     await api.save_config({ idleLockMin: state.config.idleLockMin });
     notify('已保存', 'info');
-  });
-
-  themeSelect.addEventListener('change', () => {
-    applyTheme(themeSelect.value, true);
   });
 
   $('pwd-change-form').addEventListener('submit', async (e) => {

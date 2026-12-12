@@ -22,14 +22,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-html.theme-switching,
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
-  transition: none !important;
-  animation-duration: 0s !important;
-}
-
 html[data-platform="macos"],
 html[data-platform="macos"] body {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
@@ -213,11 +205,6 @@ html[data-platform="macos"] body {
   appearance: none;
 }
 
-[data-theme="dark"] .run-select,
-[data-theme="dark"] .meta-pill-select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%239BA8A1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
-}
-
 .run-select:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-ring);
@@ -268,10 +255,6 @@ html[data-platform="macos"] body {
   right: -120px;
   bottom: -140px;
   background: radial-gradient(circle, var(--info-soft) 0%, transparent 72%);
-}
-
-[data-theme="dark"] .auth-blob {
-  opacity: 0.65;
 }
 
 .auth-card {
@@ -2563,11 +2546,6 @@ body.is-dragging-text-img * {
   user-select: none;
   -webkit-user-select: none;
   animation: run-slide-in-right 180ms var(--ease-run);
-}
-
-[data-theme="dark"] .share-dock {
-  background: rgba(30, 38, 35, 0.96);
-  box-shadow: -10px 20px 48px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.34), var(--glaze-top);
 }
 
 .share-dock-head {

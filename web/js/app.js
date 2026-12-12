@@ -1,7 +1,6 @@
 import api, { clearAssetCache, exportDiagnostics } from './bridge.js';
 import { noteTypeRegistry } from './core/registry.js';
 import { createSevenTapTracker, promptRelayPasscodeModal } from './core/relay-card.js';
-import { applyWorkspaceTheme } from './core/theme-transition.js';
 import icons, { MODE_META } from './icons.js';
 
 export { createSevenTapTracker, noteTypeRegistry, promptRelayPasscodeModal };
@@ -143,7 +142,6 @@ const els = {
   iconSyncSlot: $('icon-sync-slot'),
   syncInboxBadge: $('sync-inbox-badge'),
   btnToggleHistory: $('btn-toggle-history'),
-  btnThemeToggle: $('btn-theme-toggle'),
   btnExportMenu: $('btn-export-menu'),
   btnQuickLock: $('btn-quick-lock'),
   btnOpenSettings: $('btn-open-settings'),
@@ -223,23 +221,6 @@ function mergePreservedNodeLinks(nextContent, prevContent) {
   return { ...nextContent, nodeLinks: structuredClone(prevLinks) };
 }
 
-/* ---------- 主题与 Win11 DWM 同步 ---------- */
-function applyTheme(theme, persist = false) {
-  state.config.theme = applyWorkspaceTheme(theme, {
-    persist: persist && Boolean(state.status?.unlocked),
-    onNativeSync: (next) => api.set_window_theme(next),
-    onCommitDom: (next, iconOnly = false) => {
-      els.btnThemeToggle.innerHTML = icons.ui(next === 'dark' ? 'sun' : 'moon', 16);
-      els.btnThemeToggle.title = next === 'dark' ? '浅色' : '深色';
-      if (!iconOnly) {
-        state.activeEditor?.setTheme?.(next);
-        state.graphViewCtrl?.setTheme?.(next);
-      }
-    },
-    onSave: (next) => api.save_config({ theme: next }),
-  });
-}
-
 /* ---------- 弹出菜单工具 ---------- */
 function closePopovers() {
   els.popoverRoot.innerHTML = '';
@@ -286,7 +267,6 @@ async function enterWorkspace(bundle) {
     if (cfgRes.ok && cfgRes.config) state.config = { ...state.config, ...cfgRes.config };
   }
 
-  applyTheme(state.config.theme || 'light', false);
   if (state.config.sidebarCollapsed) {
     state.config.sidebarCollapsed = false;
     api.save_config({ sidebarCollapsed: false });
@@ -827,7 +807,7 @@ async function mountNoteEditorInstance(noteObj, mySeq) {
 function buildEditorContext(noteId) {
   return {
     api,
-    theme: state.config.theme || 'light',
+    theme: 'light',
     icons,
     onChange(newContent) {
       if (!state.activeNote || state.activeNote.id !== noteId) return;
@@ -902,7 +882,7 @@ async function captureNoteSnapshotAsset(sourceNoteId) {
     const mod = await import(modPath);
     inst = mod.createEditor(offscreen, structuredClone(srcNote), {
       api,
-      theme: state.config.theme || 'light',
+      theme: 'light',
       icons,
       onChange() {},
       onNotify() {},
@@ -1048,7 +1028,7 @@ async function openGraphView() {
     icons,
     escapeHtml,
     notify,
-    theme: state.config.theme || 'light',
+    theme: 'light',
     onOpenNote: (nid) => openNoteById(nid),
   });
   return true;
@@ -1352,7 +1332,6 @@ function initStaticUI() {
   els.btnToggleSidebar.innerHTML = icons.ui('sidebar', 16);
   els.iconSyncSlot.innerHTML = icons.ui('sync', 16);
   els.btnToggleHistory.innerHTML = icons.ui('history', 16);
-  els.btnThemeToggle.innerHTML = icons.ui('moon', 16);
   els.btnExportMenu.innerHTML = icons.ui('export', 16);
   els.btnQuickLock.innerHTML = icons.ui('lock', 16);
   els.btnOpenSettings.innerHTML = icons.ui('settings', 16);
@@ -1409,10 +1388,6 @@ function initStaticUI() {
     const collapsed = els.appShell.classList.toggle('focus-mode');
     state.config.sidebarCollapsed = collapsed;
     api.save_config({ sidebarCollapsed: collapsed });
-  });
-
-  els.btnThemeToggle.addEventListener('click', () => {
-    applyTheme(state.config.theme === 'dark' ? 'light' : 'dark', true);
   });
 
   els.btnQuickCapture?.addEventListener('click', () => {
@@ -1828,7 +1803,6 @@ async function bootstrap() {
     escapeHtml,
     formatTime,
     notify,
-    applyTheme,
     updateVaultStatusUI,
     syncNoteChromeVisibility,
     closePopovers,

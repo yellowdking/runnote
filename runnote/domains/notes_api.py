@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from ..crypto import atomic_write_bytes
-from ..mac_window import apply_macos_window_theme, call_on_main_thread, clamp_macos_window_size
+from ..mac_window import call_on_main_thread, clamp_macos_window_size
 from ..templates import get_template_list
 from ..vault import VaultLockedError
 from ..vault_codec import extract_search_and_excerpt, html_to_markdown
-from ..win_dwm import apply_webview_window_theme
 from .diag import _err, diag_logger
 from .note_lock_api import build_locked_note_payload
 
@@ -26,7 +25,6 @@ class NotesApiMixin:
     _vault: Any
     _lock: threading.RLock
     _window: Any
-    _current_theme: str
     _on_tray_settings: Any
     _window_size_restored: bool
     _sync_engine: Any
@@ -96,8 +94,6 @@ class NotesApiMixin:
         def _run():
             data = self._vault.unlock(password=password or "")
             cfg = data.get("config", {})
-            theme = cfg.get("theme", "light")
-            self._apply_theme_internal(theme)
             self._apply_tray_from_config(cfg)
             return {"ok": True, **data}
 
@@ -152,8 +148,6 @@ class NotesApiMixin:
         def _run():
             saved = self._vault.save_config(cfg)
             if isinstance(cfg, dict):
-                if "theme" in cfg:
-                    self._apply_theme_internal(cfg["theme"])
                 if "minimizeToTray" in cfg or "quickCaptureHotkey" in cfg:
                     self._apply_tray_from_config(saved)
             return {"ok": True, "config": saved}
@@ -428,22 +422,5 @@ class NotesApiMixin:
                 raw_bytes = content_or_data_url.encode("utf-8")
             atomic_write_bytes(target, raw_bytes)
             return {"ok": True, "path": str(target)}
-
-        return self._safe_call(_run)
-
-    def _apply_theme_internal(self, theme: str) -> None:
-        self._current_theme = "dark" if theme == "dark" else "light"
-        if sys.platform == "darwin":
-            apply_macos_window_theme(self._window, self._current_theme)
-        else:
-            apply_webview_window_theme(self._window, self._current_theme)
-        qc_ctrl = getattr(self, "_qc_controller", None)
-        if qc_ctrl is not None:
-            qc_ctrl.sync_theme(self._current_theme)
-
-    def set_window_theme(self, theme: str = "light") -> dict[str, Any]:
-        def _run():
-            self._apply_theme_internal(theme)
-            return {"ok": True, "theme": self._current_theme}
 
         return self._safe_call(_run)

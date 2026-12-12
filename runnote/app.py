@@ -683,13 +683,13 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_shown_or_loaded():
         if sys.platform == "win32":
-            apply_webview_window_theme(window, api._current_theme)
+            apply_webview_window_theme(window)
             from .voice_client import enable_windows_webview2_microphone
 
             enable_windows_webview2_microphone(window)
         elif sys.platform == "darwin":
             patch_pywebview_cocoa()
-            apply_macos_window_theme(window, api._current_theme)
+            apply_macos_window_theme(window, "light")
             enable_macos_wkwebview_microphone(window)
             ensure_macos_edit_menu()
             install_macos_dock_reopen_handler(lambda: _bring_window_to_front(window))
