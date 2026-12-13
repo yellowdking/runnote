@@ -126,9 +126,9 @@ function injectStyles() {
   min-height: 30px;
   padding: 5px 8px;
   margin: 0;
-  border: 1.5px solid var(--accent, #4B8B78);
+  border: 1.5px solid var(--accent, #2E8B8A);
   border-radius: 10px;
-  background: rgba(252, 251, 248, 0.94);
+  background: var(--bg-surface, #E8EFEF);
   box-shadow: 0 6px 20px rgba(35, 43, 39, 0.12);
   outline: none;
   resize: none;
@@ -1892,8 +1892,14 @@ export function createEditor(container, note, ctx = {}) {
       }
       e.stopPropagation();
     });
-    ta.addEventListener('blur', () => {
+    ta.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    ta.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    ta.addEventListener('blur', (ev) => {
       if (!activeTextEditor || activeTextEditor.el !== ta) return;
+      if (!ev.relatedTarget && document.hasFocus() && performance.now() - activeTextEditor.openedAt < 120) {
+        ta.focus({ preventScroll: true });
+        return;
+      }
       activeTextEditor.blurPending = true;
       activeTextEditor.blurTimer = setTimeout(() => {
         if (activeTextEditor && activeTextEditor.el === ta) {
@@ -1909,12 +1915,19 @@ export function createEditor(container, note, ctx = {}) {
       isNew,
       prevText: shape.text || '',
       dirty: false,
+      openedAt: performance.now(),
       blurPending: false,
       blurTimer: 0,
     };
     autoGrow();
-    ta.focus();
+    ta.focus({ preventScroll: true });
     ta.select();
+    requestAnimationFrame(() => {
+      if (!destroyed && activeTextEditor && activeTextEditor.el === ta && document.activeElement !== ta && document.hasFocus()) {
+        ta.focus({ preventScroll: true });
+        if (!isNew) ta.select();
+      }
+    });
     scheduleRender();
   }
 
@@ -2008,6 +2021,25 @@ export function createEditor(container, note, ctx = {}) {
     }
     if (e.button !== 0) return;
 
+    if (activeTool === 'text') {
+      e.preventDefault();
+      const fontSize = activeWidth <= 2 ? 14 : activeWidth <= 4 ? 17 : activeWidth <= 7 ? 21 : 26;
+      const newShape = {
+        id: uid('sh'),
+        kind: 'text',
+        x: round1(world.x),
+        y: round1(world.y - fontSize * 0.5),
+        w: 180,
+        h: 34,
+        text: '',
+        fontSize,
+        color: activeColor,
+        width: activeWidth,
+      };
+      openTextEditor(newShape, true);
+      return;
+    }
+
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {}
@@ -2066,24 +2098,6 @@ export function createEditor(container, note, ctx = {}) {
         };
       }
       scheduleRender();
-      return;
-    }
-
-    if (activeTool === 'text') {
-      const fontSize = activeWidth <= 2 ? 14 : activeWidth <= 4 ? 17 : activeWidth <= 7 ? 21 : 26;
-      const newShape = {
-        id: uid('sh'),
-        kind: 'text',
-        x: round1(world.x),
-        y: round1(world.y - fontSize * 0.5),
-        w: 180,
-        h: 34,
-        text: '',
-        fontSize,
-        color: activeColor,
-        width: activeWidth,
-      };
-      openTextEditor(newShape, true);
       return;
     }
 
@@ -2417,6 +2431,7 @@ export function createEditor(container, note, ctx = {}) {
     for (let i = state.shapes.length - 1; i >= 0; i--) {
       const sh = state.shapes[i];
       if (sh.kind === 'text' && hitTestShapeSegment(sh, world.x, world.y, world.x, world.y, tol)) {
+        e.preventDefault();
         openTextEditor(sh, false);
         return;
       }
