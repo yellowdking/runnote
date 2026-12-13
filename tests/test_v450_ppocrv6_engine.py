@@ -47,7 +47,7 @@ EXPECTED_IOS_VENDORED_SHA256: dict[str, str] = {
     "web/styles/tokens.css": "73290488460499FEABB361829D066C7000217310FC4E12934F3835027A5C5A05",
     "web/styles/editors.css": "B751C3B7C7BA9ABF137A1D313AFB6F745612A24BA3BBEF87E26439A55167B9CC",
     "web/js/icons.js": "FD66F14C81A3A7666D3E6B008AF7D1AFD1F474EDE07F0ED4135C187718E18087",
-    "web/js/editors/sketch-editor.js": "A54306F74328B56D54663E15AD0ECC01CA93222A1786819AAA4993B9D073FE13",
+    "web/js/editors/sketch-editor.js": "CCBF980FAA0599F185DB22D51C41461E8448C85E2850C3F276C0F559040F8C00",
     "web/js/editors/mindmap-editor.js": "BC4A09B65DB153A33649C3C6DDBA37F8D3D69214CB73A9284C731D84811ED44B",
     "web/js/editors/topology-editor.js": "F3F5C5C6112EAFC2EDF1577F09EFEF1AD95735EF0E579ABA5AD9F8C1FDD8E7E9",
 }
@@ -404,8 +404,8 @@ class TestV450PpOcrV6Engine(unittest.TestCase):
         self.assertIn("顺序写", z_res["main"]["markdown"])
 
     def test_07_v450_models_sha256_warmup_unload_lossless_png_and_architecture_caps(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.11")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.11")
+        self.assertEqual(runnote.__version__, "4.9.12")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.12")
 
         # 1. All 6 ONNX models verified by exact SHA-256
         mdir = REPO_ROOT / "vendor" / "offline_models"

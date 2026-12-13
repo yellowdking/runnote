@@ -19,14 +19,14 @@ const CANVAS_FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Mic
 const SVG_FONT_SANS = '-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei UI, Segoe UI Variable, Segoe UI, sans-serif';
 
 export const MORANDI_PALETTE = [
-  { id: 'ink', name: '墨玉', light: '#2B3530', dark: '#E7EFEA' },
-  { id: '#4B8B78', name: '青瓷', light: '#4B8B78', dark: '#6BB39B' },
-  { id: '#4E7FA8', name: '远山蓝', light: '#4E7FA8', dark: '#6BA0CC' },
-  { id: '#C88A52', name: '琥珀', light: '#C88A52', dark: '#DFA26A' },
-  { id: '#C4686D', name: '胭脂', light: '#C4686D', dark: '#DC8287' },
-  { id: '#8772A8', name: '藕荷', light: '#8772A8', dark: '#A692C9' },
-  { id: '#6C9A5E', name: '竹青', light: '#6C9A5E', dark: '#88BA79' },
-  { id: '#8F9994', name: '浅石', light: '#8F9994', dark: '#A4B0AA' },
+  { id: 'ink', name: '寒墨', light: '#162A2E', dark: '#E6F4F5' },
+  { id: '#2E8B8A', name: '冰玉', light: '#2E8B8A', dark: '#5CC6C4' },
+  { id: '#387CA6', name: '冰川蓝', light: '#387CA6', dark: '#66B0DC' },
+  { id: '#C4884E', name: '琥珀', light: '#C4884E', dark: '#E0A36A' },
+  { id: '#C4686D', name: '胭脂', light: '#C4686D', dark: '#DC8388' },
+  { id: '#8772A8', name: '藕荷', light: '#8772A8', dark: '#A893C7' },
+  { id: '#549674', name: '翠竹', light: '#549674', dark: '#7BC29E' },
+  { id: '#7B999E', name: '雾石', light: '#7B999E', dark: '#94B5BA' },
 ];
 
 const STROKE_WIDTHS = [
@@ -70,6 +70,9 @@ const ICONS = {
   minus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5.5 10h9"/></svg>`,
   plus: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 5.5v9M5.5 10h9"/></svg>`,
   scan: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.2V5.4A1.4 1.4 0 0 1 5.4 4h1.8M12.8 4h1.8A1.4 1.4 0 0 1 16 5.4v1.8M16 12.8v1.8a1.4 1.4 0 0 1-1.4 1.4h-1.8M7.2 16H5.4A1.4 1.4 0 0 1 4 14.6v-1.8"/><path d="M6.2 10h7.6"/></svg>`,
+  copy: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="9" height="9" rx="2"/><path d="M13 7V5.6A1.6 1.6 0 0 0 11.4 4H5.6A1.6 1.6 0 0 0 4 5.6v5.8A1.6 1.6 0 0 0 5.6 13H7"/></svg>`,
+  fill: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="12" height="12" rx="3" fill="currentColor" fill-opacity="0.22"/></svg>`,
+  bringFront: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15V5"/><path d="M6.2 8.8L10 5l3.8 3.8"/></svg>`,
 };
 
 function injectStyles() {
@@ -198,6 +201,105 @@ function injectStyles() {
   height: 38px;
   padding: 4px 6px;
   gap: 2px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-viewport-pill {
+  top: 10px;
+  left: 12px;
+  right: auto;
+  bottom: auto;
+  height: 36px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar {
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 20px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar::-webkit-scrollbar {
+  display: none;
+}
+.rn-sketch-root.is-narrow .rn-sketch-toolbar .rn-sketch-btn,
+.rn-sketch-root.is-narrow .rn-sketch-toolbar .rn-sketch-swatch-trigger {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+
+.rn-sketch-selection-pill {
+  position: absolute;
+  z-index: 22;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+.rn-sketch-selection-pill.is-open {
+  display: flex;
+}
+.rn-sketch-sel-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 40px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: var(--bg-pill, rgba(232, 239, 239, 0.92));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(46, 139, 138, 0.24);
+  box-shadow: 0 6px 20px rgba(16, 46, 52, 0.14), 0 1px 4px rgba(16, 46, 52, 0.06);
+}
+.rn-sketch-sel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary, #162A2E);
+  cursor: pointer;
+  padding: 0;
+}
+.rn-sketch-sel-btn svg {
+  width: 17px;
+  height: 17px;
+}
+.rn-sketch-sel-btn.is-active {
+  background: rgba(46, 139, 138, 0.16);
+  color: var(--accent, #2E8B8A);
+}
+.rn-sketch-sel-btn.is-danger {
+  color: var(--danger, #C6585A);
+}
+.rn-sketch-sel-color-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1px rgba(22, 42, 46, 0.22);
+}
+.rn-sketch-sel-colors {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: var(--bg-pill, rgba(232, 239, 239, 0.95));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(46, 139, 138, 0.22);
+  box-shadow: 0 6px 18px rgba(16, 46, 52, 0.14);
+}
+.rn-sketch-sel-colors.is-open {
+  display: inline-flex;
 }
 
 .rn-sketch-btn {
@@ -508,11 +610,12 @@ function deepClone(obj) {
 function resolveColor(color, theme) {
   const isDark = theme === 'dark';
   if (!color || color === 'ink') {
-    return isDark ? '#E7EFEA' : '#2B3530';
+    return isDark ? '#E6F4F5' : '#162A2E';
   }
   const lower = String(color).toLowerCase();
-  if (lower === '#2b3530' && isDark) return '#E7EFEA';
-  if (lower === '#e7efea' && !isDark) return '#2B3530';
+  if ((lower === '#2b3530' || lower === '#162a2e') && isDark) return '#E6F4F5';
+  if ((lower === '#e7efea' || lower === '#e6f4f5') && !isDark) return '#162A2E';
+  if (lower === '#4b8b78') return isDark ? '#5CC6C4' : '#2E8B8A';
   const entry = MORANDI_PALETTE.find((c) => c.id.toLowerCase() === lower);
   if (entry) return isDark ? entry.dark : entry.light;
   return color;
@@ -526,20 +629,20 @@ function getThemeColors(theme) {
       dot: 'rgba(220,236,228,0.14)',
       gridMinor: 'rgba(220,236,228,0.05)',
       gridMajor: 'rgba(220,236,228,0.10)',
-      accent: '#6BB39B',
-      accentFill: 'rgba(107,179,155,0.14)',
+      accent: '#5CC6C4',
+      accentFill: 'rgba(92,198,196,0.14)',
       textMuted: '#74867D',
     };
   }
   return {
-    paper: '#FCFBF8',
-    border: 'rgba(45,58,52,0.10)',
-    dot: 'rgba(45,58,52,0.15)',
-    gridMinor: 'rgba(45,58,52,0.055)',
-    gridMajor: 'rgba(45,58,52,0.105)',
-    accent: '#4B8B78',
-    accentFill: 'rgba(75,139,120,0.12)',
-    textMuted: '#8B9791',
+    paper: '#E8EFEF',
+    border: 'rgba(22,54,58,0.13)',
+    dot: 'rgba(24,72,78,0.15)',
+    gridMinor: 'rgba(24,72,78,0.055)',
+    gridMajor: 'rgba(24,72,78,0.105)',
+    accent: '#2E8B8A',
+    accentFill: 'rgba(46,139,138,0.12)',
+    textMuted: '#688287',
   };
 }
 
@@ -573,11 +676,12 @@ function normalizeShape(raw) {
   if (kind === 'circle' || kind === 'oval') kind = 'ellipse';
   if (!['rect', 'ellipse', 'line', 'arrow', 'text'].includes(kind)) kind = 'rect';
 
+  const rawW = raw.width != null ? raw.width : raw.strokeWidth;
   const base = {
     id: raw.id || uid('sh'),
     kind,
     color: raw.color || 'ink',
-    width: Number.isFinite(Number(raw.width)) ? Number(raw.width) : 3,
+    width: Number.isFinite(Number(rawW)) ? Number(rawW) : 3,
   };
 
   if (kind === 'line' || kind === 'arrow') {
@@ -618,7 +722,8 @@ function normalizeShape(raw) {
 
 function normalizeContent(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const background = ['dot', 'grid', 'blank'].includes(src.background) ? src.background : 'dot';
+  const rawBg = String(src.background || '').toLowerCase();
+  const background = rawBg === 'plain' ? 'blank' : (['dot', 'grid', 'blank'].includes(rawBg) ? rawBg : 'dot');
   const vp = src.viewport && typeof src.viewport === 'object' ? src.viewport : {};
   const viewport = {
     x: Number.isFinite(Number(vp.x)) ? Number(vp.x) : 0,
@@ -872,7 +977,7 @@ function hitTestStrokeSegment(stroke, ax, ay, bx, by, tol) {
   return false;
 }
 
-function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
+function hitTestShapeSegment(shape, ax, ay, bx, by, tol, includeInterior = false) {
   const effTol = tol + (shape.width || 3) * 0.65;
   if (shape.kind === 'line' || shape.kind === 'arrow') {
     return segmentToSegmentDist(ax, ay, bx, by, shape.x1, shape.y1, shape.x2, shape.y2) <= effTol;
@@ -894,7 +999,7 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
     const cy = ry + rh / 2;
     const radX = Math.max(1, rw / 2);
     const radY = Math.max(1, rh / 2);
-    // Sample 5 points along segment and check proximity to ellipse perimeter (or interior if filled)
+    const hitPad = includeInterior ? tol : 0;
     for (let s = 0; s <= 4; s++) {
       const t = s / 4;
       const px = ax + (bx - ax) * t;
@@ -902,11 +1007,13 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
       const norm = Math.hypot((px - cx) / radX, (py - cy) / radY);
       const radialDist = Math.abs(norm - 1) * Math.min(radX, radY);
       if (radialDist <= effTol + 4) return true;
-      if (shape.fill && norm <= 1) return true;
+      if ((includeInterior || shape.fill) && Math.hypot((px - cx) / (radX + hitPad), (py - cy) / (radY + hitPad)) <= 1) {
+        return true;
+      }
     }
     return false;
   }
-  // Rounded rectangle: hit perimeter edges (or interior if filled)
+  // Rounded rectangle: hit perimeter edges (or interior if filled / includeInterior)
   const edges = [
     [rx, ry, rx + rw, ry],
     [rx + rw, ry, rx + rw, ry + rh],
@@ -916,7 +1023,9 @@ function hitTestShapeSegment(shape, ax, ay, bx, by, tol) {
   for (const [e1x, e1y, e2x, e2y] of edges) {
     if (segmentToSegmentDist(ax, ay, bx, by, e1x, e1y, e2x, e2y) <= effTol + 2) return true;
   }
-  if (shape.fill && (pointInBBox(ax, ay, { x: rx, y: ry, w: rw, h: rh }) || pointInBBox(bx, by, { x: rx, y: ry, w: rw, h: rh }))) {
+  const rectBox = { x: rx, y: ry, w: rw, h: rh };
+  const hitPad = includeInterior ? tol : 0;
+  if ((includeInterior || shape.fill) && (pointInBBox(ax, ay, rectBox, hitPad) || pointInBBox(bx, by, rectBox, hitPad))) {
     return true;
   }
   return false;
@@ -1194,8 +1303,13 @@ export function createEditor(container, note, ctx = {}) {
   let lastStrokeTime = 0;
   let smoothPressure = 1;
   let moveSnapshots = null; // Map of id -> original geometry
-  let resizeInfo = null; // { shapeId, handle, orig }
+  let moveStartScreen = null; // { sx, sy }
+  let moveActivated = false;
+  let activePointerId = null;
+  let activePointerType = 'mouse';
+  let resizeInfo = null; // { shapeId, handle, orig, moved }
   let activeTextEditor = null; // { el, shape, isNew, prevText, blurTimer }
+  let selectionColorStripOpen = false;
   let destroyed = false;
 
   // Undo / Redo history
@@ -1308,6 +1422,49 @@ export function createEditor(container, note, ctx = {}) {
   vpPill.className = 'rn-sketch-pill rn-sketch-viewport-pill';
   root.appendChild(vpPill);
 
+  // Contextual Floating Selection Action Pill (touch & desktop)
+  const selPill = document.createElement('div');
+  selPill.className = 'rn-sketch-selection-pill';
+  selPill.innerHTML = `
+    <div class="rn-sketch-sel-colors" data-sel-colors></div>
+    <div class="rn-sketch-sel-bar">
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="edit" title="编辑">${ICONS.pen}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="color" title="颜色"><span class="rn-sketch-sel-color-dot" data-sel-color-dot></span></button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="fill" title="填充">${ICONS.fill}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="duplicate" title="复制">${ICONS.copy}</button>
+      <button type="button" class="rn-sketch-sel-btn" data-sel-act="front" title="置顶">${ICONS.bringFront}</button>
+      <button type="button" class="rn-sketch-sel-btn is-danger" data-sel-act="delete" title="删除">${ICONS.trash}</button>
+    </div>
+  `;
+  selPill.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  selPill.addEventListener('mousedown', (ev) => ev.stopPropagation());
+  root.appendChild(selPill);
+
+  const selColorsRow = selPill.querySelector('[data-sel-colors]');
+  const selEditBtn = selPill.querySelector('[data-sel-act="edit"]');
+  const selColorBtn = selPill.querySelector('[data-sel-act="color"]');
+  const selColorDot = selPill.querySelector('[data-sel-color-dot]');
+  const selFillBtn = selPill.querySelector('[data-sel-act="fill"]');
+  const selDupBtn = selPill.querySelector('[data-sel-act="duplicate"]');
+  const selFrontBtn = selPill.querySelector('[data-sel-act="front"]');
+  const selDeleteBtn = selPill.querySelector('[data-sel-act="delete"]');
+
+  for (const item of MORANDI_PALETTE) {
+    const dot = document.createElement('button');
+    dot.type = 'button';
+    dot.className = 'rn-sketch-color-chip';
+    dot.title = item.name;
+    dot.dataset.colorId = item.id;
+    dot.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      activeColor = item.id;
+      applyColorToSelection(item.id);
+      selectionColorStripOpen = false;
+      updateToolbarUI();
+    });
+    selColorsRow.appendChild(dot);
+  }
+
   container.appendChild(root);
 
   const ctx2d = canvas.getContext('2d');
@@ -1323,6 +1480,7 @@ export function createEditor(container, note, ctx = {}) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `rn-sketch-btn ${extraClass}`.trim();
+    btn.dataset.action = key;
     btn.title = title;
     btn.innerHTML = iconSvg;
     toolButtons[key] = btn;
@@ -1397,6 +1555,7 @@ export function createEditor(container, note, ctx = {}) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       activeWidth = w.value;
+      applyWidthToSelection(w.value);
       updateToolbarUI();
     });
     widthRow.appendChild(btn);
@@ -1457,6 +1616,7 @@ export function createEditor(container, note, ctx = {}) {
     root.dataset.tool = tool;
     if (tool !== 'select') {
       selectedIds.clear();
+      selectionColorStripOpen = false;
     }
     if (tool !== 'eraser') {
       eraserCursor.style.display = 'none';
@@ -1477,6 +1637,7 @@ export function createEditor(container, note, ctx = {}) {
     for (const sh of state.shapes) {
       if (selectedIds.has(sh.id)) {
         sh.color = colorId;
+        if (sh.fill) sh.fill = colorId;
         changed = true;
       }
     }
@@ -1485,6 +1646,187 @@ export function createEditor(container, note, ctx = {}) {
       scheduleRender();
     }
   }
+
+  function applyWidthToSelection(widthVal) {
+    if (selectedIds.size === 0) return;
+    let changed = false;
+    for (const s of state.strokes) {
+      if (selectedIds.has(s.id)) {
+        s.width = s.tool === 'highlighter' ? Math.max(14, Math.round(widthVal * 3.2)) : widthVal;
+        changed = true;
+      }
+    }
+    for (const sh of state.shapes) {
+      if (selectedIds.has(sh.id)) {
+        sh.width = widthVal;
+        if (sh.kind === 'text') {
+          sh.fontSize = widthVal <= 2 ? 14 : widthVal <= 4 ? 17 : widthVal <= 7 ? 21 : 26;
+          const m = measureTextBoxBounds(sh);
+          sh.w = m.w;
+          sh.h = m.h;
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      pushHistory(true);
+      scheduleRender();
+    }
+  }
+
+  function duplicateSelection() {
+    if (selectedIds.size === 0) return;
+    const nextIds = new Set();
+    const newStrokes = [];
+    const newShapes = [];
+    for (const s of state.strokes) {
+      if (!selectedIds.has(s.id)) continue;
+      const copy = deepClone(s);
+      copy.id = uid('st');
+      copy.points = copy.points.map((pt) => [round1(pt[0] + 16), round1(pt[1] + 16), ...pt.slice(2)]);
+      newStrokes.push(copy);
+      nextIds.add(copy.id);
+    }
+    for (const sh of state.shapes) {
+      if (!selectedIds.has(sh.id)) continue;
+      const copy = deepClone(sh);
+      copy.id = uid('sh');
+      if (copy.kind === 'line' || copy.kind === 'arrow') {
+        copy.x1 = round1(copy.x1 + 16);
+        copy.y1 = round1(copy.y1 + 16);
+        copy.x2 = round1(copy.x2 + 16);
+        copy.y2 = round1(copy.y2 + 16);
+      } else {
+        copy.x = round1(copy.x + 16);
+        copy.y = round1(copy.y + 16);
+      }
+      newShapes.push(copy);
+      nextIds.add(copy.id);
+    }
+    if (nextIds.size === 0) return;
+    state.strokes.push(...newStrokes);
+    state.shapes.push(...newShapes);
+    selectedIds = nextIds;
+    selectionColorStripOpen = false;
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function bringSelectionToFront() {
+    if (selectedIds.size === 0) return;
+    const keptStrokes = state.strokes.filter((s) => !selectedIds.has(s.id));
+    const frontStrokes = state.strokes.filter((s) => selectedIds.has(s.id));
+    const keptShapes = state.shapes.filter((sh) => !selectedIds.has(sh.id));
+    const frontShapes = state.shapes.filter((sh) => selectedIds.has(sh.id));
+    const changed =
+      keptStrokes.length + frontStrokes.length === state.strokes.length &&
+      (frontStrokes.some((s, i) => state.strokes[keptStrokes.length + i]?.id !== s.id) ||
+        frontShapes.some((sh, i) => state.shapes[keptShapes.length + i]?.id !== sh.id));
+    if (!changed) return;
+    state.strokes = [...keptStrokes, ...frontStrokes];
+    state.shapes = [...keptShapes, ...frontShapes];
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function deleteSelection() {
+    if (selectedIds.size === 0) return;
+    state.strokes = state.strokes.filter((s) => !selectedIds.has(s.id));
+    state.shapes = state.shapes.filter((sh) => !selectedIds.has(sh.id));
+    selectedIds.clear();
+    selectionColorStripOpen = false;
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function toggleSelectionFill() {
+    const single = getSingleSelectedShape();
+    if (!single || (single.kind !== 'rect' && single.kind !== 'ellipse')) return;
+    single.fill = single.fill ? null : single.color || activeColor;
+    pushHistory(true);
+    scheduleRender();
+  }
+
+  function updateSelectionPillUI() {
+    const selBox = !dragMode && !activeTextEditor ? getSelectionBBox() : null;
+    if (!selBox || selectedIds.size === 0 || activeTool !== 'select') {
+      selPill.classList.remove('is-open');
+      selColorsRow.classList.remove('is-open');
+      return;
+    }
+    const single = getSingleSelectedShape();
+    const isText = single?.kind === 'text';
+    const isBoxShape = single?.kind === 'rect' || single?.kind === 'ellipse';
+    selEditBtn.style.display = isText ? 'inline-flex' : 'none';
+    selFillBtn.style.display = isBoxShape ? 'inline-flex' : 'none';
+    selFillBtn.classList.toggle('is-active', Boolean(single?.fill));
+
+    let sampleColor = activeColor;
+    if (single) sampleColor = single.color || activeColor;
+    else {
+      const firstStroke = state.strokes.find((s) => selectedIds.has(s.id));
+      const firstShape = state.shapes.find((sh) => selectedIds.has(sh.id));
+      sampleColor = firstShape?.color || firstStroke?.color || activeColor;
+    }
+    selColorDot.style.background = resolveColor(sampleColor, theme);
+    for (const chip of selColorsRow.querySelectorAll('.rn-sketch-color-chip')) {
+      const cid = chip.dataset.colorId;
+      chip.style.background = resolveColor(cid, theme);
+      chip.classList.toggle('is-active', cid === sampleColor);
+    }
+    selColorsRow.classList.toggle('is-open', selectionColorStripOpen);
+    selPill.classList.add('is-open');
+
+    const tl = worldToScreen(selBox.x, selBox.y);
+    const br = worldToScreen(selBox.x + selBox.w, selBox.y + selBox.h);
+    const pillW = selPill.offsetWidth || 196;
+    const pillH = selPill.offsetHeight || 42;
+    const topReserve = root.classList.contains('is-narrow') ? 54 : 14;
+    const bottomReserve = 74;
+    const left = clamp((tl.x + br.x) * 0.5 - pillW * 0.5, 10, Math.max(10, viewWidth - pillW - 10));
+    const aboveTop = tl.y - 14 - pillH;
+    const belowTop = br.y + 14;
+    let top;
+    if (aboveTop >= topReserve) {
+      top = aboveTop;
+    } else if (belowTop + pillH <= viewHeight - bottomReserve) {
+      top = belowTop;
+    } else {
+      top = topReserve;
+    }
+    selPill.style.left = `${Math.round(left)}px`;
+    selPill.style.top = `${Math.round(top)}px`;
+  }
+
+  selEditBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const single = getSingleSelectedShape();
+    if (single && single.kind === 'text') {
+      selectionColorStripOpen = false;
+      openTextEditor(single, false);
+    }
+  });
+  selColorBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    selectionColorStripOpen = !selectionColorStripOpen;
+    updateSelectionPillUI();
+  });
+  selFillBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    toggleSelectionFill();
+  });
+  selDupBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    duplicateSelection();
+  });
+  selFrontBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    bringSelectionToFront();
+  });
+  selDeleteBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    deleteSelection();
+  });
 
   function updateToolbarUI() {
     for (const k of ['select', 'pen', 'highlighter', 'eraser', 'shape', 'text']) {
@@ -1818,35 +2160,70 @@ export function createEditor(container, note, ctx = {}) {
     ];
   }
 
-  function hitTestTopItem(wx, wy) {
-    const tol = 10 / state.viewport.zoom;
-    // Shapes on top (reverse order)
+  function getTouchTolerance(pointerType) {
+    if (pointerType === 'touch') {
+      return { strokeTol: 20 / state.viewport.zoom, boxPad: 14 / state.viewport.zoom, handleTol: 24 / state.viewport.zoom, dragSlop: 6 };
+    }
+    if (pointerType === 'pen') {
+      return { strokeTol: 14 / state.viewport.zoom, boxPad: 10 / state.viewport.zoom, handleTol: 16 / state.viewport.zoom, dragSlop: 4 };
+    }
+    return { strokeTol: 9 / state.viewport.zoom, boxPad: 6 / state.viewport.zoom, handleTol: 11 / state.viewport.zoom, dragSlop: 2 };
+  }
+
+  function hitTestTopItem(wx, wy, pointerType = 'mouse') {
+    const { strokeTol, boxPad } = getTouchTolerance(pointerType);
+    // 1. Topmost text shape (interior + boxPad)
     for (let i = state.shapes.length - 1; i >= 0; i--) {
       const sh = state.shapes[i];
-      if (hitTestShapeSegment(sh, wx, wy, wx, wy, tol)) return sh.id;
+      if (sh.kind === 'text' && hitTestShapeSegment(sh, wx, wy, wx, wy, boxPad, true)) return sh.id;
     }
+    // 2. Topmost line/arrow or shape perimeter
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const sh = state.shapes[i];
+      if (sh.kind === 'text') continue;
+      if (hitTestShapeSegment(sh, wx, wy, wx, wy, strokeTol, false)) return sh.id;
+    }
+    // 3. Topmost stroke
     for (let i = state.strokes.length - 1; i >= 0; i--) {
       const st = state.strokes[i];
-      if (hitTestStrokeSegment(st, wx, wy, wx, wy, tol)) return st.id;
+      if (hitTestStrokeSegment(st, wx, wy, wx, wy, strokeTol)) return st.id;
     }
-    return null;
+    // 4. Hollow rect/ellipse interior fallback (smallest area wins)
+    let bestInteriorId = null;
+    let bestArea = Infinity;
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const sh = state.shapes[i];
+      if (sh.kind !== 'rect' && sh.kind !== 'ellipse') continue;
+      if (hitTestShapeSegment(sh, wx, wy, wx, wy, boxPad, true)) {
+        const area = Math.abs(sh.w) * Math.abs(sh.h);
+        if (area < bestArea) {
+          bestArea = area;
+          bestInteriorId = sh.id;
+        }
+      }
+    }
+    return bestInteriorId;
   }
 
   /* ---------- Inline Text Box Editor ---------- */
 
   function openTextEditor(shape, isNew) {
     commitTextEditor();
+    selectionColorStripOpen = false;
     const pos = worldToScreen(shape.x, shape.y);
     const ta = document.createElement('textarea');
     ta.className = 'rn-sketch-text-editor';
     ta.value = shape.text || '';
     ta.placeholder = '输入文字...';
     const fontSize = Math.round((shape.fontSize || 16) * state.viewport.zoom);
-    ta.style.left = `${pos.x}px`;
-    ta.style.top = `${pos.y}px`;
+    const boxW = Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom));
+    const clampedLeft = clamp(pos.x, 8, Math.max(8, viewWidth - boxW - 8));
+    const clampedTop = clamp(pos.y, 8, Math.max(8, viewHeight - 96));
+    ta.style.left = `${Math.round(clampedLeft)}px`;
+    ta.style.top = `${Math.round(clampedTop)}px`;
     ta.style.fontSize = `${clamp(fontSize, 11, 56)}px`;
     ta.style.color = resolveColor(shape.color, theme);
-    ta.style.width = `${Math.max(120, Math.round((shape.w || 180) * state.viewport.zoom))}px`;
+    ta.style.width = `${boxW}px`;
 
     const autoGrow = () => {
       ta.style.height = 'auto';
@@ -1977,6 +2354,11 @@ export function createEditor(container, note, ctx = {}) {
       state.shapes.push(shape);
       selectedIds.clear();
       selectedIds.add(shape.id);
+      if (activeTool === 'text') {
+        activeTool = 'select';
+        root.dataset.tool = 'select';
+        updateToolbarUI();
+      }
     }
     if (changed) {
       pushHistory(emitChange);
@@ -2102,20 +2484,31 @@ export function createEditor(container, note, ctx = {}) {
     }
 
     if (activeTool === 'select') {
-      // Check resize handle on single selected shape first
+      const { boxPad, handleTol } = getTouchTolerance(e.pointerType);
+      // Check resize handle on single selected shape first (pick closest handle)
       const single = getSingleSelectedShape();
       if (single) {
-        const handleTol = 10 / state.viewport.zoom;
+        let bestHandle = null;
+        let bestDist = Infinity;
         for (const h of getShapeResizeHandles(single)) {
-          if (Math.hypot(world.x - h.x, world.y - h.y) <= handleTol) {
-            dragMode = 'resize';
-            resizeInfo = { shapeId: single.id, handle: h.id, orig: deepClone(single) };
-            return;
+          const d = Math.hypot(world.x - h.x, world.y - h.y);
+          if (d <= handleTol && d < bestDist) {
+            bestDist = d;
+            bestHandle = h;
           }
+        }
+        if (bestHandle) {
+          activePointerId = e.pointerId;
+          activePointerType = e.pointerType || 'mouse';
+          dragMode = 'resize';
+          selectionColorStripOpen = false;
+          resizeInfo = { shapeId: single.id, handle: bestHandle.id, orig: deepClone(single), moved: false };
+          scheduleRender();
+          return;
         }
       }
 
-      const hitId = hitTestTopItem(world.x, world.y);
+      const hitId = hitTestTopItem(world.x, world.y, e.pointerType);
       if (hitId) {
         if (e.shiftKey) {
           if (selectedIds.has(hitId)) selectedIds.delete(hitId);
@@ -2123,29 +2516,42 @@ export function createEditor(container, note, ctx = {}) {
         } else if (!selectedIds.has(hitId)) {
           selectedIds.clear();
           selectedIds.add(hitId);
+          selectionColorStripOpen = false;
         }
-        startMovingSelection();
+        activePointerId = e.pointerId;
+        activePointerType = e.pointerType || 'mouse';
+        startMovingSelection(sx, sy);
         scheduleRender();
         return;
       }
 
       // If clicking inside current multi-selection bbox, allow dragging selection
       const selBox = getSelectionBBox();
-      if (selBox && pointInBBox(world.x, world.y, selBox, 6 / state.viewport.zoom)) {
-        startMovingSelection();
+      if (selBox && pointInBBox(world.x, world.y, selBox, boxPad)) {
+        activePointerId = e.pointerId;
+        activePointerType = e.pointerType || 'mouse';
+        startMovingSelection(sx, sy);
+        scheduleRender();
         return;
       }
 
       // Otherwise start marquee selection
-      if (!e.shiftKey) selectedIds.clear();
+      if (!e.shiftKey) {
+        selectedIds.clear();
+        selectionColorStripOpen = false;
+      }
+      activePointerId = e.pointerId;
+      activePointerType = e.pointerType || 'mouse';
       dragMode = 'marquee';
       marqueeRect = { x1: world.x, y1: world.y, x2: world.x, y2: world.y };
       scheduleRender();
     }
   });
 
-  function startMovingSelection() {
+  function startMovingSelection(sx = 0, sy = 0) {
     dragMode = 'move';
+    moveStartScreen = { sx, sy };
+    moveActivated = false;
     moveSnapshots = new Map();
     for (const s of state.strokes) {
       if (selectedIds.has(s.id)) moveSnapshots.set(s.id, deepClone(s.points));
@@ -2169,7 +2575,10 @@ export function createEditor(container, note, ctx = {}) {
     }
   }
 
-  canvas.addEventListener('pointermove', (e) => {
+  function handleActivePointerMove(e) {
+    if (activePointerId !== null && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) {
+      return;
+    }
     const { sx, sy } = getPointerLocal(e);
 
     if (activeTool === 'eraser' && !isPanning && !isSpaceDown) {
@@ -2260,6 +2669,13 @@ export function createEditor(container, note, ctx = {}) {
     }
 
     if (dragMode === 'move' && moveSnapshots && dragStartWorld) {
+      if (!moveActivated && moveStartScreen) {
+        const { dragSlop } = getTouchTolerance(activePointerType);
+        if (Math.hypot(sx - moveStartScreen.sx, sy - moveStartScreen.sy) < dragSlop) {
+          return;
+        }
+        moveActivated = true;
+      }
       const dx = world.x - dragStartWorld.x;
       const dy = world.y - dragStartWorld.y;
       for (const s of state.strokes) {
@@ -2288,6 +2704,7 @@ export function createEditor(container, note, ctx = {}) {
       const sh = state.shapes.find((s) => s.id === resizeInfo.shapeId);
       if (!sh) return;
       const o = resizeInfo.orig;
+      resizeInfo.moved = true;
       if (sh.kind === 'line' || sh.kind === 'arrow') {
         if (resizeInfo.handle === 'p1') {
           sh.x1 = round1(world.x);
@@ -2299,8 +2716,8 @@ export function createEditor(container, note, ctx = {}) {
       } else {
         const ox = Math.min(o.x, o.x + o.w);
         const oy = Math.min(o.y, o.y + o.h);
-        const ow = Math.abs(o.w);
-        const oh = Math.abs(o.h);
+        const ow = Math.max(1, Math.abs(o.w));
+        const oh = Math.max(1, Math.abs(o.h));
         let x1 = ox;
         let y1 = oy;
         let x2 = ox + ow;
@@ -2309,18 +2726,96 @@ export function createEditor(container, note, ctx = {}) {
         if (resizeInfo.handle.includes('e')) x2 = world.x;
         if (resizeInfo.handle.includes('n')) y1 = world.y;
         if (resizeInfo.handle.includes('s')) y2 = world.y;
+        const minW = sh.kind === 'text' ? 60 : 18;
+        const minH = sh.kind === 'text' ? 24 : 18;
         sh.x = round1(Math.min(x1, x2));
         sh.y = round1(Math.min(y1, y2));
-        sh.w = round1(Math.max(16, Math.abs(x2 - x1)));
-        sh.h = round1(Math.max(16, Math.abs(y2 - y1)));
+        sh.w = round1(Math.max(minW, Math.abs(x2 - x1)));
+        sh.h = round1(Math.max(minH, Math.abs(y2 - y1)));
+        if (sh.kind === 'text') {
+          const origFs = o.fontSize || 16;
+          const ratio = Math.max(0.4, Math.min(3.0, sh.h / Math.max(20, oh)));
+          sh.fontSize = Math.round(clamp(origFs * ratio, 12, 48));
+          const measured = measureTextBoxBounds(sh);
+          sh.h = measured.h;
+        }
       }
       scheduleRender();
     }
-  });
+  }
+
+  canvas.addEventListener('pointermove', handleActivePointerMove);
+  const onWindowPointerMove = (e) => {
+    if ((isPanning || dragMode) && e.target !== canvas) {
+      handleActivePointerMove(e);
+    }
+  };
+  const onWindowPointerUp = (e) => {
+    if ((isPanning || dragMode) && (activePointerId === null || e.pointerId === activePointerId)) {
+      finishPointerInteraction(e);
+    }
+  };
+  const onWindowPointerCancel = (e) => {
+    if ((isPanning || dragMode) && (activePointerId === null || e.pointerId === activePointerId)) {
+      cancelPointerInteraction(e);
+    }
+  };
+  window.addEventListener('pointermove', onWindowPointerMove);
+  window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
 
   canvas.addEventListener('pointerleave', () => {
     eraserCursor.style.display = 'none';
   });
+
+  function cancelPointerInteraction(e) {
+    if (e && typeof e.pointerId === 'number') {
+      try {
+        if (!canvas.hasPointerCapture || canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {}
+    }
+    activePointerId = null;
+    if (isPanning) {
+      isPanning = false;
+      panStart = null;
+      root.dataset.panning = isSpaceDown ? 'ready' : '';
+      return;
+    }
+    if (!dragMode) return;
+    const mode = dragMode;
+    dragMode = null;
+
+    if (mode === 'draw') {
+      activeDraftStroke = null;
+    } else if (mode === 'erase') {
+      hoveredEraseIds.clear();
+    } else if (mode === 'shape') {
+      activeDraftShape = null;
+    } else if (mode === 'marquee') {
+      marqueeRect = null;
+    } else if (mode === 'move' && moveSnapshots) {
+      for (const s of state.strokes) {
+        const origPts = moveSnapshots.get(s.id);
+        if (origPts) s.points = origPts;
+      }
+      for (const sh of state.shapes) {
+        const orig = moveSnapshots.get(sh.id);
+        if (orig) Object.assign(sh, orig);
+      }
+      moveSnapshots = null;
+      moveStartScreen = null;
+      moveActivated = false;
+    } else if (mode === 'resize' && resizeInfo) {
+      const sh = state.shapes.find((s) => s.id === resizeInfo.shapeId);
+      if (sh) Object.assign(sh, resizeInfo.orig);
+      resizeInfo = null;
+    }
+    dragStartWorld = null;
+    lastWorldPt = null;
+    scheduleRender();
+  }
 
   function finishPointerInteraction(e) {
     if (e && typeof e.pointerId === 'number') {
@@ -2330,6 +2825,7 @@ export function createEditor(container, note, ctx = {}) {
         }
       } catch {}
     }
+    activePointerId = null;
     if (isPanning) {
       isPanning = false;
       panStart = null;
@@ -2371,6 +2867,11 @@ export function createEditor(container, note, ctx = {}) {
           sh.h = round1(Math.abs(sh.h));
         }
         state.shapes.push(sh);
+        selectedIds.clear();
+        selectedIds.add(sh.id);
+        activeTool = 'select';
+        root.dataset.tool = 'select';
+        updateToolbarUI();
         pushHistory(true);
       }
     } else if (mode === 'marquee' && marqueeRect) {
@@ -2392,16 +2893,15 @@ export function createEditor(container, note, ctx = {}) {
         }
       }
     } else if (mode === 'move') {
-      const moved =
-        dragStartWorld &&
-        e &&
-        Math.hypot(screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).x - dragStartWorld.x,
-          screenToWorld(getPointerLocal(e).sx, getPointerLocal(e).sy).y - dragStartWorld.y) > 0.5;
+      const didMove = moveActivated;
       moveSnapshots = null;
-      if (moved) pushHistory(true);
+      moveStartScreen = null;
+      moveActivated = false;
+      if (didMove) pushHistory(true);
     } else if (mode === 'resize') {
+      const didResize = Boolean(resizeInfo?.moved);
       resizeInfo = null;
-      pushHistory(true);
+      if (didResize) pushHistory(true);
     }
 
     dragStartWorld = null;
@@ -2420,17 +2920,17 @@ export function createEditor(container, note, ctx = {}) {
   };
 
   canvas.addEventListener('pointerup', finishPointerInteraction);
-  canvas.addEventListener('pointercancel', finishPointerInteraction);
+  canvas.addEventListener('pointercancel', cancelPointerInteraction);
   window.addEventListener('blur', onWindowBlur);
 
   // Double-click text shape to re-edit inline
   canvas.addEventListener('dblclick', (e) => {
     const { sx, sy } = getPointerLocal(e);
     const world = screenToWorld(sx, sy);
-    const tol = 10 / state.viewport.zoom;
+    const tol = (e.pointerType === 'touch' ? 20 : 12) / state.viewport.zoom;
     for (let i = state.shapes.length - 1; i >= 0; i--) {
       const sh = state.shapes[i];
-      if (sh.kind === 'text' && hitTestShapeSegment(sh, world.x, world.y, world.x, world.y, tol)) {
+      if (sh.kind === 'text' && hitTestShapeSegment(sh, world.x, world.y, world.x, world.y, tol, true)) {
         e.preventDefault();
         openTextEditor(sh, false);
         return;
@@ -2512,13 +3012,15 @@ export function createEditor(container, note, ctx = {}) {
       return;
     }
 
+    if (ctrl && e.key.toLowerCase() === 'd' && selectedIds.size > 0) {
+      e.preventDefault();
+      duplicateSelection();
+      return;
+    }
+
     if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
       e.preventDefault();
-      state.strokes = state.strokes.filter((s) => !selectedIds.has(s.id));
-      state.shapes = state.shapes.filter((sh) => !selectedIds.has(sh.id));
-      selectedIds.clear();
-      pushHistory(true);
-      scheduleRender();
+      deleteSelection();
       return;
     }
 
@@ -2558,6 +3060,7 @@ export function createEditor(container, note, ctx = {}) {
     viewWidth = rect.width;
     viewHeight = rect.height;
     root.classList.toggle('is-compact', viewWidth < 940);
+    root.classList.toggle('is-narrow', viewWidth < 680);
     dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(viewWidth * dpr);
     canvas.height = Math.round(viewHeight * dpr);
@@ -2626,15 +3129,48 @@ export function createEditor(container, note, ctx = {}) {
       // Resize handles when single shape selected
       const single = getSingleSelectedShape();
       if (single) {
-        const r = 5 / state.viewport.zoom;
+        const isCoarse = window.matchMedia?.('(pointer: coarse)')?.matches || activePointerType === 'touch';
+        const baseR = (isCoarse ? 7 : 5.5) / state.viewport.zoom;
+        const activeHandleId = dragMode === 'resize' ? resizeInfo?.handle : null;
         for (const h of getShapeResizeHandles(single)) {
+          const isActiveH = activeHandleId === h.id;
+          const hr = isActiveH ? (baseR * 1.28) : baseR;
           ctx2d.beginPath();
-          ctx2d.arc(h.x, h.y, r, 0, Math.PI * 2);
-          ctx2d.fillStyle = tc.paper;
+          ctx2d.arc(h.x, h.y, hr, 0, Math.PI * 2);
+          ctx2d.fillStyle = isActiveH ? tc.accent : tc.paper;
+          ctx2d.shadowColor = 'rgba(16, 46, 52, 0.20)';
+          ctx2d.shadowBlur = 4 / state.viewport.zoom;
           ctx2d.fill();
-          ctx2d.lineWidth = 1.8 / state.viewport.zoom;
-          ctx2d.strokeStyle = tc.accent;
+          ctx2d.shadowBlur = 0;
+          ctx2d.lineWidth = (isActiveH ? 2 : 1.8) / state.viewport.zoom;
+          ctx2d.strokeStyle = isActiveH ? '#FFFFFF' : tc.accent;
           ctx2d.stroke();
+        }
+        if (dragMode === 'resize' && resizeInfo?.moved) {
+          let label = '';
+          if (single.kind === 'line' || single.kind === 'arrow') {
+            label = `${Math.round(Math.hypot(single.x2 - single.x1, single.y2 - single.y1))}`;
+          } else if (single.kind === 'text') {
+            label = `${Math.round(single.fontSize || 16)}pt`;
+          } else {
+            label = `${Math.round(Math.abs(single.w))} × ${Math.round(Math.abs(single.h))}`;
+          }
+          ctx2d.save();
+          const bFont = 11 / state.viewport.zoom;
+          ctx2d.font = `600 ${bFont}px ${CANVAS_FONT_SANS}`;
+          const tw = ctx2d.measureText(label).width;
+          const bw = tw + 12 / state.viewport.zoom;
+          const bh = 20 / state.viewport.zoom;
+          const bx = selBox.x + selBox.w * 0.5 - bw * 0.5;
+          const by = selBox.y + selBox.h + 10 / state.viewport.zoom;
+          drawRoundedRectPath(ctx2d, bx, by, bw, bh, 999 / state.viewport.zoom);
+          ctx2d.fillStyle = 'rgba(22, 42, 46, 0.82)';
+          ctx2d.fill();
+          ctx2d.fillStyle = '#FFFFFF';
+          ctx2d.textAlign = 'center';
+          ctx2d.textBaseline = 'middle';
+          ctx2d.fillText(label, bx + bw * 0.5, by + bh * 0.5);
+          ctx2d.restore();
         }
       }
       ctx2d.restore();
@@ -2657,6 +3193,7 @@ export function createEditor(container, note, ctx = {}) {
     }
 
     ctx2d.restore();
+    updateSelectionPillUI();
   }
 
   /* ---------- Export PNG / SVG / Snapshot ---------- */
@@ -2928,6 +3465,9 @@ export function createEditor(container, note, ctx = {}) {
     resizeObserver.disconnect();
     window.removeEventListener('resize', resizeCanvas);
     window.removeEventListener('blur', onWindowBlur);
+    window.removeEventListener('pointermove', onWindowPointerMove);
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
     document.removeEventListener('click', onDocClick);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
