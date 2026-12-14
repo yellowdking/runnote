@@ -1,4 +1,4 @@
-"""Regression suite for RunNote Desktop v4.9.12:
+"""Regression suite for RunNote Desktop v4.9.13:
 - Sketch text box creation must not be dismissed immediately on opening click.
 - pointerdown text branch runs before setPointerCapture and calls preventDefault().
 - openTextEditor stops propagation of pointerdown/mousedown, guards spurious opening blur,
@@ -63,9 +63,9 @@ class TestV4911SketchTextboxFocus(unittest.TestCase):
         self.assertIn("openTextEditor(sh, false);", dbl_block)
 
     def test_02_version_4911_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.12")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.12")
-        self.assertEqual(build_portable.read_app_version(), "4.9.12")
+        self.assertEqual(runnote.__version__, "4.9.13")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.13")
+        self.assertEqual(build_portable.read_app_version(), "4.9.13")
 
         for rel in (
             "VERSION",

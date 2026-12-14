@@ -102,6 +102,10 @@ function injectStyles() {
   width: 100%;
   height: 100%;
   cursor: crosshair;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .rn-sketch-root[data-tool="select"] .rn-sketch-canvas { cursor: default; }
 .rn-sketch-root[data-tool="eraser"] .rn-sketch-canvas { cursor: none; }
@@ -1305,6 +1309,7 @@ export function createEditor(container, note, ctx = {}) {
   let moveSnapshots = null; // Map of id -> original geometry
   let moveStartScreen = null; // { sx, sy }
   let moveActivated = false;
+  let moveWasAlreadySelected = false;
   let activePointerId = null;
   let activePointerType = 'mouse';
   let resizeInfo = null; // { shapeId, handle, orig, moved }
@@ -1621,6 +1626,7 @@ export function createEditor(container, note, ctx = {}) {
     if (tool !== 'eraser') {
       eraserCursor.style.display = 'none';
     }
+    canvas.style.cursor = '';
     updateToolbarUI();
     scheduleRender();
   }
@@ -2160,6 +2166,82 @@ export function createEditor(container, note, ctx = {}) {
     ];
   }
 
+  function isClosedStroke(stroke) {
+    const pts = stroke?.points;
+    if (!pts || pts.length < 4) return false;
+    const b = getStrokeBBox(stroke);
+    if (!b || b.w < 16 || b.h < 16) return false;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const closeDist = Math.hypot(first[0] - last[0], first[1] - last[1]);
+    return closeDist <= Math.max(28, Math.max(b.w, b.h) * 0.38);
+  }
+
+  function pointInStrokePolygon(wx, wy, pts) {
+    if (!pts || pts.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0];
+      const yi = pts[i][1];
+      const xj = pts[j][0];
+      const yj = pts[j][1];
+      const intersect = (yi > wy) !== (yj > wy) && wx < ((xj - xi) * (wy - yi)) / ((yj - yi) || 1e-9) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function hitTestShapeResizeHandle(shape, wx, wy, handleTol) {
+    if (!shape) return null;
+    if (shape.kind === 'line' || shape.kind === 'arrow') {
+      const len = Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1);
+      const midX = (shape.x1 + shape.x2) * 0.5;
+      const midY = (shape.y1 + shape.y2) * 0.5;
+      const distMid = Math.hypot(wx - midX, wy - midY);
+      const effTol = distMid < Math.max(12, len * 0.25) ? Math.min(handleTol, len * 0.32) : handleTol;
+      let bestHandle = null;
+      let bestDist = Infinity;
+      for (const h of getShapeResizeHandles(shape)) {
+        const d = Math.hypot(wx - h.x, wy - h.y);
+        if (d <= effTol && d < bestDist) {
+          bestDist = d;
+          bestHandle = h;
+        }
+      }
+      return bestHandle;
+    }
+
+    const rx = Math.min(shape.x, shape.x + shape.w);
+    const ry = Math.min(shape.y, shape.y + shape.h);
+    const rw = Math.abs(shape.w);
+    const rh = Math.abs(shape.h);
+    const coreInsetX = Math.min(rw * 0.25, handleTol * 0.65);
+    const coreInsetY = Math.min(rh * 0.25, handleTol * 0.65);
+    if (
+      wx > rx + coreInsetX &&
+      wx < rx + rw - coreInsetX &&
+      wy > ry + coreInsetY &&
+      wy < ry + rh - coreInsetY
+    ) {
+      return null;
+    }
+
+    const insideBox = wx >= rx && wx <= rx + rw && wy >= ry && wy <= ry + rh;
+    const effTol = insideBox
+      ? Math.min(handleTol, Math.max(8 / state.viewport.zoom, Math.min(rw, rh) * 0.26))
+      : handleTol;
+    let bestHandle = null;
+    let bestDist = Infinity;
+    for (const h of getShapeResizeHandles(shape)) {
+      const d = Math.hypot(wx - h.x, wy - h.y);
+      if (d <= effTol && d < bestDist) {
+        bestDist = d;
+        bestHandle = h;
+      }
+    }
+    return bestHandle;
+  }
+
   function getTouchTolerance(pointerType) {
     if (pointerType === 'touch') {
       return { strokeTol: 20 / state.viewport.zoom, boxPad: 14 / state.viewport.zoom, handleTol: 24 / state.viewport.zoom, dragSlop: 6 };
@@ -2188,7 +2270,7 @@ export function createEditor(container, note, ctx = {}) {
       const st = state.strokes[i];
       if (hitTestStrokeSegment(st, wx, wy, wx, wy, strokeTol)) return st.id;
     }
-    // 4. Hollow rect/ellipse interior fallback (smallest area wins)
+    // 4. Hollow rect/ellipse OR closed hand-drawn stroke interior fallback (smallest area wins)
     let bestInteriorId = null;
     let bestArea = Infinity;
     for (let i = state.shapes.length - 1; i >= 0; i--) {
@@ -2199,6 +2281,18 @@ export function createEditor(container, note, ctx = {}) {
         if (area < bestArea) {
           bestArea = area;
           bestInteriorId = sh.id;
+        }
+      }
+    }
+    for (let i = state.strokes.length - 1; i >= 0; i--) {
+      const st = state.strokes[i];
+      if (!isClosedStroke(st)) continue;
+      const b = getStrokeBBox(st);
+      if (b && pointInStrokePolygon(wx, wy, st.points)) {
+        const area = Math.max(1, b.w) * Math.max(1, b.h);
+        if (area < bestArea) {
+          bestArea = area;
+          bestInteriorId = st.id;
         }
       }
     }
@@ -2422,6 +2516,7 @@ export function createEditor(container, note, ctx = {}) {
       return;
     }
 
+    e.preventDefault();
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {}
@@ -2485,18 +2580,10 @@ export function createEditor(container, note, ctx = {}) {
 
     if (activeTool === 'select') {
       const { boxPad, handleTol } = getTouchTolerance(e.pointerType);
-      // Check resize handle on single selected shape first (pick closest handle)
+      // Check resize handle on single selected shape first (protecting inner box body for move)
       const single = getSingleSelectedShape();
       if (single) {
-        let bestHandle = null;
-        let bestDist = Infinity;
-        for (const h of getShapeResizeHandles(single)) {
-          const d = Math.hypot(world.x - h.x, world.y - h.y);
-          if (d <= handleTol && d < bestDist) {
-            bestDist = d;
-            bestHandle = h;
-          }
-        }
+        const bestHandle = hitTestShapeResizeHandle(single, world.x, world.y, handleTol);
         if (bestHandle) {
           activePointerId = e.pointerId;
           activePointerType = e.pointerType || 'mouse';
@@ -2510,6 +2597,7 @@ export function createEditor(container, note, ctx = {}) {
 
       const hitId = hitTestTopItem(world.x, world.y, e.pointerType);
       if (hitId) {
+        const wasAlreadySelected = selectedIds.has(hitId);
         if (e.shiftKey) {
           if (selectedIds.has(hitId)) selectedIds.delete(hitId);
           else selectedIds.add(hitId);
@@ -2520,17 +2608,17 @@ export function createEditor(container, note, ctx = {}) {
         }
         activePointerId = e.pointerId;
         activePointerType = e.pointerType || 'mouse';
-        startMovingSelection(sx, sy);
+        startMovingSelection(sx, sy, wasAlreadySelected);
         scheduleRender();
         return;
       }
 
-      // If clicking inside current multi-selection bbox, allow dragging selection
+      // If clicking inside current selection bbox, allow dragging selection
       const selBox = getSelectionBBox();
       if (selBox && pointInBBox(world.x, world.y, selBox, boxPad)) {
         activePointerId = e.pointerId;
         activePointerType = e.pointerType || 'mouse';
-        startMovingSelection(sx, sy);
+        startMovingSelection(sx, sy, true);
         scheduleRender();
         return;
       }
@@ -2548,10 +2636,11 @@ export function createEditor(container, note, ctx = {}) {
     }
   });
 
-  function startMovingSelection(sx = 0, sy = 0) {
+  function startMovingSelection(sx = 0, sy = 0, alreadySelected = false) {
     dragMode = 'move';
     moveStartScreen = { sx, sy };
     moveActivated = false;
+    moveWasAlreadySelected = alreadySelected;
     moveSnapshots = new Map();
     for (const s of state.strokes) {
       if (selectedIds.has(s.id)) moveSnapshots.set(s.id, deepClone(s.points));
@@ -2589,6 +2678,10 @@ export function createEditor(container, note, ctx = {}) {
       eraserCursor.style.display = 'none';
     }
 
+    if (isPanning || dragMode) {
+      if (e.cancelable) e.preventDefault();
+    }
+
     if (isPanning && panStart) {
       state.viewport.x = round1(panStart.vx + (sx - panStart.sx));
       state.viewport.y = round1(panStart.vy + (sy - panStart.sy));
@@ -2596,7 +2689,28 @@ export function createEditor(container, note, ctx = {}) {
       return;
     }
 
-    if (!dragMode) return;
+    if (!dragMode) {
+      if (activeTool === 'select' && e.pointerType !== 'touch') {
+        const w = screenToWorld(sx, sy);
+        const { boxPad, handleTol } = getTouchTolerance(e.pointerType);
+        const single = getSingleSelectedShape();
+        const overHandle = single ? hitTestShapeResizeHandle(single, w.x, w.y, handleTol) : null;
+        if (overHandle) {
+          canvas.style.cursor =
+            overHandle.id === 'nw' || overHandle.id === 'se'
+              ? 'nwse-resize'
+              : overHandle.id === 'ne' || overHandle.id === 'sw'
+                ? 'nesw-resize'
+                : 'grab';
+        } else {
+          const selBox = getSelectionBBox();
+          const overItem =
+            (selBox && pointInBBox(w.x, w.y, selBox, boxPad)) || hitTestTopItem(w.x, w.y, e.pointerType);
+          canvas.style.cursor = overItem ? 'move' : 'default';
+        }
+      }
+      return;
+    }
     const world = screenToWorld(sx, sy);
 
     if (dragMode === 'draw' && activeDraftStroke) {
@@ -2671,7 +2785,8 @@ export function createEditor(container, note, ctx = {}) {
     if (dragMode === 'move' && moveSnapshots && dragStartWorld) {
       if (!moveActivated && moveStartScreen) {
         const { dragSlop } = getTouchTolerance(activePointerType);
-        if (Math.hypot(sx - moveStartScreen.sx, sy - moveStartScreen.sy) < dragSlop) {
+        const effSlop = moveWasAlreadySelected ? Math.min(dragSlop, activePointerType === 'touch' ? 4 : 1) : dragSlop;
+        if (Math.hypot(sx - moveStartScreen.sx, sy - moveStartScreen.sy) < effSlop) {
           return;
         }
         moveActivated = true;

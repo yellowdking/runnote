@@ -38,7 +38,7 @@ EXPECTED_IOS_VENDORED_SHA256 = {
     "web/styles/tokens.css": "73290488460499FEABB361829D066C7000217310FC4E12934F3835027A5C5A05",
     "web/styles/editors.css": "B751C3B7C7BA9ABF137A1D313AFB6F745612A24BA3BBEF87E26439A55167B9CC",
     "web/js/icons.js": "FD66F14C81A3A7666D3E6B008AF7D1AFD1F474EDE07F0ED4135C187718E18087",
-    "web/js/editors/sketch-editor.js": "CCBF980FAA0599F185DB22D51C41461E8448C85E2850C3F276C0F559040F8C00",
+    "web/js/editors/sketch-editor.js": "A3137D522ACEFF650446A44A757520D2893FB7BB2DC7AE32E08DC1F4921E4CB0",
     "web/js/editors/mindmap-editor.js": "BC4A09B65DB153A33649C3C6DDBA37F8D3D69214CB73A9284C731D84811ED44B",
     "web/js/editors/topology-editor.js": "F3F5C5C6112EAFC2EDF1577F09EFEF1AD95735EF0E579ABA5AD9F8C1FDD8E7E9",
 }
@@ -532,8 +532,8 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         self.assertTrue(after_names - before_names, "Expected unlock_vault to auto-create fresh snapshot after >=24h")
 
     def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.12")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.12")
+        self.assertEqual(runnote.__version__, "4.9.13")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.13")
         self.assertTrue(issubclass(RunNoteApi, SnapshotsApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched

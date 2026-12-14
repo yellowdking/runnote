@@ -1,9 +1,9 @@
-"""Regression suite for RunNote Desktop & Shared WebCanvas v4.9.12:
+"""Regression suite for RunNote Desktop & Shared WebCanvas v4.9.13:
 - Touch-friendly tolerances & 2-pass interior hit-testing (includeInterior) with smallest-area tie-breaker.
 - Auto-select and switch to 'select' after creating a shape or committing a new text box.
 - Window pointer tracking + pointercancel transaction rollback (cancelPointerInteraction).
 - Contextual .rn-sketch-selection-pill actions and .is-narrow responsive toolbar/pill layout.
-- Glacial-jade palette & v4.9.12 LF invariants.
+- Glacial-jade palette & v4.9.13 LF invariants.
 """
 
 from __future__ import annotations
@@ -66,9 +66,9 @@ class TestV4912SketchMobileSelection(unittest.TestCase):
         self.assertIn("accent: '#2E8B8A'", src)
 
     def test_04_version_4912_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.12")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.12")
-        self.assertEqual(build_portable.read_app_version(), "4.9.12")
+        self.assertEqual(runnote.__version__, "4.9.13")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.13")
+        self.assertEqual(build_portable.read_app_version(), "4.9.13")
         for rel in (
             "VERSION",
             "runnote/__init__.py",
