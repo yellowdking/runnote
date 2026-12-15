@@ -98,9 +98,9 @@ class TestV4914AntivirusOnedirPackaging(unittest.TestCase):
         self.assertNotIn("[UninstallDelete]", iss)
 
     def test_05_workflow_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.14")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.14")
-        self.assertEqual(build_portable.read_app_version(), "4.9.14")
+        self.assertEqual(runnote.__version__, "4.9.15")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.15")
+        self.assertEqual(build_portable.read_app_version(), "4.9.15")
 
         wf_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("dist/RunNote/RunNote.exe", wf_yml)

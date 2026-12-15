@@ -960,10 +960,14 @@ def _find_inno_setup_iscc() -> Path | None:
         p = Path(which_iscc)
         if p.is_file():
             return p
-    for cand in (
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    candidates = [
         Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
         Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
-    ):
+    ]
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    for cand in candidates:
         if cand.is_file():
             return cand
     return None

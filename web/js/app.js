@@ -732,6 +732,11 @@ async function mountNoteEditorInstance(noteObj, mySeq) {
   renderNoteList();
 
   // 动态挂载对应模式编辑器
+  unmountLinksCompanion();
+  if (state.activeEditor?.destroy) {
+    try { state.activeEditor.destroy(); } catch {}
+    state.activeEditor = null;
+  }
   els.editorMount.innerHTML = '';
   const modulePath = noteTypeRegistry.resolveModulePath(noteObj.type) || EDITOR_MODULES[noteObj.type] || EDITOR_MODULES.text;
   try {

@@ -5,6 +5,8 @@
 
 import { copyToClipboard } from '../sync_modal.js';
 
+let savedUndoState = { noteId: '', strokes: null };
+
 export function mountSketchSmartCompanion(stageEl, opts) {
   const {
     api,
@@ -17,9 +19,10 @@ export function mountSketchSmartCompanion(stageEl, opts) {
     onCreateTextFromHandwriting,
   } = opts;
 
+  const hostEl = stageEl.querySelector('#editor-mount') || stageEl;
+
   let destroyed = false;
   let busy = false;
-  let undoStrokesSnapshot = null;
   let ocrPopoverEl = null;
 
   stageEl.querySelectorAll('.rn-sketch-smart-bar, .rn-sketch-hw-popover').forEach((el) => el.remove());
@@ -29,9 +32,17 @@ export function mountSketchSmartCompanion(stageEl, opts) {
     return { destroy() {} };
   }
 
+  let undoStrokesSnapshot =
+    savedUndoState.noteId === cur.id && Array.isArray(savedUndoState.strokes)
+      ? savedUndoState.strokes
+      : null;
+  if (savedUndoState.noteId !== cur.id) {
+    savedUndoState = { noteId: '', strokes: null };
+  }
+
   const bar = document.createElement('div');
   bar.className = 'rn-sketch-smart-bar';
-  stageEl.appendChild(bar);
+  hostEl.appendChild(bar);
 
   function closeHwPopover() {
     if (ocrPopoverEl) {
@@ -76,7 +87,7 @@ export function mountSketchSmartCompanion(stageEl, opts) {
         <button type="button" class="btn btn-primary btn-sm" data-hw-act="to-text">转为图文</button>
       </div>
     `;
-    stageEl.appendChild(pop);
+    hostEl.appendChild(pop);
     ocrPopoverEl = pop;
 
     pop.addEventListener('click', async (e) => {
@@ -130,11 +141,10 @@ export function mountSketchSmartCompanion(stageEl, opts) {
         return;
       }
       undoStrokesSnapshot = structuredClone(curStrokes);
+      savedUndoState = { noteId: noteObj.id, strokes: undoStrokesSnapshot };
       await onApplySketchContent?.({ ...live, strokes: res.strokes });
-      if (!destroyed) {
-        render();
-        notify?.(`已规整 ${res.convertedCount} 处图形`, 'info');
-      }
+      if (!destroyed) render();
+      notify?.(`已规整 ${res.convertedCount} 处图形`, 'info');
       return;
     }
 
@@ -142,14 +152,13 @@ export function mountSketchSmartCompanion(stageEl, opts) {
       if (!undoStrokesSnapshot) return;
       const restored = structuredClone(undoStrokesSnapshot);
       undoStrokesSnapshot = null;
+      savedUndoState = { noteId: '', strokes: null };
       busy = true;
       render();
       await onApplySketchContent?.({ ...live, strokes: restored });
       busy = false;
-      if (!destroyed) {
-        render();
-        notify?.('已撤回规整', 'info');
-      }
+      if (!destroyed) render();
+      notify?.('已撤回规整', 'info');
       return;
     }
 

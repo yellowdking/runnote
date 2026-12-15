@@ -2415,6 +2415,8 @@ body.is-dragging-note .editor-stage .rn-topo-scan-popover,
 body.is-dragging-note .editor-stage .rn-topo-viewport-pill,
 body.is-dragging-note .editor-stage .rn-sketch-viewport-pill,
 body.is-dragging-note .editor-stage .rn-sketch-popover,
+body.is-dragging-note .editor-stage .rn-sketch-smart-bar,
+body.is-dragging-note .editor-stage .rn-sketch-hw-popover,
 body.is-dragging-note .editor-stage .rn-mm-viewport-pill,
 body.is-dragging-note .editor-stage .rn-mm-popover,
 body.is-dragging-note .editor-stage .rn-nodemount-companion,
@@ -4529,14 +4531,19 @@ body.is-dragging-text-img * {
 }
 .rn-sketch-smart-bar {
   position: absolute;
-  top: 14px;
-  right: 18px;
+  top: 12px;
+  right: 16px;
   z-index: 22;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
 }
 .rn-sketch-smart-pill {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -4551,15 +4558,20 @@ body.is-dragging-text-img * {
   box-shadow: 0 4px 14px rgba(35, 43, 39, 0.08);
   backdrop-filter: blur(12px);
 }
+.rn-sketch-smart-pill:hover:not(:disabled) {
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
 .rn-sketch-smart-pill.is-undo {
   color: var(--accent);
 }
 .rn-sketch-hw-popover {
   position: absolute;
-  top: 54px;
-  right: 18px;
+  top: 50px;
+  right: 16px;
   z-index: 25;
   width: 310px;
+  max-width: calc(100% - 32px);
   padding: 12px;
   border-radius: 14px;
   border: 1px solid var(--border-soft);
