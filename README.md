@@ -1,6 +1,6 @@
 # 润记 (RunNote)
 
-一款圆润温润、便携安全的单文件 Windows 本地加密视觉笔记本，集 **图文笔记、涂鸦画板、思维导图、网络拓扑、多端双向加密同步、历史版本、托盘速记与免密防滥用远程文字识别** 于一体。
+一款圆润温润、便携安全的 Windows 本地加密视觉笔记本，集 **图文笔记、涂鸦画板、思维导图、网络拓扑、多端双向加密同步、历史版本、托盘速记与本地离线识别** 于一体。
 
 ## 核心功能
 
@@ -16,8 +16,8 @@
   - 采用 `runnote.note.v2` 跨端同步规范（详见 [docs/SYNC_SPEC.md](docs/SYNC_SPEC.md)），记录每篇笔记的修订版本、内容哈希与已同步设备，支持三路快进合并、并发冲突副本保护、单篇一键再同步与编辑后自动同步。
 - **免密远程文字识别（兼容 [ocr-hub](https://github.com/yellowdking/ocr-hub) v0.4.0+）**：
   - 在设置中仅需填入 `IP 地址` 与 `端口`（无需手工管理密钥），即可使用图片/手写识字、贴图自动索引与速记贴图识字。
-- **单文件便携与本地加密 (`RunNoteConfig/`)**：
-  - 独立单文件 `RunNote.exe`，启动即在同级目录自动创建 `RunNoteConfig/`（兼容旧版 `RunNoteData/` 自动迁移，不写入 `%AppData%`）。
+- **目录便携与本地加密 (`RunNoteConfig/`)**：
+  - 绿色便携目录（`RunNote.exe` + `_internal/`），启动即在同级目录自动创建 `RunNoteConfig/`（兼容旧版 `RunNoteData/` 自动迁移，不写入 `%AppData%`）。
   - 支持首次引导设密或暂不设密、随时修改密码、`Ctrl+L` 一键锁屏、空闲自动锁屏、历史版本时间线及 `.rnbak` 加密备份与恢复。
 - **系统托盘与全局速记**：
   - 支持关闭时最小化到系统托盘，全局快捷键（默认 `Ctrl+Alt+N`）随时唤起速记浮窗。
@@ -26,7 +26,8 @@
 
 ```text
 任意目录/
-├── RunNote.exe            # 单文件独立便携程序（内置同步组件）
+├── RunNote.exe            # 启动程序
+├── _internal/             # 运行依赖与内置组件
 └── RunNoteConfig/         # 同级加密配置与数据目录（启动自动创建）
     ├── vault.json
     ├── config.enc
@@ -52,8 +53,8 @@ python -m runnote.app
 python -m unittest discover -s tests -v
 ```
 
-### 3. 打包单文件便携版 `RunNote.exe`
+### 3. 打包便携版 `RunNote`
 ```powershell
 python scripts/build_portable.py
 ```
-构建脚本会自动拉取 `synctool.exe` 并打包进单文件 `dist/RunNote.exe`（同时生成便携压缩包 `dist/RunNote-windows-x64.zip` 与安装包 `dist/RunNote-windows-x64-setup.exe`）。
+构建脚本会自动拉取 `synctool.exe` 与离线模型并生成 `dist/RunNote/RunNote.exe`（同时生成便携压缩包 `dist/RunNote-windows-x64.zip` 与安装包 `dist/RunNote-windows-x64-setup.exe`）。

@@ -60,7 +60,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Build single-file portable RunNote.exe & Setup installer
+      - name: Build portable RunNote (--onedir) & Setup installer
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -76,13 +76,16 @@ jobs:
           $out = python -m runnote.app --self-test
           Write-Host $out
           if ($out -notmatch "SELF_TEST_OK") { throw "Module self-test failed" }
-          $p = Start-Process -FilePath "dist/RunNote.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if (-not (Test-Path "dist/RunNote/RunNote.exe")) { throw "Missing dist/RunNote/RunNote.exe" }
+          if (-not (Test-Path "dist/RunNote/_internal")) { throw "Missing dist/RunNote/_internal" }
+          $p = Start-Process -FilePath "dist/RunNote/RunNote.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Packaged RunNote.exe --self-test exited with $($p.ExitCode)" }
-          if (-not (Test-Path "dist/RunNote.exe")) { throw "Missing dist/RunNote.exe" }
           if (-not (Test-Path "dist/RunNote-windows-x64.zip")) { throw "Missing dist/RunNote-windows-x64.zip" }
           if (-not (Test-Path "dist/RunNote-windows-x64-setup.exe")) { throw "Missing dist/RunNote-windows-x64-setup.exe" }
           if (Test-Path "dist/RunNoteConfig") { Remove-Item -Recurse -Force "dist/RunNoteConfig" }
           if (Test-Path "dist/RunNoteData") { Remove-Item -Recurse -Force "dist/RunNoteData" }
+          if (Test-Path "dist/RunNote/RunNoteConfig") { Remove-Item -Recurse -Force "dist/RunNote/RunNoteConfig" }
+          if (Test-Path "dist/RunNote/RunNoteData") { Remove-Item -Recurse -Force "dist/RunNote/RunNoteData" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

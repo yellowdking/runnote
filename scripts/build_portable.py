@@ -1,5 +1,5 @@
 """Build RunNote desktop packages:
-- Windows (`win32`): single-file `dist/RunNote.exe` + `dist/RunNote-windows-x64.zip` + `dist/RunNote-windows-x64-setup.exe`
+- Windows (`win32`): directory-mode `dist/RunNote/RunNote.exe` (`_internal/`) + `dist/RunNote-windows-x64.zip` + `dist/RunNote-windows-x64-setup.exe`
 - macOS (`darwin`): native `dist/RunNote.app` + ad-hoc signed `dist/RunNote-macos-<arch>.dmg`
 """
 
@@ -804,6 +804,7 @@ def _build_macos(
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",
         "--onedir",
         "--windowed",
         "--name",
@@ -988,12 +989,19 @@ def render_windows_inno_setup_iss(
         else r'Name: "default"; MessagesFile: "compiler:Default.isl"'
     )
     ver_slug = re.sub(r"[^0-9A-Za-z._-]", "_", str(version).strip()) or "latest"
+    _vtup, vstr = _parse_windows_4part_version(version)
     icon_dest_name = f"runnote_icon_{ver_slug}.ico"
     file_lines = [
         f'Source: "{exe_path}"; DestDir: "{{app}}"; DestName: "RunNote.exe"; Flags: ignoreversion',
         f'Source: "{ico_path}"; DestDir: "{{app}}"; DestName: "{icon_dest_name}"; Flags: ignoreversion',
         f'Source: "{ico_path}"; DestDir: "{{app}}"; DestName: "runnote.ico"; Flags: ignoreversion',
     ]
+    internal_dir = exe_path.parent / "_internal"
+    if internal_dir.is_dir():
+        file_lines.append(
+            f'Source: "{internal_dir}\\*"; DestDir: "{{app}}\\_internal"; '
+            "Flags: ignoreversion recursesubdirs createallsubdirs"
+        )
     has_models = bool(
         models_dir is not None
         and models_dir.is_dir()
@@ -1010,7 +1018,13 @@ def render_windows_inno_setup_iss(
         "AppId={{8E6A52C1-49B2-4F55-9A7D-3C1E8B42D901}",
         "AppName=润记",
         f"AppVersion={version}",
-        "AppPublisher=润记",
+        "AppPublisher=RunNote Project",
+        f"VersionInfoVersion={vstr}",
+        "VersionInfoCompany=RunNote Project",
+        "VersionInfoDescription=RunNote Desktop Setup",
+        "VersionInfoProductName=润记",
+        f"VersionInfoProductVersion={vstr}",
+        "VersionInfoCopyright=Copyright (C) 2026 RunNote. All rights reserved.",
         r"DefaultDirName={localappdata}\Programs\RunNote",
         "PrivilegesRequired=lowest",
         f"OutputDir={out_dir}",
@@ -1034,6 +1048,7 @@ def render_windows_inno_setup_iss(
         "",
         "[InstallDelete]",
         r'Type: files; Name: "{app}\runnote_icon_*.ico"',
+        r'Type: filesandordirs; Name: "{app}\_internal"',
         "",
         "[Files]",
         *file_lines,
@@ -1128,32 +1143,49 @@ def build_windows_inno_setup_exe(
     return setup_path
 
 
-def write_windows_version_info(dest: Path, version: str) -> Path:
-    """Write PyInstaller VSVersionInfo resource file so RunNote.exe embeds real metadata."""
+def _parse_windows_4part_version(version: str) -> tuple[tuple[int, int, int, int], str]:
     parts = [int(x) if x.isdigit() else 0 for x in (version.strip().lstrip("v").split(".") + ["0", "0", "0", "0"])[:4]]
-    vtup = f"({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})"
+    vtup = (parts[0], parts[1], parts[2], parts[3])
     vstr = f"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}"
+    return vtup, vstr
+
+
+def write_windows_version_info(dest: Path, version: str) -> Path:
+    """Write PyInstaller VSVersionInfo resource file with dual-locale Windows metadata."""
+    vtup, vstr = _parse_windows_4part_version(version)
+    vtup_str = f"({vtup[0]}, {vtup[1]}, {vtup[2]}, {vtup[3]})"
     content = "\n".join(
         [
             "VSVersionInfo(",
             "  ffi=FixedFileInfo(",
-            f"    filevers={vtup},",
-            f"    prodvers={vtup},",
+            f"    filevers={vtup_str},",
+            f"    prodvers={vtup_str},",
             "    mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)",
             "  ),",
             "  kids=[",
             "    StringFileInfo([",
             "      StringTable('080404B0', [",
-            "        StringStruct('CompanyName', '润记'),",
-            "        StringStruct('FileDescription', '润记'),",
+            "        StringStruct('CompanyName', '润记 (RunNote)'),",
+            "        StringStruct('FileDescription', '润记桌面笔记本'),",
             f"        StringStruct('FileVersion', '{vstr}'),",
             "        StringStruct('InternalName', 'RunNote'),",
+            "        StringStruct('LegalCopyright', 'Copyright (C) 2026 RunNote. All rights reserved.'),",
             "        StringStruct('OriginalFilename', 'RunNote.exe'),",
             "        StringStruct('ProductName', '润记'),",
-            f"        StringStruct('ProductVersion', '{version}'),",
+            f"        StringStruct('ProductVersion', '{vstr}'),",
+            "      ]),",
+            "      StringTable('040904B0', [",
+            "        StringStruct('CompanyName', 'RunNote Project'),",
+            "        StringStruct('FileDescription', 'RunNote Desktop Notebook'),",
+            f"        StringStruct('FileVersion', '{vstr}'),",
+            "        StringStruct('InternalName', 'RunNote'),",
+            "        StringStruct('LegalCopyright', 'Copyright (C) 2026 RunNote. All rights reserved.'),",
+            "        StringStruct('OriginalFilename', 'RunNote.exe'),",
+            "        StringStruct('ProductName', 'RunNote'),",
+            f"        StringStruct('ProductVersion', '{vstr}'),",
             "      ])",
             "    ]),",
-            "    VarFileInfo([VarStruct('Translation', [2052, 1200])])",
+            "    VarFileInfo([VarStruct('Translation', [2052, 1200, 1033, 1200])])",
             "  ]",
             ")",
             "",
@@ -1161,6 +1193,52 @@ def write_windows_version_info(dest: Path, version: str) -> Path:
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(content, encoding="utf-8")
+    return dest
+
+
+def write_windows_manifest(dest: Path, version: str) -> Path:
+    """Write standard Windows application manifest (asInvoker, OS compatibility, DPI, Common-Controls)."""
+    _vtup, vstr = _parse_windows_4part_version(version)
+    xml_text = "\n".join(
+        [
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">',
+            f'  <assemblyIdentity type="win32" name="RunNote.Desktop.App" version="{vstr}" processorArchitecture="amd64"/>',
+            "  <description>RunNote Desktop Notebook</description>",
+            '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">',
+            "    <security>",
+            "      <requestedPrivileges>",
+            '        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>',
+            "      </requestedPrivileges>",
+            "    </security>",
+            "  </trustInfo>",
+            '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">',
+            "    <application>",
+            '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>',
+            '      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>',
+            '      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>',
+            '      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>',
+            '      <supportedOS Id="{e2011457-1546-43c5-a5fe-008deee3d3f0}"/>',
+            "    </application>",
+            "  </compatibility>",
+            '  <application xmlns="urn:schemas-microsoft-com:asm.v3">',
+            "    <windowsSettings>",
+            '      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>',
+            '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">System</dpiAwareness>',
+            '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>',
+            "    </windowsSettings>",
+            "  </application>",
+            "  <dependency>",
+            "    <dependentAssembly>",
+            '      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>',
+            "    </dependentAssembly>",
+            "  </dependency>",
+            "</assembly>",
+            "",
+        ]
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(xml_text, encoding="utf-8")
     return dest
 
 
@@ -1207,17 +1285,24 @@ def build() -> int:
 
     extra_binaries.extend(["--add-binary", f"{synctool_bin}{sep}bin"])
 
-    legacy_onedir = DIST_DIR / "RunNote"
-    if legacy_onedir.is_dir():
-        shutil.rmtree(legacy_onedir, ignore_errors=True)
+    stale_onefile_exe = DIST_DIR / "RunNote.exe"
+    if stale_onefile_exe.is_file():
+        stale_onefile_exe.unlink()
+    onedir_dir = DIST_DIR / "RunNote"
+    if onedir_dir.exists():
+        shutil.rmtree(onedir_dir, ignore_errors=True)
 
+    app_ver = read_app_version()
     win_collect_flags: list[str] = []
     if sys.platform == "win32":
-        ver_info_path = write_windows_version_info(BUILD_DIR / "file_version_info.txt", read_app_version())
+        ver_info_path = write_windows_version_info(BUILD_DIR / "file_version_info.txt", app_ver)
+        manifest_path = write_windows_manifest(BUILD_DIR / "runnote.exe.manifest", app_ver)
         win_collect_flags.extend(
             [
                 "--version-file",
                 str(ver_info_path),
+                "--manifest",
+                str(manifest_path),
                 "--collect-submodules",
                 "clr_loader",
                 "--collect-submodules",
@@ -1231,7 +1316,10 @@ def build() -> int:
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onefile",
+        "--noupx",
+        "--onedir",
+        "--contents-directory",
+        "_internal",
         "--windowed",
         "--name",
         "RunNote",
@@ -1296,19 +1384,32 @@ def build() -> int:
     if proc.returncode != 0:
         return proc.returncode
 
-    for stray in (DIST_DIR / "RunNoteConfig", DIST_DIR / "RunNoteData"):
+    for stray in (
+        DIST_DIR / "RunNoteConfig",
+        DIST_DIR / "RunNoteData",
+        onedir_dir / "RunNoteConfig",
+        onedir_dir / "RunNoteData",
+    ):
         if stray.exists():
             shutil.rmtree(stray, ignore_errors=True)
 
-    exe_path = DIST_DIR / "RunNote.exe"
-    if not exe_path.is_file():
-        print(f"[ERROR] Expected single-file executable missing: {exe_path}", file=sys.stderr)
+    exe_path = onedir_dir / "RunNote.exe"
+    internal_dir = onedir_dir / "_internal"
+    if not onedir_dir.is_dir() or not exe_path.is_file() or not internal_dir.is_dir():
+        print(f"[ERROR] Expected onedir bundle missing: {exe_path}", file=sys.stderr)
         return 1
 
     zip_path = DIST_DIR / "RunNote-windows-x64.zip"
     tmp_zip = DIST_DIR / f".RunNote-windows-x64.{os.getpid()}.zip.tmp"
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-        zf.write(exe_path, arcname="RunNote.exe")
+        for bfile in sorted(onedir_dir.rglob("*")):
+            if not bfile.is_file():
+                continue
+            rel = bfile.relative_to(onedir_dir).as_posix()
+            top = rel.split("/", 1)[0]
+            if top in ("RunNoteConfig", "RunNoteData"):
+                continue
+            zf.write(bfile, arcname=rel)
         if models_dir is not None and models_dir.is_dir():
             for mfile in sorted(models_dir.rglob("*")):
                 if mfile.is_file() and not mfile.name.startswith("."):
@@ -1319,10 +1420,10 @@ def build() -> int:
     _replace_with_retry(tmp_zip, zip_path)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)
-    print(f"\n[OK] Single-file portable build ready: {exe_path} ({size_mb:.2f} MiB)")
+    print(f"\n[OK] Portable onedir build ready: {exe_path} ({size_mb:.2f} MiB)")
     print(f"[OK] Portable ZIP ready: {zip_path}")
     if sys.platform == "win32":
-        setup_exe = build_windows_inno_setup_exe(exe_path, models_dir, ico, read_app_version())
+        setup_exe = build_windows_inno_setup_exe(exe_path, models_dir, ico, app_ver)
         if setup_exe is not None:
             setup_mb = setup_exe.stat().st_size / (1024 * 1024)
             print(f"[OK] Windows Setup EXE ready: {setup_exe} ({setup_mb:.2f} MiB)")

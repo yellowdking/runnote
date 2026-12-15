@@ -78,6 +78,7 @@ def resolve_web_dir() -> Path:
     app_dir = resolve_app_dir()
     for candidate in (
         app_dir / "web",
+        app_dir / "_internal" / "web",
         app_dir.parent / "Resources" / "web",
         app_dir.parent / "Frameworks" / "web",
     ):
