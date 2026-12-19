@@ -62,7 +62,7 @@ def apply_window_theme(hwnd: int | None, theme: str = "light") -> bool:
     return any((ok_round, ok_dark, ok_cap, ok_txt))
 
 
-def call_on_winforms_ui(window, fn) -> bool:
+def call_on_winforms_ui(window, fn, *, always_defer: bool = False) -> bool:
     """Asynchronously dispatch `fn()` onto the WinForms STA UI thread via `BeginInvoke` (non-blocking, GIL-safe)."""
     if window is None:
         return False
@@ -74,7 +74,7 @@ def call_on_winforms_ui(window, fn) -> bool:
         except Exception:
             return False
     try:
-        if getattr(native, "InvokeRequired", False) and hasattr(native, "BeginInvoke"):
+        if (always_defer or getattr(native, "InvokeRequired", False)) and hasattr(native, "BeginInvoke"):
             from System import Action  # type: ignore[import-not-found]
 
             pending = getattr(native, "_runnote_pending_actions", None)

@@ -86,7 +86,7 @@ const _fb = {
     theme: 'light',
     idleLockMin: 0,
     sidebarCollapsed: false,
-    minimizeToTray: false,
+    minimizeToTray: true,
     quickCaptureHotkey: 'Ctrl+Alt+N',
     ocr: { mode: 'offline', autoIndex: true },
     notebooks: [
@@ -623,6 +623,8 @@ function browserFallback(method, ...args) {
       _fb.config.minimizeToTray = Boolean(args[0]);
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
+    case 'minimize_to_tray':
+      return { ok: true, hidden: true };
     case 'ocr_get_config': {
       const o = _fb.config.ocr || { mode: 'offline', autoIndex: true };
       return {
@@ -1089,6 +1091,7 @@ export const api = {
   quick_capture_hide: (reset = false) => callPy('quick_capture_hide', reset),
   update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
     callPy('update_tray_settings', minimizeToTray, hotkey),
+  minimize_to_tray: () => callPy('minimize_to_tray'),
 
   /* ---------- v1.2 排序、导入与指定笔记双向同步 ---------- */
   reorder_note: (noteId, beforeId = null, afterId = null) =>

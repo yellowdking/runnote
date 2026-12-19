@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import ctypes
+import hashlib
 import os
 import shutil
 import signal
@@ -274,10 +275,64 @@ def _ui_call(fn, window=None) -> None:
             pass
 
 
+def _bring_win32_hwnd_to_front(hwnd: int) -> None:
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd_p = ctypes.c_void_p(hwnd)
+        if user32.IsIconic(hwnd_p):
+            user32.ShowWindow(hwnd_p, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd_p, 5)  # SW_SHOW
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_hwnd), None)) if fg_hwnd else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(wt.DWORD(fg_tid), wt.DWORD(cur_tid), wt.BOOL(True)))
+        try:
+            user32.BringWindowToTop(hwnd_p)
+            user32.SetForegroundWindow(hwnd_p)
+        finally:
+            if attached:
+                user32.AttachThreadInput(wt.DWORD(fg_tid), wt.DWORD(cur_tid), wt.BOOL(False))
+    except Exception:
+        pass
+
+
 def _bring_window_to_front(window) -> None:
     if sys.platform == "darwin":
         activate_macos_window(window)
         return
+    if sys.platform == "win32" and getattr(window, "native", None) is not None:
+        def _do_show_win32() -> None:
+            native = getattr(window, "native", None)
+            if native is not None:
+                try:
+                    native.Show()
+                except Exception:
+                    pass
+                try:
+                    # FormWindowState: Normal=0, Minimized=1, Maximized=2; preserve Maximized!
+                    if int(getattr(native, "WindowState", 0)) == 1:
+                        native.WindowState = 0
+                except Exception:
+                    pass
+                try:
+                    native.Activate()
+                except Exception:
+                    pass
+            hwnd = get_webview_hwnd(window)
+            if hwnd:
+                _bring_win32_hwnd_to_front(hwnd)
+
+        if call_on_winforms_ui(window, _do_show_win32):
+            return
     try:
         window.restore()
     except Exception:
@@ -289,12 +344,49 @@ def _bring_window_to_front(window) -> None:
     if sys.platform == "win32":
         hwnd = get_webview_hwnd(window)
         if hwnd:
+            _bring_win32_hwnd_to_front(hwnd)
+
+
+def _acquire_win32_single_instance(data_dir: Path) -> tuple[str, int | None, bool]:
+    """Acquire per-vault Win32 single-instance mutex; wake existing tray instance if already running."""
+    inst_id = hashlib.sha256(str(data_dir).lower().encode("utf-8")).hexdigest()[:16]
+    if sys.platform != "win32":
+        return inst_id, None, False
+    try:
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+        k32.CreateMutexW.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        ctypes.set_last_error(0)
+        handle = k32.CreateMutexW(None, False, f"Local\\RunNote_SingleInstance_{inst_id}")
+        last_err = ctypes.get_last_error()
+        if handle and last_err == 183:  # ERROR_ALREADY_EXISTS
             try:
-                user32 = ctypes.windll.user32
-                user32.ShowWindow(ctypes.c_void_p(hwnd), 9)  # SW_RESTORE
-                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
+                user32.AllowSetForegroundWindow.restype = wt.BOOL
+                user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+                user32.RegisterWindowMessageW.restype = wt.UINT
+                user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+                user32.PostMessageW.restype = wt.BOOL
+                user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+                msg_id = int(user32.RegisterWindowMessageW(f"RunNote_Show_{inst_id}"))
+                if msg_id:
+                    user32.PostMessageW(0xFFFF, msg_id, 0, 0)  # HWND_BROADCAST
             except Exception:
                 pass
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+            return inst_id, None, True
+        return inst_id, int(handle) if handle else None, False
+    except Exception:
+        return inst_id, None, False
 
 
 def run_self_test() -> int:
@@ -401,15 +493,24 @@ def main(argv: list[str] | None = None) -> int:
     ephemeral_dir = create_ephemeral_webview_dir()
 
     vault = VaultManager(data_dir=args.data_dir)
+    inst_id = ""
+    mutex_handle: int | None = None
+    if sys.platform == "win32" and not args.no_tray:
+        inst_id, mutex_handle, already_running = _acquire_win32_single_instance(vault.data_dir)
+        if already_running:
+            _secure_remove_path(ephemeral_dir)
+            return 0
+
     api = RunNoteApi(vault)
     tray_state: dict = {
-        "minimize_to_tray": False,
+        "minimize_to_tray": True,
         "quitting": False,
         "closing_flushed": False,
         "tray": None,
         "tray_started": False,
         "size_restored": False,
         "last_size": (1280, 820),
+        "instance_mutex": mutex_handle,
     }
     cleaned = threading.Event()
     close_lock = threading.Lock()
@@ -428,6 +529,13 @@ def main(argv: list[str] | None = None) -> int:
         api.shutdown()
         vault.force_clear_memory()
         _secure_remove_path(ephemeral_dir)
+        mtx = tray_state.get("instance_mutex")
+        if mtx and sys.platform == "win32":
+            tray_state["instance_mutex"] = None
+            try:
+                _get_win32_kernel32().CloseHandle(ctypes.c_void_p(int(mtx)))
+            except Exception:
+                pass
 
     atexit.register(_cleanup)
 
@@ -531,8 +639,28 @@ def main(argv: list[str] | None = None) -> int:
         if sys.platform == "darwin":
             stop_macos_event_loop()
 
+    def _hide_window_to_tray() -> bool:
+        tray = tray_state.get("tray")
+        if tray is None or not tray.ensure_visible():
+            return False
+        _capture_and_persist_window_size()
+        if sys.platform == "darwin":
+            try:
+                window.hide()
+            except Exception:
+                pass
+        elif sys.platform == "win32" and getattr(window, "native", None) is not None:
+            call_on_winforms_ui(window, lambda: window.native.Hide(), always_defer=True)
+        else:
+            _ui_call(window.hide, window)
+        threading.Thread(target=_flush_frontend_save, kwargs={"timeout": 1.5}, daemon=True).start()
+        return True
+
     def _on_tray_show():
         _bring_window_to_front(window)
+
+    def _on_tray_hide():
+        _hide_window_to_tray()
 
     def _on_tray_quick_capture():
         api.trigger_global_quick_capture(bring_main_front_fn=lambda: _bring_window_to_front(window))
@@ -627,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
         return {"ok": True, "hotkey": hotkey}
 
     api.set_tray_callback(_handle_tray_settings)
+    api.set_hide_to_tray_callback(_hide_window_to_tray)
 
     def _on_resized(width, height):
         try:
@@ -639,13 +768,12 @@ def main(argv: list[str] | None = None) -> int:
         with close_lock:
             if tray_state["closing_flushed"]:
                 return True
-            if not tray_state["quitting"] and tray_state["minimize_to_tray"] and tray_state.get("tray") is not None:
-                _ui_call(window.hide, window)
-                threading.Thread(
-                    target=lambda: (_flush_frontend_save(timeout=1.5), _capture_and_persist_window_size()),
-                    daemon=True,
-                ).start()
-                return False
+            should_hide = not tray_state["quitting"] and bool(tray_state["minimize_to_tray"])
+        if should_hide and _hide_window_to_tray():
+            return False
+        with close_lock:
+            if tray_state["closing_flushed"]:
+                return True
             tray_state["quitting"] = True
             tray_state["closing_flushed"] = True
         threading.Thread(target=_finish_close_async, daemon=True).start()
@@ -665,13 +793,14 @@ def main(argv: list[str] | None = None) -> int:
             if vault.is_unlocked:
                 try:
                     cfg = vault.get_config()
-                    tray_state["minimize_to_tray"] = bool(cfg.get("minimizeToTray", False))
+                    tray_state["minimize_to_tray"] = bool(cfg.get("minimizeToTray", True))
                     init_hk = str(cfg.get("quickCaptureHotkey") or "Ctrl+Alt+N")
                 except Exception:
                     pass
             tray_state["tray"] = RunNoteTray(
                 icon_path=resolve_icon_path(),
                 on_show=_on_tray_show,
+                on_hide=_on_tray_hide,
                 on_quick_capture=_on_tray_quick_capture,
                 on_lock=_on_tray_lock,
                 on_quit=_on_tray_quit,
@@ -722,10 +851,12 @@ def main(argv: list[str] | None = None) -> int:
             tray_state["tray"] = RunNoteTray(
                 icon_path=resolve_icon_path(),
                 on_show=_on_tray_show,
+                on_hide=_on_tray_hide,
                 on_quick_capture=_on_tray_quick_capture,
                 on_lock=_on_tray_lock,
                 on_quit=_on_tray_quit,
                 on_session_lock=_on_win32_session_lock,
+                instance_id=inst_id,
                 hotkey="Ctrl+Alt+N",
                 auto_start=True,
             )

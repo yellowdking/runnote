@@ -26,6 +26,7 @@ class NotesApiMixin:
     _lock: threading.RLock
     _window: Any
     _on_tray_settings: Any
+    _on_hide_to_tray: Any
     _window_size_restored: bool
     _sync_engine: Any
     _pdf_sessions: Any
@@ -34,7 +35,7 @@ class NotesApiMixin:
         if self._on_tray_settings and isinstance(cfg, dict):
             try:
                 self._on_tray_settings(
-                    bool(cfg.get("minimizeToTray", False)),
+                    bool(cfg.get("minimizeToTray", True)),
                     str(cfg.get("quickCaptureHotkey") or "Ctrl+Alt+N"),
                 )
             except Exception:
@@ -366,7 +367,7 @@ class NotesApiMixin:
             )
             return {"ok": True, "note": note, "summary": summary}
 
-    def update_tray_settings(self, minimize_to_tray: bool = False, hotkey: str = "Ctrl+Alt+N") -> dict[str, Any]:
+    def update_tray_settings(self, minimize_to_tray: bool = True, hotkey: str = "Ctrl+Alt+N") -> dict[str, Any]:
         def _run():
             clean_min = bool(minimize_to_tray)
             clean_hk = (hotkey or "Ctrl+Alt+N").strip() or "Ctrl+Alt+N"
@@ -382,6 +383,23 @@ class NotesApiMixin:
             }
 
         return self._safe_call(_run)
+
+    def minimize_to_tray(self) -> dict[str, Any]:
+        cb = getattr(self, "_on_hide_to_tray", None)
+        if callable(cb):
+            try:
+                if bool(cb()):
+                    return {"ok": True, "hidden": True}
+            except Exception:
+                pass
+        win = self._window
+        if win is not None and hasattr(win, "minimize"):
+            try:
+                win.minimize()
+                return {"ok": True, "hidden": False, "minimized": True}
+            except Exception:
+                pass
+        return {"ok": False, "hidden": False}
 
     def export_file(
         self,

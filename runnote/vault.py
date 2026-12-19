@@ -385,7 +385,12 @@ class VaultManager:
                     merged.update(loaded_cfg)
                     merged["ocr"], ocr_mig = self._migrate_ocr_config_dict(loaded_ocr)
                     merged["voice"], voice_mig = self._migrate_voice_config_dict(loaded_voice)
-                    cfg_migrated = ocr_mig or voice_mig
+                    tray_mig = False
+                    if not bool(loaded_cfg.get("trayDefaultMigrated")):
+                        merged["minimizeToTray"] = True
+                        merged["trayDefaultMigrated"] = True
+                        tray_mig = True
+                    cfg_migrated = ocr_mig or voice_mig or tray_mig
                 self._config = merged
             except VaultCorruptionError:
                 self._config = default_config()
@@ -701,10 +706,12 @@ class VaultManager:
         self._require_unlocked()
         if not isinstance(cfg, dict):
             raise ValueError("配置格式无效")
-        allowed_keys = {"theme", "idleLockMin", "sidebarCollapsed", "notebooks", "lastNoteId", "minimizeToTray", "quickCaptureHotkey", "windowWidth", "windowHeight"}
+        allowed_keys = {"theme", "idleLockMin", "sidebarCollapsed", "notebooks", "lastNoteId", "minimizeToTray", "trayDefaultMigrated", "quickCaptureHotkey", "windowWidth", "windowHeight"}
         for k, v in cfg.items():
             if k in allowed_keys:
                 self._config[k] = v
+        if "minimizeToTray" in cfg:
+            self._config["trayDefaultMigrated"] = True
         persisted = False
         if isinstance(cfg.get("ocr"), dict):
             ocr_in = cfg["ocr"]

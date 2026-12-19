@@ -83,6 +83,7 @@ class RunNoteApi(
         vault: VaultManager,
         *,
         on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
+        on_hide_to_tray: Callable[[], bool] | None = None,
         clipboard_provider_override: Callable[[], dict[str, Any]] | None = None,
         biometric_verifier_override: Callable[..., bool] | None = None,
         biometric_available_override: Callable[[], bool] | None = None,
@@ -91,6 +92,7 @@ class RunNoteApi(
         self._lock = threading.RLock()
         self._window: Any = None
         self._on_tray_settings = on_tray_settings
+        self._on_hide_to_tray = on_hide_to_tray
         self._qc_controller: QuickCaptureWindowController | None = None
         self._clipboard_provider_override = clipboard_provider_override
         self._biometric_verifier_override = biometric_verifier_override
@@ -124,6 +126,9 @@ class RunNoteApi(
 
     def set_tray_callback(self, cb: Callable[[bool, str], dict[str, Any] | None] | None) -> None:
         self._on_tray_settings = cb
+
+    def set_hide_to_tray_callback(self, cb: Callable[[], bool] | None) -> None:
+        self._on_hide_to_tray = cb
 
     def shutdown(self) -> None:
         self._todo_scheduler.stop()

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 import subprocess
 import sys
@@ -37,6 +38,7 @@ WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 1
 WM_APP_UPDATE_HOTKEY = WM_APP + 2
 WM_APP_STOP = WM_APP + 3
+WM_APP_ENSURE_ICON = WM_APP + 4
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
@@ -79,6 +81,7 @@ MENU_SHOW = 1001
 MENU_QUICK_CAPTURE = 1002
 MENU_LOCK = 1003
 MENU_QUIT = 1004
+MENU_HIDE = 1005
 
 _MODIFIER_MAP: dict[str, int] = {
     "ctrl": MOD_CONTROL,
@@ -464,6 +467,15 @@ if sys.platform == "win32":
     _user32.SetForegroundWindow.argtypes = [wt.HWND]
     _user32.SetForegroundWindow.restype = wt.BOOL
 
+    _user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
+    _user32.AllowSetForegroundWindow.restype = wt.BOOL
+
+    try:
+        _user32.ChangeWindowMessageFilterEx.argtypes = [wt.HWND, wt.UINT, wt.DWORD, wt.LPVOID]
+        _user32.ChangeWindowMessageFilterEx.restype = wt.BOOL
+    except Exception:
+        pass
+
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
     _user32.GetCursorPos.restype = wt.BOOL
 
@@ -574,6 +586,12 @@ def _get_macos_menu_target_cls() -> Any | None:
                     tray._dispatch_callback(tray._on_show)
 
             @objc.IBAction
+            def onHide_(self, sender):
+                tray = self._get_tray()
+                if tray is not None:
+                    tray._dispatch_callback(tray._on_hide)
+
+            @objc.IBAction
             def onQuickCapture_(self, sender):
                 tray = self._get_tray()
                 if tray is not None:
@@ -610,15 +628,20 @@ class RunNoteTray:
         hotkey: str = "Ctrl+Alt+N",
         auto_start: bool = True,
         *,
+        on_hide: Callable[[], None] | None = None,
         on_session_lock: Callable[[], None] | None = None,
+        instance_id: str = "",
         _notify_override: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._icon_path = Path(icon_path) if icon_path else None
         self._on_show = on_show
+        self._on_hide = on_hide
         self._on_quick_capture = on_quick_capture
         self._on_lock = on_lock
         self._on_quit = on_quit
         self._on_session_lock = on_session_lock
+        self._instance_id = str(instance_id or "").strip()
+        self._show_existing_msg = 0
         self._notify_override = _notify_override
         self._hotkey = hotkey or "Ctrl+Alt+N"
 
@@ -845,13 +868,18 @@ class RunNoteTray:
                 if target_cls is not None:
                     target = target_cls.alloc().initWithTray_(self)
                     menu = AppKit.NSMenu.alloc().initWithTitle_("润记")
-                    for title, action in (
-                        ("打开润记", "onShow:"),
-                        ("速记", "onQuickCapture:"),
-                        ("锁屏", "onLock:"),
-                        (None, None),
-                        ("退出", "onQuit:"),
-                    ):
+                    mac_items: list[tuple[str | None, str | None]] = [("打开润记", "onShow:")]
+                    if self._on_hide is not None:
+                        mac_items.append(("隐藏窗口", "onHide:"))
+                    mac_items.extend(
+                        [
+                            ("速记", "onQuickCapture:"),
+                            ("锁屏", "onLock:"),
+                            (None, None),
+                            ("退出", "onQuit:"),
+                        ]
+                    )
+                    for title, action in mac_items:
                         if title is None:
                             menu.addItem_(AppKit.NSMenuItem.separatorItem())
                         else:
@@ -1040,6 +1068,8 @@ class RunNoteTray:
             return
         try:
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_SHOW, "打开润记")
+            if self._on_hide is not None:
+                _user32.AppendMenuW(hmenu, MF_STRING, MENU_HIDE, "最小化到托盘")
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_QUICK_CAPTURE, "速记")
             _user32.AppendMenuW(hmenu, MF_STRING, MENU_LOCK, "锁屏")
             _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -1059,7 +1089,13 @@ class RunNoteTray:
             )
             _user32.PostMessageW(hwnd, 0, 0, 0)
             if cmd == MENU_SHOW:
+                try:
+                    _user32.AllowSetForegroundWindow(os.getpid())
+                except Exception:
+                    pass
                 self._dispatch_callback(self._on_show)
+            elif cmd == MENU_HIDE:
+                self._dispatch_callback(self._on_hide)
             elif cmd == MENU_QUICK_CAPTURE:
                 self._dispatch_callback(self._on_quick_capture)
             elif cmd == MENU_LOCK:
@@ -1072,6 +1108,10 @@ class RunNoteTray:
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if self._taskbar_created_msg and msg == self._taskbar_created_msg:
             self._add_tray_icon(hwnd)
+            return 0
+
+        if self._show_existing_msg and msg == self._show_existing_msg:
+            self._dispatch_callback(self._on_show)
             return 0
 
         if msg == WM_HOTKEY and int(wparam) == HOTKEY_ID:
@@ -1091,11 +1131,19 @@ class RunNoteTray:
         if msg == WM_TRAYICON:
             evt = int(lparam) & 0xFFFF
             if evt in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                try:
+                    _user32.AllowSetForegroundWindow(os.getpid())
+                except Exception:
+                    pass
                 self._dispatch_callback(self._on_show)
                 return 0
             if evt in (WM_RBUTTONUP, WM_CONTEXTMENU):
                 self._show_context_menu(hwnd)
                 return 0
+            return 0
+
+        if msg == WM_APP_ENSURE_ICON:
+            self._add_tray_icon(hwnd)
             return 0
 
         if msg == WM_APP_UPDATE_HOTKEY:
@@ -1195,6 +1243,13 @@ class RunNoteTray:
             return
 
         self._hwnd = int(hwnd)
+        if self._instance_id:
+            try:
+                self._show_existing_msg = int(_user32.RegisterWindowMessageW(f"RunNote_Show_{self._instance_id}"))
+                if self._show_existing_msg and hasattr(_user32, "ChangeWindowMessageFilterEx"):
+                    _user32.ChangeWindowMessageFilterEx(self._hwnd, self._show_existing_msg, 1, None)
+            except Exception:
+                self._show_existing_msg = 0
         self._add_tray_icon(self._hwnd)
         if _wtsapi32 is not None:
             try:
@@ -1243,6 +1298,22 @@ class RunNoteTray:
                 _user32.UnregisterClassW(self._class_name, hinstance)
             except Exception:
                 pass
+
+    def ensure_visible(self) -> bool:
+        """Ensure the tray / menu bar icon is running and present before hiding the main window."""
+        if sys.platform == "darwin":
+            return True if self._running else self.start()
+        if sys.platform != "win32":
+            return False
+        if not self.is_running:
+            return self.start()
+        hwnd = self._hwnd
+        if hwnd:
+            try:
+                _user32.PostMessageW(hwnd, WM_APP_ENSURE_ICON, 0, 0)
+            except Exception:
+                pass
+        return self.is_running
 
     def update_hotkey(self, hotkey_str: str) -> dict[str, Any]:
         """Safely re-register the global hotkey across Windows or macOS."""

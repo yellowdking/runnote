@@ -13,6 +13,7 @@ export async function exportActiveNoteAs(kind = 'pdf') {
     : await api.exportNotePdf(state.activeNote.id, snap);
 }
 import {
+  TRAY_HIDE_ICON_SVG,
   TYPE_FILTER_LABELS,
   bindModalsContext,
   openEmbedPickerModal,
@@ -80,7 +81,7 @@ const state = {
     theme: 'light',
     idleLockMin: 0,
     sidebarCollapsed: false,
-    minimizeToTray: false,
+    minimizeToTray: true,
     quickCaptureHotkey: 'Ctrl+Alt+N',
     notebooks: [{ id: 'nb-default', name: '默认笔记本', color: 'jade' }],
     lastNoteId: null,
@@ -144,6 +145,7 @@ const els = {
   btnToggleHistory: $('btn-toggle-history'),
   btnExportMenu: $('btn-export-menu'),
   btnQuickLock: $('btn-quick-lock'),
+  btnHideTray: $('btn-hide-tray'),
   btnOpenSettings: $('btn-open-settings'),
   btnOpenSearch: $('btn-open-search'),
   iconSearchSlot: $('icon-search-slot'),
@@ -1339,6 +1341,10 @@ function initStaticUI() {
   els.btnToggleHistory.innerHTML = icons.ui('history', 16);
   els.btnExportMenu.innerHTML = icons.ui('export', 16);
   els.btnQuickLock.innerHTML = icons.ui('lock', 16);
+  if (els.btnHideTray) {
+    els.btnHideTray.innerHTML = TRAY_HIDE_ICON_SVG;
+    els.btnHideTray.title = IS_MAC ? '最小化到菜单栏' : '最小化到托盘';
+  }
   els.btnOpenSettings.innerHTML = icons.ui('settings', 16);
   els.iconSearchSlot.innerHTML = icons.ui('search', 14);
   if (els.btnQuickCapture) els.btnQuickCapture.innerHTML = `${icons.ui('zap', 13)}<span>速记</span>`;
@@ -1410,6 +1416,10 @@ function initStaticUI() {
   });
 
   els.btnQuickLock.addEventListener('click', triggerLock);
+  els.btnHideTray?.addEventListener('click', async () => {
+    await flushPendingSave();
+    await api.minimize_to_tray();
+  });
   els.btnOpenSettings.addEventListener('click', () => openSettingsModal(false));
   els.btnOpenSearch.addEventListener('click', openSearchModal);
 

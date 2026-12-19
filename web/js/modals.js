@@ -8,6 +8,9 @@ import {
 } from './ocr_settings.js';
 import { VOICE_ICON_SVG } from './editors/voice-editor.js';
 
+export const TRAY_HIDE_ICON_SVG =
+  '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 15.5h8"/></svg>';
+
 let $ = (id) => document.getElementById(id);
 let state = null;
 let els = null;
@@ -569,7 +572,7 @@ export function openSettingsModal(focusPassword = false) {
             </select>
           </div>
           <div class="setting-row">
-            <span>${IS_MAC ? '关闭窗口时隐藏到菜单栏' : '关闭时最小化到托盘'}</span>
+            <span>${IS_MAC ? '关闭时最小化到菜单栏' : '关闭时最小化到托盘'}</span>
             <label class="run-switch">
               <input id="set-tray-min" type="checkbox" />
               <span class="run-switch-track"></span>
@@ -622,7 +625,7 @@ export function openSettingsModal(focusPassword = false) {
   const trayMinToggle = $('set-tray-min');
   const trayHotkeySelect = $('set-tray-hotkey');
   idleSelect.value = isProtected ? String(state.config.idleLockMin ?? 0) : '0';
-  trayMinToggle.checked = Boolean(state.config.minimizeToTray);
+  trayMinToggle.checked = state.config.minimizeToTray !== false;
   const curHotkey = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
   if (![...trayHotkeySelect.options].some((o) => o.value === curHotkey)) {
     const customOpt = document.createElement('option');
