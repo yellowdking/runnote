@@ -1,4 +1,4 @@
-"""Regression suite for RunNote Desktop v4.9.17:
+"""Regression suite for RunNote Desktop v4.9.18:
 - Sketch smart companion bar & handwriting popover mount inside `#editor-mount` so they never overlap `#note-meta-bar` action buttons.
 - `撤回规整` undo state survives `onReloadSketch`, and `mountNoteEditorInstance` unmounts previous companions cleanly.
 - Drag-to-share avoidance includes `.rn-sketch-smart-bar` and `.rn-sketch-hw-popover`.
@@ -73,9 +73,9 @@ class TestV4915SketchCompanionLayout(unittest.TestCase):
             self.assertEqual(found, iscc)
 
     def test_04_version_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.17")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.17")
-        self.assertEqual(build_portable.read_app_version(), "4.9.17")
+        self.assertEqual(runnote.__version__, "4.9.18")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.18")
+        self.assertEqual(build_portable.read_app_version(), "4.9.18")
         for rel in (
             "VERSION",
             "runnote/__init__.py",

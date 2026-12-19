@@ -1,4 +1,4 @@
-"""Regression suite for RunNote Desktop v4.9.17:
+"""Regression suite for RunNote Desktop v4.9.18:
 - `minimizeToTray` defaults to `True` with one-time upgrade migration (`trayDefaultMigrated`), while explicit `False` persists.
 - `RunNoteApi.minimize_to_tray()` invokes registered hide callback and falls back to `window.minimize()`.
 - `RunNoteTray` supports `on_hide`, `MENU_HIDE`, `WM_APP_ENSURE_ICON`, `ensure_visible()`, and Windows single-instance wakeup.
@@ -60,7 +60,7 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
             init_res = vm.init_vault("password", "TrayPass4916")
             self.assertTrue(init_res["config"]["minimizeToTray"])
 
-            # Simulate legacy pre-v4.9.17 config.enc with minimizeToTray=False and no migration marker
+            # Simulate legacy pre-v4.9.18 config.enc with minimizeToTray=False and no migration marker
             dek = vm._require_unlocked()
             legacy_cfg = {
                 "theme": "light",
@@ -196,9 +196,9 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
                 self.assertEqual(min_form.WindowState, 0)
 
     def test_05_frontend_topbar_caps_lf_and_version_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.17")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.17")
-        self.assertEqual(build_portable.read_app_version(), "4.9.17")
+        self.assertEqual(runnote.__version__, "4.9.18")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.18")
+        self.assertEqual(build_portable.read_app_version(), "4.9.18")
 
         html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="btn-hide-tray"', html)

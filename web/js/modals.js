@@ -114,10 +114,7 @@ export function renderUnlockScreen() {
     <h1 class="auth-title" style="margin-bottom:20px;">解锁润记</h1>
 
     <form id="unlock-form" class="auth-form">
-      <div class="input-eye-wrap">
-        <input id="ul-pwd" class="run-input" type="password" placeholder="输入密码" autocomplete="current-password" />
-        <button type="button" class="input-eye-btn" data-toggle-eye="ul-pwd" title="显示/隐藏">${icons.ui('eye', 16)}</button>
-      </div>
+      ${renderPwdEyeInputHtml('ul-pwd', '输入密码', 'current-password')}
       <div id="ul-error" class="auth-error hidden"></div>
       <button type="submit" class="btn btn-primary" style="width:100%;height:40px;margin-top:4px;">解锁</button>
     </form>
@@ -154,13 +151,19 @@ export function showAuthError(errEl, msg) {
   els.authCard.classList.add('shake');
 }
 
+export function renderPwdEyeInputHtml(id, placeholder, autocomplete = 'current-password') {
+  return `<div class="input-eye-wrap"><input id="${id}" class="run-input" type="password" placeholder="${placeholder}" autocomplete="${autocomplete}" /><button type="button" class="input-eye-btn" data-toggle-eye="${id}" tabindex="-1" title="显示/隐藏">${icons.ui('eye', 16)}</button></div>`;
+}
+
 export function bindEyeToggles(scopeEl) {
   scopeEl.querySelectorAll('[data-toggle-eye]').forEach((btn) => {
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
     btn.addEventListener('click', () => {
       const inp = scopeEl.querySelector(`#${btn.dataset.toggleEye}`);
       if (!inp) return;
       const show = inp.type === 'password';
       inp.type = show ? 'text' : 'password';
+      btn.classList.toggle('is-visible', show);
       btn.innerHTML = icons.ui(show ? 'eyeOff' : 'eye', 16);
     });
   });
@@ -547,11 +550,11 @@ export function openSettingsModal(focusPassword = false) {
           <form id="pwd-change-form" style="display:flex;flex-direction:column;gap:9px;">
             ${
               isProtected
-                ? `<input id="set-cur-pwd" class="run-input" type="password" placeholder="当前密码" autocomplete="current-password" />`
+                ? renderPwdEyeInputHtml('set-cur-pwd', '当前密码', 'current-password')
                 : ''
             }
-            <input id="set-new-pwd" class="run-input" type="password" placeholder="${isProtected ? '新密码' : '设置密码'}" autocomplete="new-password" />
-            <input id="set-new-pwd2" class="run-input" type="password" placeholder="${isProtected ? '确认新密码' : '确认密码'}" autocomplete="new-password" />
+            ${renderPwdEyeInputHtml('set-new-pwd', isProtected ? '新密码' : '设置密码', 'new-password')}
+            ${renderPwdEyeInputHtml('set-new-pwd2', isProtected ? '确认新密码' : '确认密码', 'new-password')}
             <div id="set-pwd-err" class="auth-error hidden"></div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button type="submit" class="btn btn-primary btn-sm">${isProtected ? '保存密码' : '开启密码'}</button>

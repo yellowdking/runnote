@@ -1,6 +1,7 @@
 /**
  * 单篇笔记二级隐私锁前端交互模块 (web/js/note_lock.js)
  */
+import { bindEyeToggles, renderPwdEyeInputHtml } from './modals.js';
 
 let biometricAvailableCache = false;
 
@@ -72,8 +73,8 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
       </div>
       <div class="modal-body">
         <form id="nl-set-form" class="note-lock-form">
-          <input id="nl-pwd1" class="run-input" type="password" placeholder="口令" autocomplete="new-password" />
-          <input id="nl-pwd2" class="run-input" type="password" placeholder="确认口令" autocomplete="new-password" />
+          ${renderPwdEyeInputHtml('nl-pwd1', '口令', 'new-password')}
+          ${renderPwdEyeInputHtml('nl-pwd2', '确认口令', 'new-password')}
           <label class="note-lock-bio-row">
             <span>允许生物识别</span>
             <span class="run-switch">
@@ -90,6 +91,7 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
       </div>
     </div>`;
   els.modalRoot.appendChild(backdrop);
+  bindEyeToggles(backdrop);
 
   const pwd1 = backdrop.querySelector('#nl-pwd1');
   const pwd2 = backdrop.querySelector('#nl-pwd2');
@@ -148,7 +150,7 @@ export async function openRemoveNoteLockModal(ctx) {
       </div>
       <div class="modal-body">
         <form id="nl-rm-form" class="note-lock-form">
-          <input id="nl-rm-pwd" class="run-input" type="password" placeholder="口令" autocomplete="current-password" />
+          ${renderPwdEyeInputHtml('nl-rm-pwd', '口令', 'current-password')}
           <div id="nl-rm-err" class="auth-error hidden"></div>
           <div class="note-lock-modal-actions">
             ${canBio ? `<button id="nl-rm-bio" type="button" class="btn btn-soft btn-sm">生物识别解锁</button>` : ''}
@@ -159,6 +161,7 @@ export async function openRemoveNoteLockModal(ctx) {
       </div>
     </div>`;
   els.modalRoot.appendChild(backdrop);
+  bindEyeToggles(backdrop);
 
   const pwdInput = backdrop.querySelector('#nl-rm-pwd');
   const errEl = backdrop.querySelector('#nl-rm-err');
@@ -250,7 +253,7 @@ export async function renderLockedNoteGate(mountEl, note, ctx) {
         <div class="note-lock-title">${escapeHtml(note.title || '无标题笔记')}</div>
         <div class="note-lock-status">已加锁</div>
         <form id="nl-gate-form" class="note-lock-gate-form">
-          <input id="nl-gate-pwd" class="run-input" type="password" placeholder="输入口令" autocomplete="current-password" />
+          ${renderPwdEyeInputHtml('nl-gate-pwd', '输入口令', 'current-password')}
           <div id="nl-gate-err" class="auth-error hidden"></div>
           <button id="nl-gate-submit" type="submit" class="btn btn-primary note-lock-btn">解锁</button>
           ${showBio ? `<button id="nl-gate-bio" type="button" class="btn btn-soft note-lock-btn">生物识别解锁</button>` : ''}
@@ -259,6 +262,7 @@ export async function renderLockedNoteGate(mountEl, note, ctx) {
     </div>`;
 
   const cardEl = mountEl.querySelector('#nl-gate-card');
+  bindEyeToggles(mountEl);
   const pwdInput = mountEl.querySelector('#nl-gate-pwd');
   const errEl = mountEl.querySelector('#nl-gate-err');
   const submitBtn = mountEl.querySelector('#nl-gate-submit');

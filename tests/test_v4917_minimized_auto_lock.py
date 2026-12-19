@@ -1,4 +1,4 @@
-"""Regression suite for RunNote Desktop v4.9.17:
+"""Regression suite for RunNote Desktop v4.9.18:
 - Python background idle auto-lock (`should_auto_lock_idle` + `RunNoteApi.touch_activity` isolated from passive pollers).
 - `lockOnMinimize` config persistence & reset on `remove_password`, plus idempotent `api.lock_vault()`.
 - Frontend pre-bump expiration check (`isIdleLockExpired`), `visibilitychange`/`focus` wake sync, `1 分钟` tier & `最小化时锁屏` toggle.
@@ -114,9 +114,9 @@ class TestV4917MinimizedAutoLock(unittest.TestCase):
                 api.shutdown()
 
     def test_04_frontend_pre_bump_wake_sync_settings_and_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.17")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.17")
-        self.assertEqual(build_portable.read_app_version(), "4.9.17")
+        self.assertEqual(runnote.__version__, "4.9.18")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.18")
+        self.assertEqual(build_portable.read_app_version(), "4.9.18")
 
         app_py = (REPO_ROOT / "runnote" / "app.py").read_text(encoding="utf-8")
         self.assertIn("def _idle_watchdog_loop()", app_py)
