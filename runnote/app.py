@@ -347,6 +347,16 @@ def _bring_window_to_front(window) -> None:
             _bring_win32_hwnd_to_front(hwnd)
 
 
+def should_auto_lock_idle(unlocked: bool, has_password: bool, idle_min: int, elapsed_sec: float) -> bool:
+    """Return True iff password-protected unlocked vault has exceeded its idle timeout."""
+    try:
+        mins = int(idle_min or 0)
+        elapsed = float(elapsed_sec)
+    except (TypeError, ValueError):
+        return False
+    return bool(unlocked and has_password and mins > 0 and elapsed >= mins * 60.0)
+
+
 def _acquire_win32_single_instance(data_dir: Path) -> tuple[str, int | None, bool]:
     """Acquire per-vault Win32 single-instance mutex; wake existing tray instance if already running."""
     inst_id = hashlib.sha256(str(data_dir).lower().encode("utf-8")).hexdigest()[:16]
@@ -506,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         "minimize_to_tray": True,
         "quitting": False,
         "closing_flushed": False,
+        "backgrounded": False,
         "tray": None,
         "tray_started": False,
         "size_restored": False,
@@ -639,10 +650,35 @@ def main(argv: list[str] | None = None) -> int:
         if sys.platform == "darwin":
             stop_macos_event_loop()
 
+    def _vault_has_password() -> bool:
+        try:
+            st = vault.status()
+            return st.get("authMode") == "password" or bool(st.get("hasPassword"))
+        except Exception:
+            return False
+
+    def _should_lock_on_minimize() -> bool:
+        if not vault.is_unlocked or not _vault_has_password():
+            return False
+        try:
+            return bool(vault.get_config().get("lockOnMinimize", False))
+        except Exception:
+            return False
+
+    def _notify_frontend_lock_async() -> None:
+        def _run() -> None:
+            try:
+                window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, name="RunNoteLockUiNotify", daemon=True).start()
+
     def _hide_window_to_tray() -> bool:
         tray = tray_state.get("tray")
         if tray is None or not tray.ensure_visible():
             return False
+        tray_state["backgrounded"] = True
         _capture_and_persist_window_size()
         if sys.platform == "darwin":
             try:
@@ -653,31 +689,36 @@ def main(argv: list[str] | None = None) -> int:
             call_on_winforms_ui(window, lambda: window.native.Hide(), always_defer=True)
         else:
             _ui_call(window.hide, window)
-        threading.Thread(target=_flush_frontend_save, kwargs={"timeout": 1.5}, daemon=True).start()
+
+        def _after_hide() -> None:
+            _flush_frontend_save(timeout=1.5)
+            if _should_lock_on_minimize():
+                _lock_vault_safely(skip_js_flush=True)
+
+        threading.Thread(target=_after_hide, daemon=True).start()
         return True
 
     def _on_tray_show():
+        tray_state["backgrounded"] = False
         _bring_window_to_front(window)
+        if not vault.is_unlocked and _vault_has_password():
+            _notify_frontend_lock_async()
 
     def _on_tray_hide():
         _hide_window_to_tray()
 
     def _on_tray_quick_capture():
-        api.trigger_global_quick_capture(bring_main_front_fn=lambda: _bring_window_to_front(window))
+        api.trigger_global_quick_capture(bring_main_front_fn=_on_tray_show)
 
-    def _lock_vault_safely(bring_front_if_no_password: bool = False) -> None:
+    def _lock_vault_safely(bring_front_if_no_password: bool = False, *, skip_js_flush: bool = False) -> None:
         if not lock_guard.acquire(blocking=False):
             return
         try:
-            has_password = False
-            try:
-                st = vault.status()
-                has_password = st.get("authMode") == "password" or bool(st.get("hasPassword"))
-            except Exception:
-                has_password = False
+            has_password = _vault_has_password()
 
             if vault.is_unlocked and has_password:
-                _flush_frontend_save(timeout=1.5)
+                if not skip_js_flush:
+                    _flush_frontend_save(timeout=1.5)
                 try:
                     api.lock_vault()
                 except Exception:
@@ -687,17 +728,11 @@ def main(argv: list[str] | None = None) -> int:
                         window.clear_cookies()
                     except Exception:
                         pass
-                try:
-                    window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
-                except Exception:
-                    pass
+                _notify_frontend_lock_async()
             else:
                 if bring_front_if_no_password:
                     _bring_window_to_front(window)
-                try:
-                    window.evaluate_js("window.__runnoteLock && window.__runnoteLock();")
-                except Exception:
-                    pass
+                _notify_frontend_lock_async()
         finally:
             lock_guard.release()
 
@@ -779,8 +814,41 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=_finish_close_async, daemon=True).start()
         return False
 
+    def _on_minimized():
+        tray_state["backgrounded"] = True
+
+        def _after_min() -> None:
+            _flush_frontend_save(timeout=1.2)
+            if _should_lock_on_minimize():
+                _lock_vault_safely(skip_js_flush=True)
+
+        threading.Thread(target=_after_min, daemon=True).start()
+
+    def _on_restored():
+        tray_state["backgrounded"] = False
+        if not vault.is_unlocked and _vault_has_password():
+            _notify_frontend_lock_async()
+
     window.events.resized += _on_resized
     window.events.closing += _on_closing
+    window.events.minimized += _on_minimized
+    window.events.restored += _on_restored
+
+    def _idle_watchdog_loop() -> None:
+        while not cleaned.wait(3.0):
+            if tray_state["quitting"] or not vault.is_unlocked:
+                continue
+            try:
+                if not _vault_has_password():
+                    continue
+                idle_min = int(vault.get_config().get("idleLockMin") or 0)
+            except Exception:
+                continue
+            elapsed = time.monotonic() - api.last_activity_mono
+            if should_auto_lock_idle(vault.is_unlocked, True, idle_min, elapsed):
+                _lock_vault_safely(skip_js_flush=bool(tray_state.get("backgrounded")))
+
+    threading.Thread(target=_idle_watchdog_loop, name="RunNoteIdleWatchdog", daemon=True).start()
 
     def _start_macos_tray_once() -> None:
         if sys.platform != "darwin" or args.no_tray or tray_state["tray_started"]:
@@ -822,7 +890,7 @@ def main(argv: list[str] | None = None) -> int:
             apply_macos_window_theme(window, "light")
             enable_macos_wkwebview_microphone(window)
             ensure_macos_edit_menu()
-            install_macos_dock_reopen_handler(lambda: _bring_window_to_front(window))
+            install_macos_dock_reopen_handler(_on_tray_show)
             install_macos_quit_handler(_mark_macos_quitting)
             install_macos_sleep_wake_observer(_on_macos_sleep_or_lock)
             _start_macos_tray_once()

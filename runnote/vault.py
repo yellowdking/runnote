@@ -591,6 +591,7 @@ class VaultManager:
             zero_bytearray(chk_dek_buf)
 
         self._config["idleLockMin"] = 0
+        self._config["lockOnMinimize"] = False
         self._persist_config()
 
         if self.backups_dir.is_dir():
@@ -706,10 +707,10 @@ class VaultManager:
         self._require_unlocked()
         if not isinstance(cfg, dict):
             raise ValueError("配置格式无效")
-        allowed_keys = {"theme", "idleLockMin", "sidebarCollapsed", "notebooks", "lastNoteId", "minimizeToTray", "trayDefaultMigrated", "quickCaptureHotkey", "windowWidth", "windowHeight"}
+        allowed_keys = {"theme", "idleLockMin", "lockOnMinimize", "sidebarCollapsed", "notebooks", "lastNoteId", "minimizeToTray", "trayDefaultMigrated", "quickCaptureHotkey", "windowWidth", "windowHeight"}
         for k, v in cfg.items():
             if k in allowed_keys:
-                self._config[k] = v
+                self._config[k] = bool(v) if k == "lockOnMinimize" else v
         if "minimizeToTray" in cfg:
             self._config["trayDefaultMigrated"] = True
         persisted = False

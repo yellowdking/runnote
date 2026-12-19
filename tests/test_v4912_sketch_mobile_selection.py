@@ -66,9 +66,9 @@ class TestV4912SketchMobileSelection(unittest.TestCase):
         self.assertIn("accent: '#2E8B8A'", src)
 
     def test_04_version_4912_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.16")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.16")
-        self.assertEqual(build_portable.read_app_version(), "4.9.16")
+        self.assertEqual(runnote.__version__, "4.9.17")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.17")
+        self.assertEqual(build_portable.read_app_version(), "4.9.17")
         for rel in (
             "VERSION",
             "runnote/__init__.py",

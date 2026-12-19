@@ -871,6 +871,7 @@ def default_config() -> dict[str, Any]:
     return {
         "theme": "light",
         "idleLockMin": 0,
+        "lockOnMinimize": False,
         "sidebarCollapsed": False,
         "notebooks": copy.deepcopy(DEFAULT_NOTEBOOKS),
         "lastNoteId": None,

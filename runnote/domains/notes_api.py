@@ -67,6 +67,7 @@ class NotesApiMixin:
         def _run():
             data = self._vault.init_vault(mode=mode or "local", password=password or "")
             self._apply_tray_from_config(data.get("config", {}))
+            self.mark_user_activity()
             diag_logger.record("VAULT", "VAULT-INIT", "init_vault", ok=True, detail=f"mode={mode or 'local'}")
             return {"ok": True, **data}
 
@@ -107,6 +108,7 @@ class NotesApiMixin:
             detail="" if res.get("ok") else str(res.get("code") or "ERR"),
         )
         if res.get("ok"):
+            self.mark_user_activity()
             self._restore_window_size_once(res.get("config"))
             self._maybe_auto_local_snapshot()
             if self._vault.sync_state_path.is_file():
@@ -135,9 +137,12 @@ class NotesApiMixin:
         return self._safe_call(_run)
 
     def set_or_change_password(self, current_password: str = "", new_password: str = "") -> dict[str, Any]:
-        return self._safe_call(
-            lambda: {"ok": True, "status": self._vault.set_or_change_password(current_password or "", new_password or "")}
-        )
+        def _run():
+            st = self._vault.set_or_change_password(current_password or "", new_password or "")
+            self.mark_user_activity()
+            return {"ok": True, "status": st}
+
+        return self._safe_call(_run)
 
     def remove_password(self, current_password: str = "") -> dict[str, Any]:
         return self._safe_call(lambda: {"ok": True, **self._vault.remove_password(current_password or "")})
@@ -151,9 +156,15 @@ class NotesApiMixin:
             if isinstance(cfg, dict):
                 if "minimizeToTray" in cfg or "quickCaptureHotkey" in cfg:
                     self._apply_tray_from_config(saved)
+                if "idleLockMin" in cfg or "lockOnMinimize" in cfg:
+                    self.mark_user_activity()
             return {"ok": True, "config": saved}
 
         return self._safe_call(_run)
+
+    def touch_activity(self) -> dict[str, Any]:
+        self.mark_user_activity()
+        return {"ok": True}
 
     # ---- Notes, Reordering, Markdown Import & Search ----
 

@@ -80,6 +80,7 @@ const state = {
   config: {
     theme: 'light',
     idleLockMin: 0,
+    lockOnMinimize: false,
     sidebarCollapsed: false,
     minimizeToTray: true,
     quickCaptureHotkey: 'Ctrl+Alt+N',
@@ -1304,24 +1305,43 @@ async function triggerLock() {
   }
 }
 
+let lastIdleTouchTs = 0;
+function isIdleLockExpired(now = Date.now()) {
+  const mins = Number(state.config.idleLockMin || 0);
+  if (mins <= 0 || !state.status?.unlocked || state.status?.authMode !== 'password') return false;
+  return now - state.lastActivityTs >= mins * 60 * 1000;
+}
+
 function startIdleMonitor() {
   if (state.idleInterval) clearInterval(state.idleInterval);
+  state.lastActivityTs = Date.now();
   if (!state.idleBound) {
     state.idleBound = true;
     const bump = () => {
-      state.lastActivityTs = Date.now();
+      const now = Date.now();
+      if (isIdleLockExpired(now)) return void triggerLock();
+      if (document.hidden) return;
+      state.lastActivityTs = now;
+      if (state.status?.unlocked && now - lastIdleTouchTs >= 8000) {
+        lastIdleTouchTs = now;
+        api.touch_activity?.();
+      }
     };
     ['mousemove', 'keydown', 'pointerdown', 'wheel'].forEach((evt) =>
       window.addEventListener(evt, bump, { passive: true })
     );
+    const onWake = async () => {
+      if (document.hidden || !state.status?.unlocked) return;
+      if (isIdleLockExpired()) return void triggerLock();
+      const st = await api.get_vault_status();
+      if (st?.ok && !st.unlocked && state.status?.unlocked) triggerLock();
+    };
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
   }
   state.idleInterval = setInterval(() => {
-    const mins = Number(state.config.idleLockMin || 0);
-    if (mins <= 0 || !state.status?.unlocked || state.status?.authMode !== 'password') return;
-    if (Date.now() - state.lastActivityTs >= mins * 60 * 1000) {
-      triggerLock();
-    }
-  }, 15000);
+    if (isIdleLockExpired()) triggerLock();
+  }, 10000);
 }
 
 /* ==========================================================================

@@ -566,10 +566,18 @@ export function openSettingsModal(focusPassword = false) {
             <span>自动锁屏</span>
             <select id="set-idle-lock" class="run-select" ${isProtected ? '' : 'disabled title="需先开启密码"'}>
               <option value="0">关闭</option>
+              <option value="1">1 分钟</option>
               <option value="5">5 分钟</option>
               <option value="15">15 分钟</option>
               <option value="30">30 分钟</option>
             </select>
+          </div>
+          <div class="setting-row">
+            <span>最小化时锁屏</span>
+            <label class="run-switch">
+              <input id="set-min-lock" type="checkbox" ${isProtected ? '' : 'disabled title="需先开启密码"'} />
+              <span class="run-switch-track"></span>
+            </label>
           </div>
           <div class="setting-row">
             <span>${IS_MAC ? '关闭时最小化到菜单栏' : '关闭时最小化到托盘'}</span>
@@ -622,9 +630,11 @@ export function openSettingsModal(focusPassword = false) {
   els.modalRoot.appendChild(backdrop);
 
   const idleSelect = $('set-idle-lock');
+  const minLockToggle = $('set-min-lock');
   const trayMinToggle = $('set-tray-min');
   const trayHotkeySelect = $('set-tray-hotkey');
   idleSelect.value = isProtected ? String(state.config.idleLockMin ?? 0) : '0';
+  minLockToggle.checked = isProtected && Boolean(state.config.lockOnMinimize);
   trayMinToggle.checked = state.config.minimizeToTray !== false;
   const curHotkey = state.config.quickCaptureHotkey || 'Ctrl+Alt+N';
   if (![...trayHotkeySelect.options].some((o) => o.value === curHotkey)) {
@@ -676,6 +686,16 @@ export function openSettingsModal(focusPassword = false) {
     notify('已保存', 'info');
   });
 
+  minLockToggle.addEventListener('change', async () => {
+    if (state.status?.authMode !== 'password') {
+      minLockToggle.checked = false;
+      return;
+    }
+    state.config.lockOnMinimize = minLockToggle.checked;
+    await api.save_config({ lockOnMinimize: state.config.lockOnMinimize });
+    notify('已保存', 'info');
+  });
+
   $('pwd-change-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const cur = $('set-cur-pwd')?.value || '';
@@ -723,6 +743,7 @@ export function openSettingsModal(focusPassword = false) {
     }
     state.status = res.status || { ...state.status, authMode: 'local' };
     state.config.idleLockMin = 0;
+    state.config.lockOnMinimize = false;
     updateVaultStatusUI();
     closeModals();
     notify('已关闭密码', 'info');

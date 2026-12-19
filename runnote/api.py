@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -109,6 +110,7 @@ class RunNoteApi(
         self._pdf_sessions = PdfSessionManager()
         self._staged_doc_dirs: set[Path] = set()
         self._tray: Any = None
+        self._last_activity_mono: float = time.monotonic()
         self._reminder_notify_cb: Callable[[str, str], Any] | None = None
         self._todo_scheduler = TodoReminderScheduler(self, auto_start=True)
         from .domains.offline_ai import warmup_offline_voice_async
@@ -129,6 +131,13 @@ class RunNoteApi(
 
     def set_hide_to_tray_callback(self, cb: Callable[[], bool] | None) -> None:
         self._on_hide_to_tray = cb
+
+    @property
+    def last_activity_mono(self) -> float:
+        return self._last_activity_mono
+
+    def mark_user_activity(self) -> None:
+        self._last_activity_mono = time.monotonic()
 
     def shutdown(self) -> None:
         self._todo_scheduler.stop()
