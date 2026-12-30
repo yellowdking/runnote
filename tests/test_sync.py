@@ -1805,6 +1805,187 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
         self.assertTrue(pulled["ok"])
         self.assertEqual(pulled["count"], 0)
 
+    def test_two_vault_end_to_end_peer_pull_locked_assets_edit_and_mutual_unpair(self) -> None:
+        """Full 2-vault E2E test over an in-memory spool relay with zero mocked business logic."""
+        import shutil
+        from runnote.domains.peer_pull import process_inbox_entries_on_engine
+
+        dev_a, dev_b = "a" * 32, "b" * 32
+        vault_b = VaultManager(Path(self._tmp.name) / "vault_b", kdf_params=FAST_KDF)
+        vault_b.init_vault("password", "PeerPass456!")
+        engine_b = SyncEngine(vault_b, bin_path=self.fake_bin)
+        try:
+            # Seed mutual pairing in both vaults
+            self._seed_paired(dev_b, "润记 Android")
+            cfg_b = engine_b._ensure_hydrated()
+            (cfg_b / "keystore.json").write_text(
+                json.dumps({
+                    "device_id": dev_b,
+                    "local_label": "润记 Android",
+                    "relays": {"r1": {"endpoint": "https://relay.example:443", "is_default": True}},
+                    "devices": {dev_a: {"label": "润记 Windows", "platform": "windows", "revoked": False}},
+                }),
+                encoding="utf-8",
+            )
+            engine_b._write_sync_meta(cfg_b, {"relayMode": "custom", "deviceId": dev_b, "deviceLabel": "润记 Android"})
+            engine_b._persist_state()
+
+            # Create 3 notes on Device A: normal + PNG attachment, privacy-locked, trashed
+            png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(48))
+            aid, _ = self.vault.save_asset_bytes(png_bytes, mime="image/png")
+            n_open, _ = self.vault.create_note({
+                "type": "text",
+                "title": "端到端同步测试",
+                "content": {"html": f'<p>初版正文</p><figure data-asset-id="{aid}"><img data-asset-id="{aid}" /></figure>', "embeds": []},
+            })
+            n_secret, _ = self.vault.create_note({"type": "text", "title": "绝密笔记", "content": {"html": "<p>secret</p>", "embeds": []}})
+            n_trash, _ = self.vault.create_note({"type": "text", "title": "已删笔记", "content": {"html": "<p>trash</p>", "embeds": []}})
+            self.vault.delete_note(n_trash["id"], permanent=False)
+
+            api_a = RunNoteApi(self.vault)
+            api_a._sync_engine = self.engine
+            self.assertTrue(api_a.set_note_lock(n_secret["id"], "TopSecret9!")["ok"])
+            self.assertTrue(api_a.lock_vault()["ok"])
+            self.assertFalse(self.vault.is_unlocked)
+            self.assertTrue(self.vault.has_bg_sync_access)
+            self.assertEqual(api_a.list_notes().get("code"), "VAULT_LOCKED")
+
+            # In-memory spool relay routing between cfg_dir of A and cfg_dir of B
+            spool_root = Path(self._tmp.name) / "inmem_spool"
+            spool_root.mkdir()
+            mailboxes: dict[str, list[dict]] = {dev_a: [], dev_b: []}
+            seq = [0]
+
+            def _owner_of_cfg(cmd: list[str]) -> tuple[str, SyncEngine]:
+                cfg_p = Path(cmd[cmd.index("--config") + 1])
+                ks = json.loads((cfg_p / "keystore.json").read_text(encoding="utf-8"))
+                did = str(ks.get("device_id") or "").lower()
+                return (dev_a, self.engine) if did == dev_a else (dev_b, engine_b)
+
+            def relay_cli(cmd: list[str], **kwargs):
+                owner_id, owner_eng = _owner_of_cfg(cmd)
+                if "send" in cmd:
+                    target_id = str(cmd[cmd.index("--to") + 1]).lower()
+                    schema = str(cmd[cmd.index("--schema") + 1])
+                    inline = json.loads(Path(cmd[cmd.index("--inline-json") + 1]).read_text(encoding="utf-8"))
+                    seq[0] += 1
+                    iid = f"itm_{seq[0]}"
+                    item_dir = spool_root / iid
+                    item_dir.mkdir(parents=True, exist_ok=True)
+                    stored_files: list[str] = []
+                    for i, tok in enumerate(cmd):
+                        if tok == "--file" and i + 1 < len(cmd):
+                            src = Path(cmd[i + 1].rsplit(":", 1)[0])
+                            dst = item_dir / src.name
+                            shutil.copy2(src, dst)
+                            stored_files.append(str(dst))
+                    mailboxes[target_id].append({
+                        "item_id": iid,
+                        "created_at": int(time.time()),
+                        "manifest": {
+                            "schema": schema,
+                            "sender": {"device_id": owner_id, "label": "润记 Windows" if owner_id == dev_a else "润记 Android", "platform": "windows" if owner_id == dev_a else "android"},
+                            "inline_payload": inline,
+                        },
+                        "files": stored_files,
+                    })
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": f"{seq[0]:032x}", "item_id": iid, "total_bytes": 512}}) + "\n", stderr="")
+
+                if "inbox" in cmd and "list" in cmd:
+                    # Before returning B's inbox, let locked A process its pending inbox controls (simulating A's bg SSE watcher)
+                    if owner_id == dev_b and mailboxes[dev_a]:
+                        pending_a = list(mailboxes[dev_a])
+                        process_inbox_entries_on_engine(self.engine, pending_a, allow_bg=True)
+                    entries = [{"item_id": it["item_id"], "created_at": it["created_at"], "manifest": it["manifest"]} for it in mailboxes[owner_id]]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": entries}) + "\n", stderr="")
+
+                if "recv" in cmd and "--item" in cmd:
+                    req_iid = cmd[cmd.index("--item") + 1]
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    box = mailboxes[owner_id]
+                    found = next((x for x in box if x["item_id"] == req_iid), None)
+                    if found is None:
+                        return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({"type": "error", "error": {"code": "ERR_NOT_FOUND"}}) + "\n", stderr="")
+                    box.remove(found)
+                    copied: list[str] = []
+                    for fstr in found["files"]:
+                        dst = out_dir / Path(fstr).name
+                        shutil.copy2(fstr, dst)
+                        copied.append(str(dst))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": found["manifest"], "files": copied}}) + "\n", stderr="")
+
+                if "device" in cmd and "revoke" in cmd:
+                    target_id = str(cmd[cmd.index("revoke") + 1]).lower()
+                    cfg_p = Path(cmd[cmd.index("--config") + 1])
+                    ks = json.loads((cfg_p / "keystore.json").read_text(encoding="utf-8"))
+                    ks.get("devices", {}).pop(target_id, None)
+                    (cfg_p / "keystore.json").write_text(json.dumps(ks), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"ok": True}}) + "\n", stderr="")
+
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+            with mock.patch("runnote.sync_engine.subprocess.run", side_effect=relay_cli):
+                # 1. B fetches catalog from LOCKED A -> n_open appears as NEW; secret & trashed excluded!
+                cat1 = engine_b.fetch_peer_catalog(dev_a, timeout_sec=5.0)
+                self.assertTrue(cat1["ok"])
+                cat1_by_id = {n["id"]: n for n in cat1["notes"]}
+                self.assertIn(n_open["id"], cat1_by_id)
+                self.assertNotIn(n_secret["id"], cat1_by_id)
+                self.assertNotIn(n_trash["id"], cat1_by_id)
+                self.assertEqual(cat1_by_id[n_open["id"]]["syncState"], "new")
+
+                # 2. B pulls [n_open, n_secret, n_trash] from LOCKED A -> gets 1 note + exact PNG bytes, skips 2!
+                pull1 = engine_b.pull_peer_notes(dev_a, [n_open["id"], n_secret["id"], n_trash["id"]], timeout_sec=5.0)
+                self.assertTrue(pull1["ok"])
+                self.assertEqual(pull1["count"], 1)
+                self.assertEqual(pull1["skippedCount"], 2)
+                b_note = vault_b.get_note(n_open["id"])
+                self.assertEqual(b_note["title"], "端到端同步测试")
+                b_png, b_mime = vault_b.get_asset_bytes(aid)
+                self.assertEqual(b_png, png_bytes)
+                self.assertEqual(b_mime, "image/png")
+
+                # 3. Re-fetching catalog from LOCKED A now shows SYNCED!
+                cat2 = engine_b.fetch_peer_catalog(dev_a, timeout_sec=5.0)
+                self.assertTrue(cat2["ok"])
+                cat2_by_id = {n["id"]: n for n in cat2["notes"]}
+                self.assertEqual(cat2_by_id[n_open["id"]]["syncState"], "synced")
+
+                # 4. A unlocks, edits n_open, locks again -> B sees UPDATED -> pulls -> fast-forward + SYNCED!
+                self.assertTrue(api_a.unlock_vault("MasterPass123!")["ok"])
+                edited = self.vault.get_note(n_open["id"])
+                edited["content"]["html"] = f'<p>更新后的正文</p><figure data-asset-id="{aid}"><img data-asset-id="{aid}" /></figure>'
+                self.vault.save_note(edited)
+                self.assertTrue(api_a.lock_vault()["ok"])
+
+                cat3 = engine_b.fetch_peer_catalog(dev_a, timeout_sec=5.0)
+                self.assertTrue(cat3["ok"])
+                cat3_by_id = {n["id"]: n for n in cat3["notes"]}
+                self.assertEqual(cat3_by_id[n_open["id"]]["syncState"], "updated")
+
+                pull2 = engine_b.pull_peer_notes(dev_a, [n_open["id"]], timeout_sec=5.0)
+                self.assertTrue(pull2["ok"])
+                self.assertIn("更新后的正文", vault_b.get_note(n_open["id"])["content"]["html"])
+
+                cat4 = engine_b.fetch_peer_catalog(dev_a, timeout_sec=5.0)
+                self.assertTrue(cat4["ok"])
+                cat4_by_id = {n["id"]: n for n in cat4["notes"]}
+                self.assertEqual(cat4_by_id[n_open["id"]]["syncState"], "synced")
+
+                # 5. B unpairs A -> delivers device_unpair to LOCKED A -> A revokes B & wipes bg key!
+                self.assertTrue(engine_b.revoke_device(dev_a, notify_peer=True)["ok"])
+                self.assertTrue(len(mailboxes[dev_a]) >= 1)
+                process_inbox_entries_on_engine(self.engine, list(mailboxes[dev_a]), allow_bg=True)
+                self.assertFalse(self.vault.has_bg_sync_access)
+                # Further pull attempt from B is rejected locally as untrusted
+                cat5 = engine_b.fetch_peer_catalog(dev_a, timeout_sec=3.0)
+                self.assertFalse(cat5["ok"])
+                self.assertEqual(cat5.get("code"), "DEVICE_UNTRUSTED")
+        finally:
+            engine_b.close()
+            vault_b.force_clear_memory()
+
 
 if __name__ == "__main__":
     unittest.main()
