@@ -77,9 +77,9 @@ def _extract_js_function(src: str, signature_prefix: str) -> str:
 class V211IdleStageTests(unittest.TestCase):
     def test_version_bumped_to_2_1_1(self) -> None:
         version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version_text, "4.9.18")
-        self.assertEqual(runnote.__version__, "4.9.18")
-        self.assertEqual(read_app_version(), "4.9.18")
+        self.assertEqual(version_text, "4.9.19")
+        self.assertEqual(runnote.__version__, "4.9.19")
+        self.assertEqual(read_app_version(), "4.9.19")
 
     def test_lf_line_endings_and_module_size_caps(self) -> None:
         checked_paths = [
@@ -317,9 +317,10 @@ class V211IdleStageTests(unittest.TestCase):
         self.assertIn("callPy('save_asset', dataUrl, mime, noteId)", bridge_js)
         self.assertIn("IS_MAC ? '润记 macOS' : '润记 Windows'", bridge_js)
 
-        # 4. sync_modal.js early-state guards & pollBusy re-entrancy protection
+        # 4. sync_modal.js + sync_share_dock.js early-state guards & pollBusy re-entrancy protection
+        share_dock_js = (REPO_ROOT / "web" / "js" / "sync_share_dock.js").read_text(encoding="utf-8")
         self.assertGreaterEqual(sync_js.count("if (!state)"), 3)
-        self.assertGreaterEqual(sync_js.count("if (pollBusy) return;"), 2)
+        self.assertGreaterEqual((sync_js + "\n" + share_dock_js).count("if (pollBusy) return;"), 2)
 
         # 5. history_preview.js & ocr_studio.js lock/switch epoch & sketch pointer capture guards
         self.assertIn("reqSeq !== previewReqSeq || !state?.status?.unlocked || state.openSeq !== startOpenSeq", hist_js)

@@ -68,12 +68,25 @@ class SyncLanApiMixin:
                 from ..sync_engine import SyncEngine
 
                 self._sync_engine = SyncEngine(self._vault)
+                self._sync_engine.set_inbox_badge_callback(self._push_inbox_badge_to_ui)
             return self._sync_engine
+
+    def _push_inbox_badge_to_ui(self, count: int) -> None:
+        win = getattr(self, "_window", None)
+        if win is None or not getattr(self._vault, "is_unlocked", False):
+            return
+        with contextlib.suppress(Exception):
+            win.evaluate_js(f"window.__runnoteOnSyncInbox?.({max(0, int(count))})")
 
     def _prune_sync_devices_bg(self) -> None:
         with contextlib.suppress(Exception):
             if self._vault.is_unlocked:
                 self._get_sync_engine().prune_inactive_devices(force=True)
+
+    def _start_sync_bg_watcher(self) -> None:
+        with contextlib.suppress(Exception):
+            if self._vault.is_unlocked:
+                self._get_sync_engine().start_bg_watcher()
 
     def _cancel_autopush_timer(self, note_id: str) -> None:
         with self._lock:
@@ -254,6 +267,18 @@ class SyncLanApiMixin:
             return res
 
         return self._run_sync(_do, stage="pull_inbox")
+
+    def sync_fetch_peer_catalog(self, device_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.fetch_peer_catalog(device_id or ""), stage="fetch_peer_catalog")
+
+    def sync_pull_peer_notes(self, device_id: str = "", note_ids: list[str] | None = None) -> dict[str, Any]:
+        def _do(e):
+            res = e.pull_peer_notes(device_id or "", list(note_ids or []))
+            if res.get("ok") and "count" not in res:
+                res["count"] = len(res.get("imported") or [])
+            return res
+
+        return self._run_sync(_do, stage="pull_peer_notes")
 
     # ---- Backup, Data Dir & Diagnostics Export ----
 

@@ -1425,6 +1425,7 @@ def apply_incoming_sync_note_in_vault(
     sender_platform: str = "",
     incoming_meta: dict[str, Any] | None = None,
     snapshot_cb: Any = None,
+    record_peer: bool = True,
 ) -> dict[str, Any]:
     """Deterministic 3-way merge for cross-platform note sync."""
     meta = incoming_meta or {}
@@ -1499,10 +1500,10 @@ def apply_incoming_sync_note_in_vault(
             "rev": inc_rev,
             "contentHash": saved_hash,
             "baseHash": saved_hash,
-            "lastModifiedBy": peer_key,
+            "lastModifiedBy": peer_key if record_peer else "",
             "ocrAssetIds": list(dict.fromkeys(inc_ocr_aids)),
             "ocrText": inc_ocr_text[:4000],
-            "peers": {peer_key: peer_record},
+            "peers": {peer_key: peer_record} if record_peer else {},
         }
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(created, dek, kind=KIND_NOTE, file_id=note_id))
         vault._index[note_id] = make_index_entry(created, prev_ocr_text=inc_ocr_text)
@@ -1518,6 +1519,14 @@ def apply_incoming_sync_note_in_vault(
     last_synced_hash = str(prev_peer.get("lastSyncedHash") or local_sync.get("baseHash") or "")
     peer_last_hash = str(prev_peer.get("peerLastHash") or "")
 
+    def _finish_peer(shash: str, srev: int) -> dict[str, Any]:
+        if not record_peer:
+            return public_summary(vault._index[note_id])
+        return vault.record_note_synced(
+            note_id, peer_key, sender_label, sender_platform,
+            synced_hash=shash, peer_last_hash=inc_hash, synced_rev=srev, synced_asset_ids=present_aids,
+        )
+
     if (
         inc_hash == local_hash
         or inc_norm_hash == local_hash
@@ -1528,12 +1537,7 @@ def apply_incoming_sync_note_in_vault(
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(local_note, dek, kind=KIND_NOTE, file_id=note_id))
         if inc_ocr_text:
             vault.update_note_ocr_text(note_id, inc_ocr_text, append=True)
-        summary = vault.record_note_synced(
-            note_id, peer_key, sender_label, sender_platform,
-            synced_hash=local_hash, peer_last_hash=inc_hash, synced_rev=max(local_sync["rev"], inc_rev),
-            synced_asset_ids=present_aids,
-        )
-        return {"action": "unchanged", "note": vault.get_note(note_id), "summary": summary}
+        return {"action": "unchanged", "note": vault.get_note(note_id), "summary": _finish_peer(local_hash, max(local_sync["rev"], inc_rev))}
 
     local_clean_since_sync = bool(last_synced_hash and local_hash == last_synced_hash)
     known_clean_bases = {h for h in (local_hash, last_synced_hash, peer_last_hash) if h}
@@ -1584,12 +1588,7 @@ def apply_incoming_sync_note_in_vault(
         if hasattr(vault, "_fts"):
             vault._fts.upsert_note(vault._index[note_id], note=merged_note, vault=vault)
         vault._persist_index()
-        summary = vault.record_note_synced(
-            note_id, peer_key, sender_label, sender_platform,
-            synced_hash=saved_hash, peer_last_hash=inc_hash, synced_rev=merged_sync["rev"],
-            synced_asset_ids=present_aids,
-        )
-        return {"action": "updated", "note": vault.get_note(note_id), "summary": summary}
+        return {"action": "updated", "note": vault.get_note(note_id), "summary": _finish_peer(saved_hash, merged_sync["rev"])}
 
     if snapshot_cb is not None:
         snapshot_cb(note_id, label="冲突前")
@@ -1642,12 +1641,7 @@ def apply_incoming_sync_note_in_vault(
         if hasattr(vault, "_fts"):
             vault._fts.upsert_note(vault._index[note_id], note=main_note, vault=vault)
         vault._persist_index()
-        main_summary = vault.record_note_synced(
-            note_id, peer_key, sender_label, sender_platform,
-            synced_hash=saved_hash, peer_last_hash=inc_hash, synced_rev=main_sync["rev"],
-            synced_asset_ids=present_aids,
-        )
-        return {"action": "conflict", "note": vault.get_note(note_id), "summary": main_summary, "conflictCopy": conflict_summary}
+        return {"action": "conflict", "note": vault.get_note(note_id), "summary": _finish_peer(saved_hash, main_sync["rev"]), "conflictCopy": conflict_summary}
 
     copy_payload = {
         "type": inc["type"],
@@ -1661,9 +1655,4 @@ def apply_incoming_sync_note_in_vault(
         "ocrText": inc_ocr_text,
     }
     _, conflict_summary = vault.create_note(copy_payload)
-    main_summary = vault.record_note_synced(
-        note_id, peer_key, sender_label, sender_platform,
-        synced_hash=inc_hash, peer_last_hash=inc_hash, synced_rev=max(local_sync["rev"], inc_rev),
-        synced_asset_ids=present_aids,
-    )
-    return {"action": "conflict", "note": vault.get_note(note_id), "summary": main_summary, "conflictCopy": conflict_summary}
+    return {"action": "conflict", "note": vault.get_note(note_id), "summary": _finish_peer(inc_hash, max(local_sync["rev"], inc_rev)), "conflictCopy": conflict_summary}

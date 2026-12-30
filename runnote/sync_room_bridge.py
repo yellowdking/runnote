@@ -1159,6 +1159,8 @@ def _run_responder_pair_session(
         if still_current:
             with contextlib.suppress(Exception):
                 engine._persist_state()
+            with contextlib.suppress(Exception):
+                engine.start_bg_watcher()
             if getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "update_peer_label"):
                 with contextlib.suppress(Exception):
                     engine._vault.update_peer_label(peer_id, peer_label)
@@ -1223,6 +1225,7 @@ def accept_bare_room_code_on_engine(
     raw_code: str,
     *,
     label: str = "",
+    expected_purpose: str = "",
     fallback_default: str = "连接失败",
 ) -> dict[str, Any] | None:
     """Join a bare 8-char room code once, inspect `M1.purpose`, and route to
@@ -1294,6 +1297,13 @@ def accept_bare_room_code_on_engine(
         return {"ok": False, "error": _map_sync_error({"code": "ERR_CRYPTO_HANDSHAKE_FAILED"}, fallback_default)}
 
     purpose = str(m1.get("purpose") or "").strip().lower()
+    want_purpose = (expected_purpose or "").strip().lower()
+    if want_purpose == "pair" and purpose in ("oneshot", "direct"):
+        _close_room_best_effort(client, room_id, room_token, "cancelled")
+        return {"ok": False, "code": "PURPOSE_MISMATCH", "error": "这是笔记接收码，请到接收页接收"}
+    if want_purpose == "oneshot" and purpose == "pair":
+        _close_room_best_effort(client, room_id, room_token, "cancelled")
+        return {"ok": False, "code": "PURPOSE_MISMATCH", "error": "这是设备配对码，请到设备页配对"}
     if purpose in ("oneshot", "direct"):
         out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_recv_{os.getpid()}_"))
         with contextlib.suppress(OSError):

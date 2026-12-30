@@ -93,6 +93,7 @@ class VaultManager:
         self._history_min_interval_sec = float(history_min_interval_sec)
         self._history_max_per_note = max(1, int(history_max_per_note))
         self._dek: bytearray | None = None
+        self._bg_sync_dek: bytearray | None = None
         self._manifest: dict[str, Any] | None = None
         self._config: dict[str, Any] = default_config()
         self._index: dict[str, dict[str, Any]] = {}
@@ -102,10 +103,7 @@ class VaultManager:
         self._last_trash_purge_mono: float = 0.0
 
     def _migrate_legacy_data_dir(self) -> None:
-        """Seamlessly migrate legacy sibling RunNoteData -> RunNoteConfig on upgrade."""
-        if self.data_dir.name != "RunNoteConfig":
-            return
-        if (self.data_dir / "vault.json").is_file():
+        if self.data_dir.name != "RunNoteConfig" or (self.data_dir / "vault.json").is_file():
             return
         legacy_dir = self.data_dir.parent / "RunNoteData"
         if not (legacy_dir / "vault.json").is_file():
@@ -116,9 +114,8 @@ class VaultManager:
                 return
             self.data_dir.mkdir(parents=True, exist_ok=True)
             for item in list(legacy_dir.iterdir()):
-                dest = self.data_dir / item.name
-                if not dest.exists():
-                    shutil.move(str(item), str(dest))
+                if not (self.data_dir / item.name).exists():
+                    shutil.move(str(item), str(self.data_dir / item.name))
             if not any(legacy_dir.iterdir()):
                 legacy_dir.rmdir()
         except OSError:
@@ -127,6 +124,10 @@ class VaultManager:
     @property
     def is_unlocked(self) -> bool:
         return self._dek is not None
+
+    @property
+    def has_bg_sync_access(self) -> bool:
+        return self._dek is not None or self._bg_sync_dek is not None
 
     @property
     def exists(self) -> bool:
@@ -365,6 +366,8 @@ class VaultManager:
             self._ensure_dirs()
             self._sweep_orphan_tmp_files()
             zero_bytearray(self._dek)
+            zero_bytearray(self._bg_sync_dek)
+            self._bg_sync_dek = None
             self._manifest = manifest
             self._dek = bytearray(dek_buf)
         finally:
@@ -448,10 +451,16 @@ class VaultManager:
         self._persist_index()
 
     @_synchronized
-    def lock(self) -> dict[str, Any]:
+    def lock(self, *, preserve_bg_sync: bool = False) -> dict[str, Any]:
         manifest = self._manifest or self._read_manifest()
         if manifest and manifest.get("authMode") == "local":
             raise PermissionError("尚未设置密码")
+        if preserve_bg_sync and self._dek is not None:
+            zero_bytearray(self._bg_sync_dek)
+            self._bg_sync_dek = bytearray(self._dek)
+        else:
+            zero_bytearray(self._bg_sync_dek)
+            self._bg_sync_dek = None
         zero_bytearray(self._dek)
         self._dek = None
         self._index = {}
@@ -463,10 +472,18 @@ class VaultManager:
         return self.status()
 
     @_synchronized
+    def clear_bg_sync_key(self) -> None:
+        """Immediately wipe the background read-only sync key retained across UI lock."""
+        zero_bytearray(self._bg_sync_dek)
+        self._bg_sync_dek = None
+
+    @_synchronized
     def force_clear_memory(self) -> None:
         """Clear decrypted key and RAM cache unconditionally (used on shutdown/restore)."""
         zero_bytearray(self._dek)
         self._dek = None
+        zero_bytearray(self._bg_sync_dek)
+        self._bg_sync_dek = None
         self._index = {}
         self._fts.clear()
         self._unlocked_note_ids.clear()
@@ -1311,6 +1328,7 @@ class VaultManager:
         sender_platform: str = "",
         incoming_meta: dict[str, Any] | None = None,
         snapshot_cb: Any = None,
+        record_peer: bool = True,
     ) -> dict[str, Any]:
         """Deterministic 3-way merge for cross-platform note sync."""
         dek = self._require_unlocked()
@@ -1323,6 +1341,7 @@ class VaultManager:
             sender_platform=sender_platform,
             incoming_meta=incoming_meta,
             snapshot_cb=snapshot_cb,
+            record_peer=record_peer,
         )
 
     @_synchronized
@@ -1466,68 +1485,62 @@ class VaultManager:
         active.sort(key=self._sort_key)
         return active
 
-    # ---- Sync State ----
+    # ---- Sync State & Scoped Background Peer-Pull Read-Only Access ----
+
+    def _require_bg_sync_dek(self) -> bytearray:
+        dek = self._dek if self._dek is not None else self._bg_sync_dek
+        if dek is None:
+            raise VaultLockedError("尚未解锁")
+        return dek
 
     @_synchronized
     def save_sync_state(self, blob: bytes) -> None:
-        dek = self._require_unlocked()
-        encrypted = encrypt_envelope(blob, dek, kind=KIND_SYNC_STATE, file_id="sync_state", compress=True)
-        atomic_write_bytes(self.sync_state_path, encrypted)
+        from .domains.sync_devices import bg_save_sync_state_in_vault as _sv
+        _sv(self, self._require_unlocked(), blob)
 
     @_synchronized
     def load_sync_state(self) -> bytes | None:
-        dek = self._require_unlocked()
-        if not self.sync_state_path.is_file():
-            return None
-        try:
-            return decrypt_envelope(self.sync_state_path.read_bytes(), dek, expected_kind=KIND_SYNC_STATE, file_id="sync_state")
-        except VaultCorruptionError:
-            return None
+        from .domains.sync_devices import bg_load_sync_state_from_vault as _ld
+        return _ld(self, self._require_unlocked())
+
+    @_synchronized
+    def bg_save_sync_state(self, blob: bytes) -> None:
+        from .domains.sync_devices import bg_save_sync_state_in_vault as _sv
+        _sv(self, self._require_bg_sync_dek(), blob)
+
+    @_synchronized
+    def bg_load_sync_state(self) -> bytes | None:
+        from .domains.sync_devices import bg_load_sync_state_from_vault as _ld
+        return _ld(self, self._require_bg_sync_dek())
+
+    @_synchronized
+    def bg_list_pullable_catalog(self) -> list[dict[str, Any]]:
+        from .domains.sync_devices import bg_list_pullable_catalog_from_vault as _cat
+        return _cat(self, self._require_bg_sync_dek())
+
+    @_synchronized
+    def bg_get_pullable_note(self, note_id: str) -> tuple[dict[str, Any], str]:
+        from .domains.sync_devices import bg_get_pullable_note_from_vault as _get
+        return _get(self, self._require_bg_sync_dek(), note_id)
+
+    @_synchronized
+    def bg_get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
+        return read_encrypted_asset_file(self.assets_dir, self._require_bg_sync_dek(), asset_id)
 
     # ---- Assets & Orphan GC ----
 
     @_synchronized
     def save_asset_bytes(self, raw_bytes: bytes, mime: str = "application/octet-stream") -> tuple[str, str]:
-        dek = self._require_unlocked()
-        return save_encrypted_asset_bytes(self.assets_dir, dek, raw_bytes, mime=mime)
+        return save_encrypted_asset_bytes(self.assets_dir, self._require_unlocked(), raw_bytes, mime=mime)
 
     @_synchronized
     def save_asset(self, data_url: str, mime: str = "image/png") -> tuple[str, str]:
-        dek = self._require_unlocked()
-        return save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime)
+        return save_encrypted_asset_file(self.assets_dir, self._require_unlocked(), data_url, mime=mime)
 
     @_synchronized
-    def replace_note_asset(
-        self, note_id: str, old_asset_id: str, data_url: str, mime: str = "image/jpeg", *, mark_ocr_indexed: bool = True
-    ) -> dict[str, Any]:
-        """Save rectified image as a new immutable SHA-256 asset and atomically update `note_id`."""
-        dek = self._require_unlocked()
-        old_aid = str(old_asset_id or "").strip().lower()
-        new_aid, detected_mime = save_encrypted_asset_file(self.assets_dir, dek, data_url, mime=mime or "image/jpeg")
-        note = self.get_note(note_id)
-        pre_snapshot_note = copy.deepcopy(note)
-        content = note.get("content") if isinstance(note.get("content"), dict) else {}
-        changed = False
-        if old_aid and new_aid != old_aid:
-            for str_key in ("html", "markdown", "body", "bodyHtml"):
-                val = content.get(str_key)
-                if isinstance(val, str) and old_aid in val:
-                    content[str_key], changed = val.replace(old_aid, new_aid), True
-            for emb in (content.get("embeds") if isinstance(content.get("embeds"), list) else []):
-                if isinstance(emb, dict):
-                    for ekey in ("snapshotAssetId", "assetId"):
-                        if str(emb.get(ekey) or "").lower() == old_aid:
-                            emb[ekey], changed = new_aid, True
-        note["content"] = content
-        if changed:
-            self._write_history_snapshot(pre_snapshot_note, label="替换原图前", auto=False)
-            _, summary = self.save_note(note, skip_auto_history=True)
-        else:
-            prev_entry = self._index.get(note_id)
-            summary = public_summary(prev_entry) if prev_entry else {}
-        if mark_ocr_indexed:
-            self.record_note_ocr_asset(note_id, new_aid)
-        return {"newAssetId": new_aid, "oldAssetId": old_aid, "mime": detected_mime, "note": self.get_note(note_id), "summary": summary}
+    def replace_note_asset(self, note_id: str, old_asset_id: str, data_url: str, mime: str = "image/jpeg", *, mark_ocr_indexed: bool = True) -> dict[str, Any]:
+        from .domains.sync_devices import replace_note_asset_in_vault as _rep
+        return _rep(self, self._require_unlocked(), note_id, old_asset_id, data_url, mime=mime, mark_ocr_indexed=mark_ocr_indexed)
 
     @_synchronized
     def get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:
@@ -1554,42 +1567,6 @@ class VaultManager:
 
     @_synchronized
     def restore_backup(self, src_path: str | Path) -> dict[str, Any]:
-        staged_files = validate_and_stage_restore_archive(self.data_dir, src_path)
+        from .domains.sync_devices import restore_backup_in_vault
 
-        self._ensure_dirs()
-        if self.exists:
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            self.export_backup(self.backups_dir / f"pre_restore_{ts}.rnbak")
-
-        for d in (self.notes_dir, self.assets_dir, self.history_dir):
-            if d.is_dir():
-                for item in d.iterdir():
-                    if item.is_dir():
-                        shutil.rmtree(item, ignore_errors=True)
-                    elif item.is_file():
-                        item.unlink()
-        for p in (self.config_path, self.index_path, self.manifest_path, self.sync_state_path, self.doc_text_cache_path):
-            if p.is_file():
-                p.unlink()
-
-        manifest_resolved = self.manifest_path.resolve()
-        manifest_items: list[tuple[Path, bytes]] = []
-        body_items: list[tuple[Path, bytes]] = []
-        for target, blob in staged_files:
-            if target.resolve() == manifest_resolved:
-                manifest_items.append((target, blob))
-            else:
-                body_items.append((target, blob))
-
-        for target, blob in body_items:
-            atomic_write_bytes(target, blob)
-        for target, blob in manifest_items:
-            atomic_write_bytes(target, blob, mode=0o600)
-        self._tighten_posix_perms()
-
-        self.force_clear_memory()
-        status = self.status()
-        if status.get("authMode") == "local":
-            self.unlock("")
-            return {"status": self.status(), "needsUnlock": False}
-        return {"status": status, "needsUnlock": True}
+        return restore_backup_in_vault(self, src_path, atomic_write_fn=atomic_write_bytes)

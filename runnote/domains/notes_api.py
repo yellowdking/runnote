@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import html as html_lib
 import re
 import sys
@@ -113,6 +114,7 @@ class NotesApiMixin:
             self._maybe_auto_local_snapshot()
             if self._vault.sync_state_path.is_file():
                 threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
+                threading.Thread(target=self._start_sync_bg_watcher, daemon=True).start()
         return res
 
     def lock_vault(self) -> dict[str, Any]:
@@ -125,12 +127,19 @@ class NotesApiMixin:
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()
             self._cleanup_staged_doc_dirs()
+            keep_bg_sync = False
+            if self._sync_engine is not None:
+                with contextlib.suppress(Exception):
+                    keep_bg_sync = bool(self._sync_engine.has_bg_sync_targets())
+            elif self._vault.sync_state_path.is_file():
+                with contextlib.suppress(Exception):
+                    keep_bg_sync = bool(self._get_sync_engine().has_bg_sync_targets())
             if self._sync_engine is not None:
                 try:
-                    self._sync_engine.lock()
+                    self._sync_engine.lock(keep_bg_watch=keep_bg_sync)
                 except Exception:
-                    pass
-            st = self._vault.lock()
+                    keep_bg_sync = False
+            st = self._vault.lock(preserve_bg_sync=keep_bg_sync)
             diag_logger.record("VAULT", "VAULT-LOCK", "lock_vault", ok=True)
             return {"ok": True, "status": st}
 

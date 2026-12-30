@@ -898,30 +898,32 @@ class TestSyncEngineMocked(unittest.TestCase):
             self.assertTrue(chk["ok"])
             self.assertEqual(chk["count"], 0)
 
-        # 3. Unpaired device share_note: pair_offer -> auto-sends note on paired!
-        helper = Path(self._tmp.name) / "fake_share_pair.py"
+        # 3. Unpaired device share_note: strictly one-shot send (NEVER implicitly pairs!)
+        helper = Path(self._tmp.name) / "fake_share_oneshot.py"
         helper.write_text(
             "\n".join(
                 [
                     "import json, time",
-                    "print(json.dumps({'type':'event','event':'offer_ready','pair_uri':'synctool://pair?r=ABCD1234#s=XYZ','display_code':'ABCD-1234','expires_at':1999999999}), flush=True)",
+                    "print(json.dumps({'type':'event','event':'offer_ready','pair_uri':'synctool://pair?r=ABCD1234&p=oneshot#s=XYZ','display_code':'ABCD-1234','expires_at':1999999999}), flush=True)",
                     "time.sleep(0.15)",
-                    "print(json.dumps({'type':'result','data':{'device_id':'dev_new_phone','label':'新手机','platform':'android','paired_at':1700000002}}), flush=True)",
+                    "print(json.dumps({'type':'result','data':{'mode':'pipe','msg_id':'9'*32,'total_bytes':256}}), flush=True)",
                 ]
             ),
             encoding="utf-8",
         )
         orig_popen = subprocess.Popen
+        spawned_cmds: list[list[str]] = []
 
         def fake_popen(cmd, **kwargs):
+            spawned_cmds.append(list(cmd))
             return orig_popen([sys.executable, str(helper)], **{k: v for k, v in kwargs.items() if k != "creationflags"})
 
-        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen), mock.patch(
-            "runnote.sync_engine.subprocess.run", side_effect=fake_paired_run
-        ):
+        with mock.patch("runnote.sync_engine.subprocess.Popen", side_effect=fake_popen):
             started = self.engine.share_note(note["id"], device_id="", mode="qr")
             self.assertTrue(started["ok"])
-            self.assertEqual(started["phase"], "matching")
+            self.assertEqual(started["kind"], "oneshot")
+            self.assertTrue(any("--oneshot" in c for c in spawned_cmds))
+            self.assertFalse(any("pair" in c and "offer" in c for c in spawned_cmds))
             sid = started["sessionId"]
             deadline = time.time() + 4.0
             cur = started
@@ -929,8 +931,7 @@ class TestSyncEngineMocked(unittest.TestCase):
                 time.sleep(0.05)
                 cur = self.engine.pair_poll(sid)
             self.assertEqual(cur["state"], "sent")
-            self.assertEqual(cur["phase"], "sent")
-            self.assertEqual(cur["device"]["label"], "新手机")
+            self.assertIsNone(cur.get("device"))
 
     def test_list_revoke_devices_and_oneshot_cancel(self) -> None:
         self._seed_keystore()
@@ -1147,23 +1148,14 @@ class TestRealSynctoolBinary(unittest.TestCase):
     def test_adaptive_pair_and_oneshot_routing(self) -> None:
         engine = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
         try:
-            with (
-                mock.patch.object(engine, "recv_oneshot", return_value={"ok": True, "kind": "recv"}) as m_recv,
-                mock.patch.object(engine, "pair_accept", wraps=engine.pair_accept),
-            ):
-                res1 = engine.pair_accept("synctool://oneshot?r=ABCD1234&m=1&v=1#s=0123456789abcdefghijkl")
-                self.assertTrue(res1["ok"])
-                self.assertEqual(res1["kind"], "recv")
-                m_recv.assert_called_once()
+            # Strict separation: pair_accept rejects oneshot URIs, recv_oneshot rejects pair URIs!
+            res1 = engine.pair_accept("synctool://oneshot?r=ABCD1234&m=1&v=1#s=0123456789abcdefghijkl")
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1.get("code"), "PURPOSE_MISMATCH")
 
-            with (
-                mock.patch.object(engine, "pair_accept", return_value={"ok": True, "kind": "pair_accept"}) as m_pair,
-                mock.patch.object(engine, "recv_oneshot", wraps=engine.recv_oneshot),
-            ):
-                res2 = engine.recv_oneshot("synctool://pair?r=ABCD1234&m=1&p=pair&v=1#s=0123456789abcdefghijkl")
-                self.assertTrue(res2["ok"])
-                self.assertEqual(res2["kind"], "pair_accept")
-                m_pair.assert_called_once()
+            res2 = engine.recv_oneshot("synctool://pair?r=ABCD1234&m=1&p=pair&v=1#s=0123456789abcdefghijkl")
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2.get("code"), "PURPOSE_MISMATCH")
         finally:
             engine.close()
 
@@ -1420,6 +1412,178 @@ class TestRealSynctoolBinary(unittest.TestCase):
             dl_target = download_synctool_binary(force=True)
         self.assertEqual(dl_target.parts[-5:], ("Library", "Application Support", "RunNote", "bin", "synctool"))
         self.assertTrue(any(cmd[:4] == ["/usr/bin/codesign", "-f", "-s", "-"] for cmd in codesign_cmds))
+
+
+class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
+    """Tests for mutual peer-pull, privacy-lock exclusion, locked silent responder, and mutual unpair."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name) / "vault_data"
+        self.vault = VaultManager(self.data_dir, kdf_params=FAST_KDF)
+        self.vault.init_vault("password", "MasterPass123!")
+        self.fake_bin = Path(self._tmp.name) / "fake_synctool.exe"
+        self.fake_bin.write_text("stub", encoding="utf-8")
+        self.engine = SyncEngine(self.vault, bin_path=self.fake_bin)
+
+    def tearDown(self) -> None:
+        self.engine.close()
+        self.vault.force_clear_memory()
+        self._tmp.cleanup()
+
+    def _seed_paired(self, peer_id: str = "b" * 32, peer_label: str = "润记 Android") -> None:
+        cfg_dir = self.engine._ensure_hydrated()
+        (cfg_dir / "keystore.json").write_text(
+            json.dumps(
+                {
+                    "device_id": "a" * 32,
+                    "local_label": "润记 Windows",
+                    "relays": {"r1": {"endpoint": "https://relay.example:443", "is_default": True}},
+                    "devices": {
+                        peer_id: {"label": peer_label, "platform": "android", "revoked": False},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.engine._write_sync_meta(cfg_dir, {"relayMode": "custom", "deviceId": "a" * 32, "deviceLabel": "润记 Windows"})
+        self.engine._persist_state()
+
+    def test_locked_vault_blocks_local_ui_but_serves_pullable_catalog_and_hides_locked_notes(self) -> None:
+        self._seed_paired()
+        n_open, _ = self.vault.create_note({"type": "text", "title": "普通笔记", "content": {"html": "<p>公开内容</p>", "embeds": []}})
+        n_trash, _ = self.vault.create_note({"type": "text", "title": "已删笔记", "content": {"html": "<p>trash</p>", "embeds": []}})
+        self.vault.delete_note(n_trash["id"], permanent=False)
+        n_secret, _ = self.vault.create_note({"type": "text", "title": "私密密码本", "content": {"html": "<p>机密</p>", "embeds": []}})
+        # Lock vault via RunNoteApi preserving background read-only sync for paired devices
+        api = RunNoteApi(self.vault)
+        api._sync_engine = self.engine
+        self.assertTrue(api.set_note_lock(n_secret["id"], "Secret99!")["ok"])
+        lock_res = api.lock_vault()
+        self.assertTrue(lock_res["ok"])
+        self.assertFalse(self.vault.is_unlocked)
+        self.assertTrue(self.vault.has_bg_sync_access)
+
+        # Local UI API MUST remain strictly locked!
+        self.assertFalse(api.list_notes()["ok"])
+        self.assertEqual(api.list_notes().get("code"), "VAULT_LOCKED")
+        self.assertFalse(api.get_note(n_open["id"])["ok"])
+
+        # Background pullable catalog works silently while locked, EXCLUDING trashed & privacy-locked notes!
+        cat = self.vault.bg_list_pullable_catalog()
+        cat_ids = {item["id"] for item in cat}
+        self.assertIn(n_open["id"], cat_ids)
+        self.assertNotIn(n_trash["id"], cat_ids)
+        self.assertNotIn(n_secret["id"], cat_ids)
+
+        # Direct bg_get_pullable_note succeeds for normal note, HARD-REJECTS privacy-locked & trashed notes!
+        got_note, _ = self.vault.bg_get_pullable_note(n_open["id"])
+        self.assertEqual(got_note["title"], "普通笔记")
+        with self.assertRaises(PermissionError):
+            self.vault.bg_get_pullable_note(n_secret["id"])
+        with self.assertRaises(PermissionError):
+            self.vault.bg_get_pullable_note(n_trash["id"])
+
+        # Process incoming `catalog_req` and `note_req` from paired peer while vault UI is LOCKED
+        sent_frames: list[tuple[list[str], dict, Path | None]] = []
+
+        def fake_cli(cmd, **kwargs):
+            if "recv" in cmd and "--item" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": []}}) + "\n", stderr="")
+            if "send" in cmd:
+                meta_path = Path(cmd[cmd.index("--inline-json") + 1])
+                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                cat_blob = None
+                for i, tok in enumerate(cmd):
+                    if tok == "--file" and i + 1 < len(cmd) and cmd[i + 1].endswith(":catalog"):
+                        cat_blob = json.loads(Path(cmd[i + 1].rsplit(":", 1)[0]).read_text(encoding="utf-8"))
+                sent_frames.append((list(cmd), meta_obj, cat_blob))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "1" * 32, "item_id": "itm_resp", "total_bytes": 128}}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+        from runnote.domains.peer_pull import process_inbox_entries_on_engine
+
+        now_s = int(time.time())
+        req_entries = [
+            {
+                "item_id": "itm_cat_req",
+                "manifest": {
+                    "schema": "runnote.pull.v1",
+                    "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                    "inline_payload": {"op": "catalog_req", "reqId": "req_cat_1", "requestedAt": now_s},
+                },
+            },
+            {
+                "item_id": "itm_note_req",
+                "manifest": {
+                    "schema": "runnote.pull.v1",
+                    "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                    "inline_payload": {"op": "note_req", "reqId": "req_note_1", "noteIds": [n_open["id"], n_secret["id"]], "requestedAt": now_s},
+                },
+            },
+        ]
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_cli):
+            user_items, _ = process_inbox_entries_on_engine(self.engine, req_entries, allow_bg=True)
+
+        self.assertEqual(user_items, [])
+        # Verify catalog_resp omitted secret & trashed notes
+        cat_resps = [(m, b) for _, m, b in sent_frames if m.get("op") == "catalog_resp"]
+        self.assertEqual(len(cat_resps), 1)
+        resp_ids = {n["id"] for n in cat_resps[0][1]["notes"]}
+        self.assertIn(n_open["id"], resp_ids)
+        self.assertNotIn(n_secret["id"], resp_ids)
+        self.assertNotIn(n_trash["id"], resp_ids)
+
+        # Verify note_req sent ONLY n_open (with pullReqId) and skipped n_secret!
+        note_sends = [m for _, m, _ in sent_frames if m.get("pullReqId") == "req_note_1"]
+        self.assertEqual(len(note_sends), 1)
+        self.assertEqual(note_sends[0]["noteId"], n_open["id"])
+        done_frames = [m for _, m, _ in sent_frames if m.get("op") == "pull_done"]
+        self.assertEqual(len(done_frames), 1)
+        self.assertEqual(done_frames[0]["sentCount"], 1)
+        self.assertEqual(done_frames[0]["skippedCount"], 1)
+
+        # Full shutdown clears bg key immediately
+        api.shutdown()
+        self.assertFalse(self.vault.has_bg_sync_access)
+
+    def test_mutual_unpair_and_unpaired_oneshot_never_pollutes_peers(self) -> None:
+        self._seed_paired("c" * 32, "旧手机")
+        cli_ops: list[tuple[list[str], dict | None]] = []
+
+        def fake_unpair_cli(cmd, **kwargs):
+            inline_data = None
+            if "--inline-json" in cmd:
+                inline_data = json.loads(Path(cmd[cmd.index("--inline-json") + 1]).read_text(encoding="utf-8"))
+            cli_ops.append((list(cmd), inline_data))
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"ok": True}}) + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_unpair_cli):
+            res = self.engine.revoke_device("c" * 32, notify_peer=True)
+        self.assertTrue(res["ok"])
+        # Must emit `device_unpair` control frame BEFORE calling `device revoke`
+        self.assertGreaterEqual(len(cli_ops), 2)
+        self.assertEqual(cli_ops[0][1].get("op"), "device_unpair")
+        self.assertIn("revoke", cli_ops[1][0])
+
+        # Importing a one-shot note from an unpaired sender MUST NOT pollute syncMeta.peers!
+        note_dir = Path(self._tmp.name) / "os_note"
+        note_dir.mkdir()
+        (note_dir / "note.json").write_text(
+            json.dumps({"id": "oneshot-note-1", "type": "text", "title": "临时单次笔记", "content": {"html": "<p>hello</p>", "embeds": []}}),
+            encoding="utf-8",
+        )
+        imported = self.engine._import_pulled_parcel(
+            {
+                "schema": "runnote.note.v2",
+                "sender": {"device_id": "d" * 32, "label": "陌生设备", "platform": "android"},
+                "inline_payload": {"noteId": "oneshot-note-1", "title": "临时单次笔记", "noteType": "text"},
+            },
+            [str(note_dir / "note.json")],
+        )
+        self.assertEqual(len(imported), 1)
+        saved_note = self.vault.get_note("oneshot-note-1")
+        self.assertEqual(saved_note["syncMeta"]["peers"], {})
 
 
 if __name__ == "__main__":

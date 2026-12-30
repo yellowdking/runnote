@@ -947,16 +947,17 @@ def observe_verified_manifest_on_engine(
     *,
     fallback_ts: Any = 0,
     is_note_transfer: bool = False,
+    allow_bg: bool = False,
 ) -> dict[str, Any]:
     import contextlib
     import time
 
     info = extract_manifest_peer_info(manifest, fallback_ts=fallback_ts)
     sender_id = info["senderId"]
-    if not sender_id or not getattr(engine._vault, "is_unlocked", False):
+    if not sender_id or not (engine._can_access_sync_state() if allow_bg else getattr(engine._vault, "is_unlocked", False)):
         return info
     try:
-        cfg_dir = engine._ensure_hydrated()
+        cfg_dir = engine._ensure_hydrated(allow_bg=allow_bg)
         ks = engine._read_keystore_dict(cfg_dir)
         devices = ks.get("devices") if isinstance(ks.get("devices"), dict) else {}
         card_key = next(
@@ -981,7 +982,7 @@ def observe_verified_manifest_on_engine(
         if cand_label and msg_ts >= prev_lbl_ts:
             if cand_label != str(card.get("label") or "").strip():
                 engine._rename_paired_device_in_keystore(cfg_dir, card_key, cand_label)
-                if hasattr(engine._vault, "update_peer_label"):
+                if getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "update_peer_label"):
                     with contextlib.suppress(Exception):
                         engine._vault.update_peer_label(card_key, cand_label)
                 meta_dirty = True
@@ -999,7 +1000,7 @@ def observe_verified_manifest_on_engine(
 
         if meta_dirty:
             engine._write_sync_meta(cfg_dir, {"deviceLabelUpdatedAt": lbl_map, "deviceLastTransferAt": tx_map})
-            engine._persist_state()
+            engine._persist_state(allow_bg=allow_bg)
     except Exception:
         pass
     return info
@@ -1124,54 +1125,9 @@ def prune_inactive_devices_on_engine(
 
 
 def share_note_on_engine(engine: Any, note_id: str, device_id: str = "", mode: str = "qr") -> dict[str, Any]:
-    if not note_id:
-        return {"ok": False, "error": "请选择要分享的笔记"}
-    if engine.bin_path is None:
-        return {"ok": False, "error": "未检测到同步组件"}
-    init_res = engine._ensure_relay_initialized()
-    if not init_res.get("ok"):
-        return init_res
-    try:
-        engine._vault.get_note(note_id)
-    except FileNotFoundError:
-        return {"ok": False, "error": "找不到该笔记"}
+    from .domains.sync_devices import share_note_strict_on_engine
 
-    dev_id = (device_id or "").strip()
-    if dev_id:
-        ping_res = engine.ping()
-        if not ping_res.get("ok"):
-            return {"ok": False, "error": ping_res.get("error") or "无法连接中继服务"}
-        ks_label, ks_platform = engine._lookup_device_meta(dev_id)
-        send_res = engine.send_note(dev_id, note_id, peer_label=ks_label, peer_platform=ks_platform)
-        if not send_res.get("ok"):
-            return send_res
-        return {
-            "ok": True,
-            "state": "completed",
-            "phase": "sent",
-            "noteId": note_id,
-            "deviceId": dev_id,
-            "peerLabel": send_res.get("peerLabel") or ks_label or "已配对设备",
-            "latencyMs": int(ping_res.get("latencyMs") or 0),
-            "uploadedAssetCount": int(send_res.get("uploadedAssetCount") or 0),
-            "reusedAssetCount": int(send_res.get("reusedAssetCount") or 0),
-            "incremental": bool(send_res.get("incremental", False)),
-            "summary": send_res.get("summary"),
-        }
-
-    m = (mode or "qr").strip().lower()
-    if m not in ("qr", "sas"):
-        m = "qr"
-    args = ["pair", "offer", "--mode", m, "--include-relay"]
-    try:
-        sess = engine._spawn_session(
-            kind="pair_offer", mode=m, sub_args=args, pending_note_id=note_id, phase="matching", wait_ready_sec=10.0
-        )
-        return engine._serialize_session(sess)
-    except PermissionError as exc:
-        return {"ok": False, "error": str(exc)}
-    except Exception:
-        return {"ok": False, "error": "发起匹配失败"}
+    return share_note_strict_on_engine(engine, note_id, device_id=device_id, mode=mode)
 
 
 def push_note_on_engine(engine: Any, note_id: str, device_id: str = "") -> dict[str, Any]:
@@ -1229,6 +1185,7 @@ def push_note_on_engine(engine: Any, note_id: str, device_id: str = "") -> dict[
 def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
     import subprocess
     import threading
+    from .domains.peer_pull import process_inbox_entries_on_engine
 
     if engine.bin_path is None:
         return {"ok": False, "error": "未检测到同步组件"}
@@ -1240,37 +1197,7 @@ def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
         if rc != 0 or err_obj is not None:
             return {"ok": False, "error": _map_sync_error(err_obj, "获取收件箱失败")}
         engine._persist_state()
-        items: list[dict[str, Any]] = []
-        profile_iids: list[str] = []
-        for entry in data or []:
-            if not isinstance(entry, dict):
-                continue
-            iid = str(entry.get("item_id") or "")
-            manifest = entry.get("manifest") if isinstance(entry.get("manifest"), dict) else {}
-            minfo = engine._observe_verified_manifest(
-                manifest, fallback_ts=entry.get("created_at"), is_note_transfer=False
-            )
-            if minfo["isProfile"]:
-                if iid:
-                    with engine._lock:
-                        if iid not in engine._burning_items:
-                            engine._burning_items.add(iid)
-                            profile_iids.append(iid)
-                continue
-            inline = manifest.get("inline_payload") if isinstance(manifest.get("inline_payload"), dict) else {}
-            sender = manifest.get("sender") if isinstance(manifest.get("sender"), dict) else {}
-            eff_sender_label = str(minfo.get("effectiveLabel") or sender.get("label") or "已配对设备")
-            items.append(
-                {
-                    "itemId": iid,
-                    "title": str(inline.get("title") or "未命名笔记"),
-                    "noteType": str(inline.get("noteType") or "text"),
-                    "senderDeviceId": str(sender.get("device_id") or ""),
-                    "senderLabel": eff_sender_label,
-                    "createdAt": _ts_to_iso(entry.get("created_at") or manifest.get("created_at")),
-                    "size": int(entry.get("total_bytes") or 0),
-                }
-            )
+        items, profile_iids = process_inbox_entries_on_engine(engine, data or [], allow_bg=False)
         if profile_iids:
             with engine._lock:
                 ep = engine._closed_epoch
@@ -1487,6 +1414,8 @@ def stage_parcel_files_for_send(
     origin_device_id: str = "",
     origin_platform: str = "windows",
     known_asset_ids: set[str] | list[str] | None = None,
+    pull_req_id: str = "",
+    bg_read_mode: bool = False,
 ) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
     from .domains.incremental_sync import stage_parcel_files_for_send_impl
 
@@ -1498,6 +1427,8 @@ def stage_parcel_files_for_send(
         origin_device_id=origin_device_id,
         origin_platform=origin_platform,
         known_asset_ids=known_asset_ids,
+        pull_req_id=pull_req_id,
+        bg_read_mode=bg_read_mode,
     )
 
 
@@ -1507,7 +1438,8 @@ def import_pulled_parcel_into_vault(
     files: list[str],
     *,
     ext_to_mime: dict[str, str],
+    record_peer: bool = True,
 ) -> list[dict[str, Any]]:
     from .domains.incremental_sync import import_pulled_parcel_impl
 
-    return import_pulled_parcel_impl(vault, manifest, files, ext_to_mime=ext_to_mime)
+    return import_pulled_parcel_impl(vault, manifest, files, ext_to_mime=ext_to_mime, record_peer=record_peer)

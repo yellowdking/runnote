@@ -1086,6 +1086,8 @@ export const api = {
   sync_recv_oneshot: (uriOrCode = '') => callPy('sync_recv_oneshot', uriOrCode),
   sync_list_inbox: () => callPy('sync_list_inbox'),
   sync_pull_inbox: (itemId = null) => callPy('sync_pull_inbox', itemId),
+  sync_fetch_peer_catalog: (deviceId = '') => callPy('sync_fetch_peer_catalog', deviceId),
+  sync_pull_peer_notes: (deviceId = '', noteIds = []) => callPy('sync_pull_peer_notes', deviceId, noteIds),
 
   /* ---------- v2 托盘与速记 ---------- */
   quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),

@@ -19,10 +19,10 @@ _ASSET_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 
 def get_peer_known_assets_on_engine(engine: Any, dev_id: str) -> set[str]:
     pid = (dev_id or "").strip().lower()
-    if not pid or pid.startswith("peer:") or not getattr(engine._vault, "is_unlocked", False):
+    if not pid or pid.startswith("peer:") or not engine._can_access_sync_state():
         return set()
     try:
-        cfg_dir = engine._ensure_hydrated()
+        cfg_dir = engine._ensure_hydrated(allow_bg=True)
         pmap = engine._read_sync_meta(cfg_dir).get("peerKnownAssets")
         if not isinstance(pmap, dict):
             return set()
@@ -33,13 +33,13 @@ def get_peer_known_assets_on_engine(engine: Any, dev_id: str) -> set[str]:
 
 def record_peer_known_assets_on_engine(engine: Any, dev_id: str, asset_ids: list[str] | set[str]) -> None:
     pid = (dev_id or "").strip().lower()
-    if not pid or pid.startswith("peer:") or not asset_ids or not getattr(engine._vault, "is_unlocked", False):
+    if not pid or pid.startswith("peer:") or not asset_ids or not engine._can_access_sync_state():
         return
     clean_new = [str(a).strip().lower() for a in asset_ids if _ASSET_HEX64_RE.match(str(a).strip().lower())]
     if not clean_new:
         return
     try:
-        cfg_dir = engine._ensure_hydrated()
+        cfg_dir = engine._ensure_hydrated(allow_bg=True)
         meta = engine._read_sync_meta(cfg_dir)
         pmap = dict(meta.get("peerKnownAssets") or {})
         prev = [
@@ -62,11 +62,17 @@ def stage_parcel_files_for_send_impl(
     origin_device_id: str = "",
     origin_platform: str = "windows",
     known_asset_ids: set[str] | list[str] | None = None,
+    pull_req_id: str = "",
+    bg_read_mode: bool = False,
 ) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
     from ..qr_codec import _MIME_TO_EXT, collect_note_asset_ids
     from ..vault_codec import compute_note_content_hash, html_to_markdown
 
-    note = vault.get_note(note_id)
+    ocr_text = ""
+    if bg_read_mode and hasattr(vault, "bg_get_pullable_note"):
+        note, ocr_text = vault.bg_get_pullable_note(note_id)
+    else:
+        note = vault.get_note(note_id)
     eff_mime_to_ext = mime_to_ext if mime_to_ext is not None else _MIME_TO_EXT
     raw_aids = asset_ids if asset_ids is not None else collect_note_asset_ids(note)
     clean_asset_ids = list(dict.fromkeys(str(a).strip().lower() for a in raw_aids if _ASSET_HEX64_RE.match(str(a).strip().lower())))
@@ -100,7 +106,9 @@ def stage_parcel_files_for_send_impl(
             reused_asset_ids.append(aid)
             continue
         try:
-            if hasattr(vault, "get_asset_bytes"):
+            if bg_read_mode and hasattr(vault, "bg_get_asset_bytes"):
+                raw_bytes, mime = vault.bg_get_asset_bytes(aid)
+            elif hasattr(vault, "get_asset_bytes"):
                 raw_bytes, mime = vault.get_asset_bytes(aid)
             else:
                 data_url, mime = vault.get_asset(aid)
@@ -114,12 +122,12 @@ def stage_parcel_files_for_send_impl(
         file_specs.append((apath, "asset"))
         asset_metas.append({"assetId": aid, "sha256": aid, "mime": clean_mime or "application/octet-stream", "fileName": fname})
 
-    ocr_text = ""
-    if hasattr(vault, "get_note_ocr_text"):
-        with contextlib.suppress(Exception):
-            ocr_text = str(vault.get_note_ocr_text(note_id) or "")
-    elif isinstance(getattr(vault, "_index", None), dict):
-        ocr_text = str((vault._index.get(note_id) or {}).get("ocrText") or "")
+    if not bg_read_mode:
+        if hasattr(vault, "get_note_ocr_text"):
+            with contextlib.suppress(Exception):
+                ocr_text = str(vault.get_note_ocr_text(note_id) or "")
+        elif isinstance(getattr(vault, "_index", None), dict):
+            ocr_text = str((vault._index.get(note_id) or {}).get("ocrText") or "")
 
     sync_meta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
     inline_meta = {
@@ -144,6 +152,8 @@ def stage_parcel_files_for_send_impl(
         "ocrText": ocr_text[:4000],
         "ocrAssetIds": list(sync_meta.get("ocrAssetIds") or []),
     }
+    if pull_req_id:
+        inline_meta["pullReqId"] = str(pull_req_id).strip()[:64]
     meta_file = stage_dir / "meta.json"
     meta_file.write_text(json.dumps(inline_meta, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return stage_dir, meta_file, file_specs, inline_meta
@@ -155,6 +165,7 @@ def import_pulled_parcel_impl(
     files: list[str],
     *,
     ext_to_mime: dict[str, str],
+    record_peer: bool = True,
 ) -> list[dict[str, Any]]:
     from ..qr_codec import collect_note_asset_ids
 
@@ -236,14 +247,25 @@ def import_pulled_parcel_impl(
     reused_count = sum(1 for a in (inline.get("reusedAssetIds") or []) if str(a).strip().lower() in present_set)
 
     if hasattr(vault, "apply_incoming_sync_note"):
-        merge_res = vault.apply_incoming_sync_note(
-            note_payload,
-            sender_id=sender_id,
-            sender_label=sender_label,
-            sender_platform=sender_platform,
-            incoming_meta={**inline, "_presentAssetIds": present_asset_ids},
-            snapshot_cb=getattr(vault, "create_note_snapshot", None),
-        )
+        try:
+            merge_res = vault.apply_incoming_sync_note(
+                note_payload,
+                sender_id=sender_id,
+                sender_label=sender_label,
+                sender_platform=sender_platform,
+                incoming_meta={**inline, "_presentAssetIds": present_asset_ids},
+                snapshot_cb=getattr(vault, "create_note_snapshot", None),
+                record_peer=record_peer,
+            )
+        except TypeError:
+            merge_res = vault.apply_incoming_sync_note(
+                note_payload,
+                sender_id=sender_id,
+                sender_label=sender_label,
+                sender_platform=sender_platform,
+                incoming_meta={**inline, "_presentAssetIds": present_asset_ids},
+                snapshot_cb=getattr(vault, "create_note_snapshot", None),
+            )
         summary = merge_res["summary"]
         item: dict[str, Any] = {
             "id": summary["id"], "title": summary["title"], "type": summary["type"],
@@ -282,6 +304,8 @@ def send_note_on_engine(
     peer_platform: str = "",
     force_full: bool = False,
     schema: str = "runnote.note.v2",
+    pull_req_id: str = "",
+    bg_read_mode: bool = False,
 ) -> dict[str, Any]:
     import subprocess
     from ..qr_codec import _map_sync_error, _secure_delete_dir
@@ -296,31 +320,41 @@ def send_note_on_engine(
 
     stage_dir: Path | None = None
     try:
-        init_res = engine._ensure_relay_initialized()
+        init_res = engine._ensure_relay_initialized(allow_bg=bg_read_mode)
         if not init_res.get("ok"):
             return init_res
         stage_dir, meta_file, file_specs, inline_meta = engine._stage_note_for_send(
-            note_id, peer_device_id=dev_id, force_full=force_full,
+            note_id,
+            peer_device_id=dev_id,
+            force_full=force_full,
+            pull_req_id=pull_req_id,
+            bg_read_mode=bg_read_mode,
         )
         args = ["send", "--to", dev_id, "--schema", schema, "--inline-json", str(meta_file)]
+        if bg_read_mode or pull_req_id:
+            args = ["send", "--to", dev_id, "--mode", "spool", "--schema", schema, "--inline-json", str(meta_file)]
         for fpath, role in file_specs:
             args.extend(["--file", f"{fpath}:{role}"])
 
-        rc, _, data, err_obj = engine._run_cli(args, timeout=120.0)
+        rc, _, data, err_obj = engine._run_cli(args, timeout=120.0, allow_bg=bg_read_mode)
         if rc != 0 or err_obj is not None or not isinstance(data, dict):
+            if isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
+                with contextlib.suppress(Exception):
+                    engine.handle_peer_token_revoked(dev_id)
+                return {"ok": False, "code": "PEER_UNPAIRED", "error": "对方已解除配对，请重新配对"}
             return {"ok": False, "error": _map_sync_error(err_obj, "发送笔记失败")}
         all_aids = list(inline_meta.get("allAssetIds") or [])
         uploaded_cnt = int(inline_meta.get("assetCount") or 0)
         reused_cnt = len(inline_meta.get("reusedAssetIds") or [])
         record_peer_known_assets_on_engine(engine, dev_id, all_aids)
-        engine._record_peer_activity(dev_id, transfer_ts=int(time.time()))
-        engine._persist_state()
+        engine._record_peer_activity(dev_id, transfer_ts=int(time.time()), allow_bg=bg_read_mode)
+        engine._persist_state(allow_bg=bg_read_mode)
 
         ks_label, ks_platform = engine._lookup_device_meta(dev_id)
         eff_label = peer_label or ks_label or "已配对设备"
         eff_platform = peer_platform or ks_platform
         summary = None
-        if hasattr(engine._vault, "record_note_synced"):
+        if not bg_read_mode and getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "record_note_synced"):
             try:
                 summary = engine._vault.record_note_synced(
                     note_id, dev_id, eff_label, eff_platform,

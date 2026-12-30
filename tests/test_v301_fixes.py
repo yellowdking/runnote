@@ -458,14 +458,22 @@ class V301FixesTests(unittest.TestCase):
             self.assertTrue(eng_a._init_with_relay_uri(relay.relay_uri, "办公台式机", relay_mode="custom")["ok"])
             self.assertTrue(eng_b._init_with_relay_uri(relay.relay_uri, "随身笔记本", relay_mode="custom")["ok"])
 
-            # 1. Peer A generates SAS `pair` code (`配对码`); Peer B enters bare code into `recv_oneshot` (Receive tab!)
+            # 1a. Strict separation: bare `pair` code rejected by `recv_oneshot` (never silently pairs!)
+            offer_reject = eng_a.pair_offer(mode="sas")
+            self.assertTrue(offer_reject["ok"])
+            rej_recv = eng_b.recv_oneshot(offer_reject["code"])
+            self.assertFalse(rej_recv["ok"])
+            self.assertEqual(rej_recv.get("code"), "PURPOSE_MISMATCH")
+            eng_a.pair_cancel(offer_reject["sessionId"])
+
+            # 1b. Explicit mutual pairing: Peer A `pair_offer(sas)` + Peer B `pair_accept(code)`
             offer = eng_a.pair_offer(mode="sas")
             self.assertTrue(offer["ok"], f"pair_offer failed: {offer}")
             pair_code = offer["code"]
             self.assertEqual(len(pair_code.replace("-", "")), 8)
 
-            recv_started = eng_b.recv_oneshot(pair_code)
-            self.assertTrue(recv_started["ok"], f"recv_oneshot rejected pair code: {recv_started}")
+            recv_started = eng_b.pair_accept(pair_code)
+            self.assertTrue(recv_started["ok"], f"pair_accept rejected pair code: {recv_started}")
             self.assertEqual(recv_started["kind"], "pair_accept")
 
             # Wait for both sides to reach `awaiting_sas` with identical 6-digit SAS
@@ -506,17 +514,23 @@ class V301FixesTests(unittest.TestCase):
             self.assertEqual(pulled["count"], 1)
             self.assertEqual(vault_b.get_note(note1["id"])["title"], "直连同步验证")
 
-            # 2. After pairing, Peer A uses `send_oneshot(mode="sas")` (`单次配对码`);
-            #    Peer B enters bare code into EITHER `pair_accept` (`输入配对码`) OR `recv_oneshot` (`接收`)!
+            # 2. Strict separation for `send_oneshot(mode="sas")`: rejected by `pair_accept`, accepted by `recv_oneshot`!
             note2, _ = vault_a.create_note(
                 {"type": "text", "title": "单次配对码笔记", "content": {"html": "<p>输匹配码也能发</p>", "markdown": "输匹配码也能发", "embeds": []}}
             )
+            os_rej_offer = eng_a.send_oneshot(note2["id"], mode="sas")
+            self.assertTrue(os_rej_offer["ok"])
+            rej_pair = eng_b.pair_accept(os_rej_offer["code"])
+            self.assertFalse(rej_pair["ok"])
+            self.assertEqual(rej_pair.get("code"), "PURPOSE_MISMATCH")
+            eng_a.pair_cancel(os_rej_offer["sessionId"])
+
             os_offer = eng_a.send_oneshot(note2["id"], mode="sas")
             self.assertTrue(os_offer["ok"], f"send_oneshot failed: {os_offer}")
             os_code = os_offer["code"]
 
-            os_accept = eng_b.pair_accept(os_code)
-            self.assertTrue(os_accept["ok"], f"pair_accept rejected oneshot code: {os_accept}")
+            os_accept = eng_b.recv_oneshot(os_code)
+            self.assertTrue(os_accept["ok"], f"recv_oneshot rejected oneshot code: {os_accept}")
             self.assertEqual(os_accept["kind"], "recv")
 
             os_sas = ""
