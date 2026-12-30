@@ -804,7 +804,9 @@ async function handlePulledNotes(res) {
   await checkSyncInboxQuietly();
   if (hasConflict) {
     notify('已保留冲突副本', 'warn');
-  } else {
+  } else if (imported.length === 0 && (res.skippedCount || 0) > 0) {
+    notify('所选笔记不可获取', 'warn');
+  } else if (imported.length > 0) {
     notify(imported.length > 1 ? `已接收 ${imported.length} 篇` : '已接收', 'info');
   }
 }

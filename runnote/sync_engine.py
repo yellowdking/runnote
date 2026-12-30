@@ -181,8 +181,9 @@ class SyncEngine:
         self._burning_items: set[str] = set()
         self._processing_pull_items: set[str] = set()
         self._pull_catalog_events: dict[str, threading.Event] = {}
+        self._pull_catalog_targets: dict[str, str] = {}
         self._pull_catalogs: dict[str, dict[str, Any]] = {}
-        self._active_note_pulls: set[str] = set()
+        self._active_note_pulls: dict[str, str] = {}
         self._pull_done_events: dict[str, threading.Event] = {}
         self._pull_done_meta: dict[str, dict[str, Any]] = {}
         self._pull_imported: dict[str, list[dict[str, Any]]] = {}

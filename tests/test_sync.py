@@ -1585,6 +1585,226 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
         saved_note = self.vault.get_note("oneshot-note-1")
         self.assertEqual(saved_note["syncMeta"]["peers"], {})
 
+    def test_catalog_sync_state_synced_after_pull_and_updated_after_edit(self) -> None:
+        self._seed_paired("b" * 32, "润记 Android")
+        note_dir = Path(self._tmp.name) / "peer_pull_note"
+        note_dir.mkdir()
+        remote_note = {
+            "id": "peer-sync-state-1",
+            "type": "text",
+            "title": "跨端同步状态测试",
+            "updatedAt": "2026-12-30T10:00:00Z",
+            "content": {"html": "<p>第一版内容</p>", "embeds": []},
+        }
+        (note_dir / "note.json").write_text(json.dumps(remote_note, ensure_ascii=False), encoding="utf-8")
+        imported = self.engine._import_pulled_parcel(
+            {
+                "schema": "runnote.note.v2",
+                "sender": {"device_id": "b" * 32, "label": "润记 Android", "platform": "android"},
+                "inline_payload": {
+                    "noteId": "peer-sync-state-1",
+                    "title": "跨端同步状态测试",
+                    "noteType": "text",
+                    "rev": 2,
+                    "contentHash": "deadbeef" * 8,
+                },
+            },
+            [str(note_dir / "note.json")],
+        )
+        self.assertEqual(len(imported), 1)
+
+        def _run_catalog_fetch(remote_entries: list[dict]) -> dict:
+            cat_file = Path(self._tmp.name) / "remote_catalog.json"
+            req_holder: list[str] = []
+
+            def fake_cli(cmd, **kwargs):
+                if "send" in cmd and "--inline-json" in cmd:
+                    meta = json.loads(Path(cmd[cmd.index("--inline-json") + 1]).read_text(encoding="utf-8"))
+                    req_holder.append(meta["reqId"])
+                    cat_file.write_text(
+                        json.dumps({"version": 1, "reqId": meta["reqId"], "deviceId": "b" * 32, "deviceLabel": "润记 Android", "notes": remote_entries}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool"}}) + "\n", stderr="")
+                if "inbox" in cmd and "list" in cmd:
+                    rid = req_holder[-1]
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({
+                            "type": "result",
+                            "data": [{
+                                "item_id": f"itm_cat_{rid}",
+                                "manifest": {
+                                    "schema": "runnote.pull.v1",
+                                    "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                                    "inline_payload": {"op": "catalog_resp", "reqId": rid, "respondedAt": int(time.time())},
+                                },
+                            }],
+                        }) + "\n",
+                        stderr="",
+                    )
+                if "recv" in cmd and "--item" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": [str(cat_file)]}}) + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+            with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_cli):
+                return self.engine.fetch_peer_catalog("b" * 32, timeout_sec=5.0)
+
+        # Even if updatedAt formatting differs, peerLastHash (`deadbeef` * 8) marks it SYNCED!
+        res1 = _run_catalog_fetch([
+            {"id": "peer-sync-state-1", "title": "跨端同步状态测试", "type": "text", "updatedAt": "2026-12-30T10:00:00.000Z", "rev": 2, "contentHash": "deadbeef" * 8},
+            {"id": "peer-brand-new-2", "title": "远端新笔记", "type": "text", "updatedAt": "2026-12-30T11:00:00Z", "rev": 1, "contentHash": "11111111" * 8},
+        ])
+        self.assertTrue(res1["ok"])
+        by_id = {n["id"]: n["syncState"] for n in res1["notes"]}
+        self.assertEqual(by_id["peer-sync-state-1"], "synced")
+        self.assertEqual(by_id["peer-brand-new-2"], "new")
+
+        # Once remote edits the note (new hash + rev), syncState flips to UPDATED
+        res2 = _run_catalog_fetch([
+            {"id": "peer-sync-state-1", "title": "跨端同步状态测试", "type": "text", "updatedAt": "2026-12-30T12:00:00Z", "rev": 3, "contentHash": "cafebabe" * 8},
+        ])
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["notes"][0]["syncState"], "updated")
+
+    def test_locked_vault_pull_note_with_encrypted_asset_and_remote_unpair_wipes_bg_key(self) -> None:
+        self._seed_paired("b" * 32, "润记 Android")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        aid, _ = self.vault.save_asset_bytes(png_bytes, mime="image/png")
+        n_img, _ = self.vault.create_note({
+            "type": "text",
+            "title": "含图笔记",
+            "content": {"html": f'<figure data-asset-id="{aid}"><img data-asset-id="{aid}" /></figure>', "embeds": []},
+        })
+        api = RunNoteApi(self.vault)
+        api._sync_engine = self.engine
+        self.assertTrue(api.lock_vault()["ok"])
+        self.assertFalse(self.vault.is_unlocked)
+        self.assertTrue(self.vault.has_bg_sync_access)
+
+        # Locked vault bg_get_asset_bytes works and note_req attaches the binary asset file
+        raw_asset, mime = self.vault.bg_get_asset_bytes(aid)
+        self.assertEqual(raw_asset, png_bytes)
+        self.assertEqual(mime, "image/png")
+
+        sent_files: list[str] = []
+
+        def fake_cli(cmd, **kwargs):
+            if "recv" in cmd and "--item" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": []}}) + "\n", stderr="")
+            if "send" in cmd:
+                for i, tok in enumerate(cmd):
+                    if tok == "--file" and i + 1 < len(cmd):
+                        sent_files.append(cmd[i + 1])
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "2" * 32, "item_id": "itm_1", "total_bytes": 256}}) + "\n", stderr="")
+            if "device" in cmd and "revoke" in cmd:
+                # Simulate synctool removing device from keystore.json
+                cfg_dir = self.engine._ensure_hydrated(allow_bg=True)
+                ks = self.engine._read_keystore_dict(cfg_dir)
+                ks.get("devices", {}).pop("b" * 32, None)
+                (cfg_dir / "keystore.json").write_text(json.dumps(ks), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"ok": True}}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+        from runnote.domains.peer_pull import process_inbox_entries_on_engine
+
+        now_s = int(time.time())
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_cli):
+            process_inbox_entries_on_engine(
+                self.engine,
+                [{
+                    "item_id": "itm_img_req",
+                    "manifest": {
+                        "schema": "runnote.pull.v1",
+                        "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                        "inline_payload": {"op": "note_req", "reqId": "req_img_1", "noteIds": [n_img["id"]], "requestedAt": now_s},
+                    },
+                }],
+                allow_bg=True,
+            )
+            self.assertTrue(any(aid[:12] in f and f.endswith(":asset") for f in sent_files))
+
+            # Now deliver remote `device_unpair` while vault is LOCKED -> revokes last peer & wipes bg key!
+            process_inbox_entries_on_engine(
+                self.engine,
+                [{
+                    "item_id": "itm_unpair_locked",
+                    "manifest": {
+                        "schema": "runnote.profile.v1",
+                        "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                        "inline_payload": {"op": "device_unpair", "deviceId": "b" * 32, "updatedAt": now_s},
+                    },
+                }],
+                allow_bg=True,
+            )
+        self.assertFalse(self.vault.has_bg_sync_access)
+
+    def test_pull_rejects_spoofed_sender_and_pull_inbox_skips_control_frames(self) -> None:
+        cfg_dir = self.engine._ensure_hydrated()
+        (cfg_dir / "keystore.json").write_text(
+            json.dumps({
+                "device_id": "a" * 32,
+                "local_label": "润记 Windows",
+                "relays": {"r1": {"endpoint": "https://relay.example:443", "is_default": True}},
+                "devices": {
+                    "b" * 32: {"label": "手机B", "platform": "android", "revoked": False},
+                    "e" * 32: {"label": "平板E", "platform": "android", "revoked": False},
+                },
+            }),
+            encoding="utf-8",
+        )
+        self.engine._write_sync_meta(cfg_dir, {"relayMode": "custom", "deviceId": "a" * 32})
+        self.engine._persist_state()
+
+        spoof_cat = Path(self._tmp.name) / "spoof_catalog.json"
+        spoof_cat.write_text(json.dumps({"version": 1, "reqId": "req_target_b", "notes": [{"id": "evil", "title": "Spoof"}]}), encoding="utf-8")
+        ev = threading.Event()
+        with self.engine._pull_lock:
+            self.engine._pull_catalog_events["req_target_b"] = ev
+            self.engine._pull_catalog_targets["req_target_b"] = "b" * 32
+
+        from runnote.domains.peer_pull import process_inbox_entries_on_engine
+
+        def fake_recv(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": [str(spoof_cat)]}}) + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_recv):
+            process_inbox_entries_on_engine(
+                self.engine,
+                [{
+                    "item_id": "itm_spoof_cat",
+                    "manifest": {
+                        "schema": "runnote.pull.v1",
+                        "sender": {"device_id": "e" * 32, "label": "平板E"},
+                        "inline_payload": {"op": "catalog_resp", "reqId": "req_target_b", "respondedAt": int(time.time())},
+                    },
+                }],
+                allow_bg=False,
+            )
+        self.assertFalse(ev.is_set())
+        self.assertNotIn("req_target_b", self.engine._pull_catalogs)
+
+        # pull_inbox_on_engine MUST skip runnote.pull.v1 control frames gracefully
+        def fake_pull_all(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "type": "result",
+                    "data": [{
+                        "manifest": {"schema": "runnote.pull.v1", "sender": {"device_id": "b" * 32}, "inline_payload": {"op": "pull_done"}},
+                        "files": [],
+                    }],
+                }) + "\n",
+                stderr="",
+            )
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_pull_all):
+            pulled = self.engine.pull_inbox(None)
+        self.assertTrue(pulled["ok"])
+        self.assertEqual(pulled["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -163,24 +163,28 @@ def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str
             cat_doc = _extract_catalog_from_recv_data(recv_data or {})
             if req_id and cat_doc is not None:
                 with engine._pull_lock:
-                    engine._pull_catalogs[req_id] = {
-                        "senderId": sender_id,
-                        "deviceLabel": str(cat_doc.get("deviceLabel") or sender.get("label") or "已配对设备"),
-                        "notes": cat_doc.get("notes") or [],
-                    }
-                    if (ev := engine._pull_catalog_events.get(req_id)) is not None:
-                        ev.set()
+                    expected_dev = engine._pull_catalog_targets.get(req_id, "")
+                    if not expected_dev or expected_dev == sender_id:
+                        engine._pull_catalogs[req_id] = {
+                            "senderId": sender_id,
+                            "deviceLabel": str(cat_doc.get("deviceLabel") or sender.get("label") or "已配对设备"),
+                            "notes": cat_doc.get("notes") or [],
+                        }
+                        if (ev := engine._pull_catalog_events.get(req_id)) is not None:
+                            ev.set()
         elif op == "pull_done":
             req_id = str(inline.get("reqId") or "").strip()
             if req_id:
                 with engine._pull_lock:
-                    engine._pull_done_meta[req_id] = {
-                        "senderId": sender_id,
-                        "sentCount": int(inline.get("sentCount") or 0),
-                        "skippedCount": int(inline.get("skippedCount") or 0),
-                    }
-                    if (ev := engine._pull_done_events.get(req_id)) is not None:
-                        ev.set()
+                    expected_dev = engine._active_note_pulls.get(req_id, "") if isinstance(engine._active_note_pulls, dict) else ""
+                    if not expected_dev or expected_dev == sender_id:
+                        engine._pull_done_meta[req_id] = {
+                            "senderId": sender_id,
+                            "sentCount": int(inline.get("sentCount") or 0),
+                            "skippedCount": int(inline.get("skippedCount") or 0),
+                        }
+                        if (ev := engine._pull_done_events.get(req_id)) is not None:
+                            ev.set()
     finally:
         with engine._lock:
             engine._processing_pull_items.discard(iid)
@@ -234,8 +238,16 @@ def process_inbox_entries_on_engine(
         pull_req_id = str(inline.get("pullReqId") or "").strip()
         if pull_req_id and getattr(engine._vault, "is_unlocked", False):
             with engine._pull_lock:
-                is_active_pull = pull_req_id in engine._active_note_pulls
+                if isinstance(engine._active_note_pulls, dict):
+                    expected_dev = engine._active_note_pulls.get(pull_req_id, "")
+                    is_active_pull = bool(expected_dev) and (not sender_id or expected_dev == sender_id)
+                else:
+                    is_active_pull = pull_req_id in engine._active_note_pulls
             if is_active_pull and iid:
+                with engine._lock:
+                    if iid in engine._processing_pull_items:
+                        continue
+                    engine._processing_pull_items.add(iid)
                 out_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
                 try:
                     ok_burn, recv_data = _burn_item_cli(engine, iid, out_dir, allow_bg=False)
@@ -248,6 +260,8 @@ def process_inbox_entries_on_engine(
                             if (ev := engine._pull_done_events.get(pull_req_id)) is not None and pull_req_id in engine._pull_done_meta:
                                 ev.set()
                 finally:
+                    with engine._lock:
+                        engine._processing_pull_items.discard(iid)
                     _secure_delete_dir(out_dir)
                 continue
 
@@ -295,6 +309,7 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
     ev = threading.Event()
     with engine._pull_lock:
         engine._pull_catalog_events[req_id] = ev
+        engine._pull_catalog_targets[req_id] = dev_id
         engine._pull_catalogs.pop(req_id, None)
     try:
         ok, err_obj = _send_pull_frame(engine, dev_id, {"op": "catalog_req", "reqId": req_id, "requestedAt": int(time.time())})
@@ -330,8 +345,17 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
             loc = local_by_id.get(nid)
             if loc is None:
                 sync_state = "new"
-            elif (r_upd and str(loc.get("updatedAt") or "") == r_upd and int(loc.get("rev") or 1) == r_rev) or (
-                r_hash and any(str(p.get("lastSyncedHash") or "") == r_hash for p in (loc.get("syncedPeers") or []) if isinstance(p, dict))
+            elif (
+                (r_hash and str(loc.get("contentHash") or "") == r_hash)
+                or (
+                    r_hash
+                    and any(
+                        str(p.get("lastSyncedHash") or "") == r_hash or str(p.get("peerLastHash") or "") == r_hash
+                        for p in (loc.get("syncedPeers") or [])
+                        if isinstance(p, dict)
+                    )
+                )
+                or (r_upd and str(loc.get("updatedAt") or "") == r_upd and int(loc.get("rev") or 1) == r_rev)
             ):
                 sync_state = "synced"
             else:
@@ -345,6 +369,7 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
     finally:
         with engine._pull_lock:
             engine._pull_catalog_events.pop(req_id, None)
+            engine._pull_catalog_targets.pop(req_id, None)
             engine._pull_catalogs.pop(req_id, None)
 
 
@@ -366,7 +391,7 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
     req_id = uuid.uuid4().hex[:24]
     ev = threading.Event()
     with engine._pull_lock:
-        engine._active_note_pulls.add(req_id)
+        engine._active_note_pulls[req_id] = dev_id
         engine._pull_done_events[req_id] = ev
         engine._pull_done_meta.pop(req_id, None)
         engine._pull_imported[req_id] = []
@@ -398,7 +423,7 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
         return {"ok": True, "imported": imported, "count": len(imported), "skippedCount": int((done or {}).get("skippedCount") or 0)}
     finally:
         with engine._pull_lock:
-            engine._active_note_pulls.discard(req_id)
+            engine._active_note_pulls.pop(req_id, None)
             engine._pull_done_events.pop(req_id, None)
             engine._pull_done_meta.pop(req_id, None)
             engine._pull_imported.pop(req_id, None)
