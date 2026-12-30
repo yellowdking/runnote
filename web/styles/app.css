@@ -1454,40 +1454,6 @@ input::-ms-clear {
   font-weight: 500;
 }
 
-.local-snap-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.local-snap-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-soft, rgba(0, 0, 0, 0.025));
-}
-
-.local-snap-meta {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.local-snap-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.local-snap-empty {
-  font-size: 12.5px;
-  color: var(--text-muted);
-  padding: 4px 0;
-}
-
 .search-results {
   max-height: 360px;
   overflow-y: auto;

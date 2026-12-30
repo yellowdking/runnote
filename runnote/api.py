@@ -21,7 +21,6 @@ from .domains.pdf_export_api import PdfExportApiMixin
 from .domains.quick_capture import QuickCaptureApiMixin, QuickCaptureWindowController
 from .domains.semantic_vision import SemanticVisionApiMixin
 from .domains.sketch_smart_api import SketchSmartApiMixin
-from .domains.snapshots_api import SnapshotsApiMixin
 from .domains.sync_lan_api import (
     AUTOPUSH_DEBOUNCE_SEC,
     DEFAULT_SYNC_LABEL,
@@ -49,7 +48,6 @@ __all__ = [
     "SYNC_STATE_MAP",
     "SemanticVisionApiMixin",
     "SketchSmartApiMixin",
-    "SnapshotsApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",
     "VideoNotesApiMixin",
@@ -75,7 +73,6 @@ class RunNoteApi(
     SketchSmartApiMixin,
     VideoNotesApiMixin,
     SyncLanApiMixin,
-    SnapshotsApiMixin,
 ):
     """Unified pywebview JS API composed from domain-focused mixins."""
 

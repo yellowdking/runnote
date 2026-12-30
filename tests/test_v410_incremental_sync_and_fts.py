@@ -19,8 +19,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import runnote
-from runnote.api import RunNoteApi, SnapshotsApiMixin
-from runnote.domains import FtsSearchIndex, MAX_LOCAL_SNAPSHOTS, tokenize_for_fts
+from runnote.api import RunNoteApi
+from runnote.domains import FtsSearchIndex, tokenize_for_fts
 from runnote.office_codec import DOCX_MIME, PPTX_MIME, XLSX_MIME, build_docx_bytes, build_pptx_bytes, build_xlsx_bytes
 from runnote.qr_codec import _EXT_TO_MIME, import_pulled_parcel_into_vault, stage_parcel_files_for_send
 from runnote.sync_engine import SYNCTOOL_APP_ID, SYNCTOOL_SCHEMA, SyncEngine
@@ -454,87 +454,31 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
             recv_engine.close()
             recv_vm.force_clear_memory()
 
-    def test_04_rolling_local_snapshots_crud_cap_auto_unlock_and_traversal_guard(self) -> None:
-        # Plant unrelated backup files to ensure rolling snapshot prune NEVER touches them
-        self.vm.backups_dir.mkdir(parents=True, exist_ok=True)
-        keep_manifest_bak = self.vm.backups_dir / "vault_20260101_000000.json.bak"
-        keep_prerestore = self.vm.backups_dir / "pre_restore_20260101_000000.rnbak"
-        keep_manifest_bak.write_text("{}", encoding="utf-8")
-        keep_prerestore.write_bytes(b"keep")
+    def test_04_manual_backup_restore_preserved_and_local_snapshots_removed(self) -> None:
+        self.assertFalse((REPO_ROOT / "runnote" / "domains" / "snapshots_api.py").exists())
+        self.assertFalse(hasattr(self.api, "list_local_snapshots"))
+        self.assertFalse(hasattr(self.api, "create_local_snapshot"))
 
-        self.assertEqual(self.api.list_local_snapshots()["snapshots"], [])
-
-        # Create a note in V1 state and take first snapshot
-        n_snap = self.api.create_note({
+        # Manual export_backup + restore_backup (with pre_restore safety archive) remains intact
+        n_bak = self.api.create_note({
             "type": "text",
-            "title": "快照前版本 V1",
-            "content": {"html": "<p>SNAPSHOT_STATE_V1</p>", "embeds": []},
+            "title": "手动备份测试 V1",
+            "content": {"html": "<p>MANUAL_BACKUP_V1</p>", "embeds": []},
         })["note"]
-        c1 = self.api.create_local_snapshot()
-        self.assertTrue(c1["ok"])
-        snap_v1_id = c1["snapshot"]["id"]
-        self.assertTrue(snap_v1_id.startswith("snap_"))
-        self.assertTrue(snap_v1_id.endswith(".rnbak"))
-        self.assertGreater(c1["snapshot"]["sizeBytes"], 100)
-
-        # Create 6 more snapshots -> capped at MAX_LOCAL_SNAPSHOTS == 5, oldest pruned
-        created_ids = [snap_v1_id]
-        for i in range(6):
-            res_i = self.api.create_local_snapshot()
-            self.assertTrue(res_i["ok"])
-            created_ids.append(res_i["snapshot"]["id"])
-            self.assertLessEqual(len(res_i["snapshots"]), MAX_LOCAL_SNAPSHOTS)
-
-        listed = self.api.list_local_snapshots()
-        self.assertTrue(listed["ok"])
-        self.assertEqual(len(listed["snapshots"]), MAX_LOCAL_SNAPSHOTS)
-        # Newest 5 retained in reverse chronological order
-        self.assertEqual([s["id"] for s in listed["snapshots"]], list(reversed(created_ids[-MAX_LOCAL_SNAPSHOTS:])))
-        self.assertTrue(keep_manifest_bak.is_file())
-        self.assertTrue(keep_prerestore.is_file())
-
-        # Path traversal & invalid snapshot_id rejected cleanly
-        for bad_id in ("../vault.json", "..\\vault.json", "pre_restore_20260101_000000.rnbak", "evil.rnbak", "snap_bad.rnbak", ""):
-            r_bad_del = self.api.delete_local_snapshot(bad_id)
-            self.assertFalse(r_bad_del["ok"])
-            self.assertEqual(r_bad_del["code"], "INVALID_ARGUMENT")
-            r_bad_res = self.api.restore_local_snapshot(bad_id)
-            self.assertFalse(r_bad_res["ok"])
-            self.assertEqual(r_bad_res["code"], "INVALID_ARGUMENT")
-
-        # Delete top snapshot -> 4 left
-        top_id = listed["snapshots"][0]["id"]
-        del_res = self.api.delete_local_snapshot(top_id)
-        self.assertTrue(del_res["ok"])
-        self.assertEqual(len(del_res["snapshots"]), 4)
-        self.assertNotIn(top_id, [s["id"] for s in del_res["snapshots"]])
-
-        # Mutate vault (delete n_snap permanently), then restore a kept snapshot -> n_snap comes back!
-        target_snap_id = del_res["snapshots"][0]["id"]
-        self.api.delete_note(n_snap["id"], permanent=True)
-        with self.assertRaises(FileNotFoundError):
-            self.vm.get_note(n_snap["id"])
-
-        rest_res = self.api.restore_local_snapshot(target_snap_id)
-        self.assertTrue(rest_res["ok"])
-        self.assertTrue(rest_res["needsUnlock"])
-
-        # Backdate existing snapshots by 25h so unlock_vault triggers auto-snapshot (>= 24h)
-        old_ts = time.time() - 90000.0
-        for p in self.vm.backups_dir.glob("snap_*.rnbak"):
-            os.utime(p, (old_ts, old_ts))
-        before_names = {p.name for p in self.vm.backups_dir.glob("snap_*.rnbak")}
-
-        unl = self.api.unlock_vault("Pass410!Safe")
-        self.assertTrue(unl["ok"])
-        self.assertEqual(self.vm.get_note(n_snap["id"])["title"], "快照前版本 V1")
-        after_names = {p.name for p in self.vm.backups_dir.glob("snap_*.rnbak")}
-        self.assertTrue(after_names - before_names, "Expected unlock_vault to auto-create fresh snapshot after >=24h")
+        bak_path = self.vm.backups_dir / "manual_test.rnbak"
+        self.vm.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.vm.export_backup(bak_path)
+        self.assertTrue(bak_path.is_file())
+        self.api.delete_note(n_bak["id"], permanent=True)
+        rest = self.vm.restore_backup(bak_path)
+        self.assertTrue(rest["needsUnlock"])
+        self.assertTrue(self.api.unlock_vault("Pass410!Safe")["ok"])
+        self.assertEqual(self.vm.get_note(n_bak["id"])["title"], "手动备份测试 V1")
+        self.assertTrue(any(self.vm.backups_dir.glob("pre_restore_*.rnbak")))
 
     def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.21")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.21")
-        self.assertTrue(issubclass(RunNoteApi, SnapshotsApiMixin))
+        self.assertEqual(runnote.__version__, "4.9.22")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.22")
 
         # 1. All 6 iOS-vendored files 100% untouched
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():
@@ -546,8 +490,6 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         self.assertLess(api_lines, 300)
         fts_lines = len((REPO_ROOT / "runnote" / "domains" / "fts_search.py").read_text(encoding="utf-8").splitlines())
         self.assertLess(fts_lines, 430)
-        snap_lines = len((REPO_ROOT / "runnote" / "domains" / "snapshots_api.py").read_text(encoding="utf-8").splitlines())
-        self.assertLess(snap_lines, 260)
 
         for df in sorted((REPO_ROOT / "runnote" / "domains").glob("*.py")):
             raw = df.read_bytes()
@@ -568,7 +510,6 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
             "runnote/domains/fts_search.py",
             "runnote/domains/incremental_sync.py",
             "runnote/domains/notes_api.py",
-            "runnote/domains/snapshots_api.py",
             "web/js/bridge.js",
             "web/js/modals.js",
             "web/styles/app.css",
@@ -582,12 +523,13 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         # 4. Minimalist UI copy & zero technical boasting in UI
         modals_src = (REPO_ROOT / "web" / "js" / "modals.js").read_text(encoding="utf-8")
         bridge_src = (REPO_ROOT / "web" / "js" / "bridge.js").read_text(encoding="utf-8")
-        for label in ("全部", "图文", "语音", "附件", "图片", "本地快照", "创建快照", "恢复", "删除", "暂无快照"):
+        for label in ("全部", "图文", "语音", "附件", "图片"):
             self.assertIn(label, modals_src)
-        for forbidden in ("FTS5", "BM25", "AES-256", "SHA-256", "CAS"):
+        for forbidden in ("FTS5", "BM25", "AES-256", "SHA-256", "CAS", "本地快照", "创建快照"):
             self.assertNotIn(forbidden, modals_src)
-        for method in ("searchNotes", "listLocalSnapshots", "createLocalSnapshot", "restoreLocalSnapshot", "deleteLocalSnapshot"):
-            self.assertIn(method, bridge_src)
+        self.assertIn("searchNotes", bridge_src)
+        for removed_method in ("listLocalSnapshots", "createLocalSnapshot", "restoreLocalSnapshot", "deleteLocalSnapshot"):
+            self.assertNotIn(removed_method, bridge_src)
 
 
 if __name__ == "__main__":

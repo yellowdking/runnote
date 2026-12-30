@@ -74,7 +74,6 @@ from .registry import (
     note_type_registry,
 )
 from .relay_gate import RELAY_MODES, RELAY_SERVICES, RelayGate
-from .snapshots_api import AUTO_SNAPSHOT_INTERVAL_SEC, MAX_LOCAL_SNAPSHOTS, SnapshotsApiMixin
 from .sync_lan_api import AUTOPUSH_DEBOUNCE_SEC, DEFAULT_SYNC_LABEL, SYNC_STATE_MAP, SyncLanApiMixin
 from .todo_api import (
     DEFAULT_TODO_NOTE_TITLE,
@@ -91,7 +90,6 @@ __all__ = [
     "A4_DPI",
     "A4_HEIGHT_PX",
     "A4_WIDTH_PX",
-    "AUTO_SNAPSHOT_INTERVAL_SEC",
     "AUTOPUSH_DEBOUNCE_SEC",
     "AiServicesApiMixin",
     "AttachmentBlockRegistry",
@@ -101,7 +99,6 @@ __all__ = [
     "DiagLogger",
     "FtsSearchIndex",
     "LinksApiMixin",
-    "MAX_LOCAL_SNAPSHOTS",
     "MediaOfficeApiMixin",
     "NOTE_LOCK_PBKDF2_ITERATIONS",
     "NoteLockApiMixin",
@@ -122,7 +119,6 @@ __all__ = [
     "SYNC_STATE_MAP",
     "SemanticVisionApiMixin",
     "SketchSmartApiMixin",
-    "SnapshotsApiMixin",
     "SyncLanApiMixin",
     "TodoApiMixin",
     "TodoReminderScheduler",

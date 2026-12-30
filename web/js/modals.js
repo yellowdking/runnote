@@ -617,16 +617,6 @@ export function openSettingsModal(focusPassword = false) {
             <button id="btn-export-diag" class="btn btn-soft btn-sm" type="button">导出诊断</button>
           </div>
         </div>
-
-        <div class="setting-group">
-          <div class="setting-group-title" style="justify-content:space-between;">
-            <span style="display:inline-flex;align-items:center;gap:7px;">${icons.ui('backup', 15)}<span>本地快照</span></span>
-            <button id="btn-create-snap" class="btn btn-soft btn-sm" type="button">创建快照</button>
-          </div>
-          <div id="set-local-snapshots" class="local-snap-list">
-            <div class="local-snap-empty">暂无快照</div>
-          </div>
-        </div>
       </div>
     </div>
   `;
@@ -793,98 +783,6 @@ export function openSettingsModal(focusPassword = false) {
       notify(okLabel, 'info');
     }
   };
-
-  const formatSnapRowLabel = (s) => {
-    const dt = new Date(s.createdAt || '');
-    const pad = (n) => String(n).padStart(2, '0');
-    const timeStr = Number.isNaN(dt.getTime())
-      ? String(s.createdAt || '').slice(0, 16).replace('T', ' ')
-      : `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-    const bytes = Math.max(0, Number(s.sizeBytes) || 0);
-    const sizeStr =
-      bytes >= 1024 * 1024
-        ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-        : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return `${timeStr} · ${sizeStr}`;
-  };
-
-  const snapListEl = $('set-local-snapshots');
-  const renderSnapshotsList = (snaps = []) => {
-    if (!snapListEl || !backdrop.isConnected) return;
-    if (!Array.isArray(snaps) || !snaps.length) {
-      snapListEl.innerHTML = `<div class="local-snap-empty">暂无快照</div>`;
-      return;
-    }
-    snapListEl.innerHTML = snaps
-      .slice(0, 5)
-      .map(
-        (s) => `
-        <div class="local-snap-row">
-          <span class="local-snap-meta">${escapeHtml(formatSnapRowLabel(s))}</span>
-          <div class="local-snap-actions">
-            <button type="button" class="btn btn-soft btn-sm" data-restore-snap="${escapeHtml(s.id)}">恢复</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-del-snap="${escapeHtml(s.id)}">删除</button>
-          </div>
-        </div>
-      `
-      )
-      .join('');
-  };
-
-  api.listLocalSnapshots().then((res) => {
-    if (res?.ok) renderSnapshotsList(res.snapshots || []);
-  });
-
-  $('btn-create-snap')?.addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    if (btn) btn.disabled = true;
-    try {
-      if (!(await flushPendingSave())) return;
-      const res = await api.createLocalSnapshot();
-      if (res?.ok) {
-        renderSnapshotsList(res.snapshots || []);
-        notify('已创建快照', 'info');
-      } else {
-        notify(res?.error || '创建失败', 'error');
-      }
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-
-  snapListEl?.addEventListener('click', async (ev) => {
-    const restoreBtn = ev.target.closest('[data-restore-snap]');
-    if (restoreBtn) {
-      if (state.restoringBackup) return;
-      const sid = restoreBtn.dataset.restoreSnap || '';
-      if (!sid || !(await flushPendingSave())) return;
-      state.restoringBackup = true;
-      let res;
-      try {
-        res = await api.restoreLocalSnapshot(sid);
-      } finally {
-        state.restoringBackup = false;
-      }
-      if (!res?.ok) {
-        notify(res?.error || '恢复失败', 'error');
-        return;
-      }
-      await applyRestoredVaultState(res, '已恢复快照');
-      return;
-    }
-    const delBtn = ev.target.closest('[data-del-snap]');
-    if (delBtn) {
-      const sid = delBtn.dataset.delSnap || '';
-      if (!sid) return;
-      const res = await api.deleteLocalSnapshot(sid);
-      if (res?.ok) {
-        renderSnapshotsList(res.snapshots || []);
-        notify('已删除', 'info');
-      } else {
-        notify(res?.error || '删除失败', 'error');
-      }
-    }
-  });
 
   $('btn-export-bak').addEventListener('click', async () => {
     if (!(await flushPendingSave())) return;

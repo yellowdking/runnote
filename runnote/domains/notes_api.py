@@ -111,7 +111,6 @@ class NotesApiMixin:
         if res.get("ok"):
             self.mark_user_activity()
             self._restore_window_size_once(res.get("config"))
-            self._maybe_auto_local_snapshot()
             if self._vault.sync_state_path.is_file():
                 threading.Thread(target=self._prune_sync_devices_bg, daemon=True).start()
                 threading.Thread(target=self._start_sync_bg_watcher, daemon=True).start()

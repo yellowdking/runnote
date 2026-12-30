@@ -99,7 +99,6 @@ const _fb = {
   notes: [],
   unlockedNoteIds: new Set(),
   assets: new Map(),
-  snapshots: [],
   sync: {
     relayMode: 'builtin',
     deviceLabel: DEFAULT_DEVICE_LABEL,
@@ -397,46 +396,6 @@ function browserFallback(method, ...args) {
           matchSource: ['attachment', 'voice', 'ocr', 'image_semantic'].includes(scope) ? scope : 'content',
         }));
       return { ok: true, results };
-    }
-    case 'list_local_snapshots':
-      return { ok: true, snapshots: [..._fb.snapshots] };
-    case 'create_local_snapshot': {
-      const snap = {
-        id: `snap_${Date.now()}_0001.rnbak`,
-        createdAt: _fbNow(),
-        sizeBytes: 1258291,
-        notesSnapshot: structuredClone(_fb.notes),
-      };
-      _fb.snapshots = [snap, ..._fb.snapshots].slice(0, 5);
-      const pub = _fb.snapshots.map(({ id, createdAt, sizeBytes }) => ({ id, createdAt, sizeBytes }));
-      return { ok: true, snapshot: pub[0], snapshots: pub };
-    }
-    case 'restore_local_snapshot': {
-      const [sid = ''] = args;
-      const found = _fb.snapshots.find((s) => s.id === sid);
-      if (!found) return { ok: false, error: '找不到该快照' };
-      if (Array.isArray(found.notesSnapshot)) {
-        _fb.notes = structuredClone(found.notesSnapshot);
-      }
-      if (_fb.authMode === 'password') {
-        _fb.unlocked = false;
-        return { ok: true, status: browserFallback('get_vault_status'), needsUnlock: true };
-      }
-      return {
-        ok: true,
-        status: browserFallback('get_vault_status'),
-        needsUnlock: false,
-        config: _fb.config,
-        notes: _fb.notes.map(_fbSummary),
-      };
-    }
-    case 'delete_local_snapshot': {
-      const [sid = ''] = args;
-      _fb.snapshots = _fb.snapshots.filter((s) => s.id !== sid);
-      return {
-        ok: true,
-        snapshots: _fb.snapshots.map(({ id, createdAt, sizeBytes }) => ({ id, createdAt, sizeBytes })),
-      };
     }
     case 'get_templates':
       return { ok: true, templates: [] };
@@ -1046,14 +1005,6 @@ export const api = {
     callPy('export_file', defaultName, contentOrDataUrl, isBase64),
   export_backup: () => callPy('export_backup'),
   restore_backup: () => callPy('restore_backup'),
-  list_local_snapshots: () => callPy('list_local_snapshots'),
-  listLocalSnapshots: () => callPy('list_local_snapshots'),
-  create_local_snapshot: () => callPy('create_local_snapshot'),
-  createLocalSnapshot: () => callPy('create_local_snapshot'),
-  restore_local_snapshot: (snapshotId) => callPy('restore_local_snapshot', snapshotId),
-  restoreLocalSnapshot: (snapshotId) => callPy('restore_local_snapshot', snapshotId),
-  delete_local_snapshot: (snapshotId) => callPy('delete_local_snapshot', snapshotId),
-  deleteLocalSnapshot: (snapshotId) => callPy('delete_local_snapshot', snapshotId),
   open_data_dir: () => callPy('open_data_dir'),
   export_diagnostics: () => callPy('export_diagnostics'),
   exportDiagnostics: () => callPy('export_diagnostics'),
