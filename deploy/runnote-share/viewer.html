@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>润记</title>
+<style>
+:root{--bg:#faf9f6;--card:#ffffff;--ink:#1f2924;--muted:#68746e;--line:#e6e3dc;--accent:#2e7d6b;--accent-soft:#e8f3ef;--code-bg:#f3f1eb;--shadow:0 4px 24px rgba(20,32,26,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#131618;--card:#1b1f22;--ink:#e7ece9;--muted:#909c96;--line:#2a3034;--accent:#56b39d;--accent-soft:#1d332e;--code-bg:#22282c;--shadow:0 8px 28px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.75;-webkit-font-smoothing:antialiased}
+.wrap{max-width:780px;margin:0 auto;padding:24px 16px 56px}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;font-size:13px;color:var(--muted)}
+.brand{display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--ink);font-size:15px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--accent);display:inline-block}
+.bar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{padding:3px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:12px;font-weight:500}
+.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:5px 12px;border-radius:8px;font-size:12px;cursor:pointer;transition:opacity .15s}
+.btn:hover{opacity:.82}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px 28px 36px;box-shadow:var(--shadow)}
+@media(max-width:600px){.card{padding:20px 18px 28px;border-radius:12px}}
+.title{margin:0 0 10px;font-size:24px;line-height:1.35;font-weight:700;word-break:break-word}
+.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:22px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.tag{background:var(--code-bg);color:var(--muted);padding:2px 8px;border-radius:6px;font-size:12px}
+.body{font-size:15.5px;word-break:break-word}
+.body h1,.body h2,.body h3,.body h4{margin:1.3em 0 .5em;line-height:1.35;font-weight:650}
+.body h1{font-size:21px}.body h2{font-size:18.5px}.body h3{font-size:16.5px}
+.body p{margin:.7em 0}
+.body a{color:var(--accent);text-decoration:none;border-bottom:1px solid currentColor}
+.body blockquote{margin:1em 0;padding:8px 14px;border-left:3px solid var(--accent);background:var(--code-bg);border-radius:0 8px 8px 0;color:var(--muted)}
+.body code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88em;background:var(--code-bg);padding:2px 5px;border-radius:5px}
+.body pre{background:var(--code-bg);padding:14px 16px;border-radius:10px;overflow-x:auto;margin:1em 0}
+.body pre code{background:none;padding:0;font-size:13.5px;line-height:1.55}
+.body ul,.body ol{padding-left:22px;margin:.6em 0}
+.body li{margin:.28em 0}
+.body li.task{list-style:none;margin-left:-18px}
+.body li.task input{margin-right:8px;accent-color:var(--accent);vertical-align:middle}
+.body hr{border:none;border-top:1px solid var(--line);margin:1.4em 0}
+.body img{max-width:100%;height:auto;border-radius:10px;margin:10px 0;display:block;cursor:zoom-in;border:1px solid var(--line)}
+.body table{width:100%;border-collapse:collapse;margin:1em 0;font-size:14px;display:block;overflow-x:auto}
+.body th,.body td{border:1px solid var(--line);padding:8px 10px;text-align:left}
+.body th{background:var(--code-bg);font-weight:600}
+.sketch-wrap{margin:12px 0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
+.sketch-wrap canvas{width:100%;height:auto;display:block}
+.tree{padding-left:18px;border-left:2px solid var(--line);margin:8px 0}
+.tree-node{margin:6px 0}
+.tree-title{display:inline-block;padding:4px 10px;border-radius:8px;background:var(--code-bg);font-size:14px;font-weight:500}
+.state{text-align:center;padding:56px 20px;color:var(--muted);font-size:15px}
+.lightbox{position:fixed;inset:0;background:rgba(0,0,0,.84);display:none;align-items:center;justify-content:center;z-index:99;padding:18px;cursor:zoom-out}
+.lightbox.open{display:flex}
+.lightbox img{max-width:96vw;max-height:92vh;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <span class="brand"><span class="dot"></span>润记</span>
+    <div class="bar-right">
+      <span id="expiryPill" class="pill" style="display:none"></span>
+      <button id="copyBtn" class="btn" style="display:none" type="button">复制正文</button>
+    </div>
+  </div>
+  <div id="root" class="card"><div class="state">正在打开…</div></div>
+</div>
+<div id="lightbox" class="lightbox"><img id="lightboxImg" alt=""></div>
+<script>
+(async function () {
+  const root = document.getElementById('root');
+  const expiryPill = document.getElementById('expiryPill');
+  const copyBtn = document.getElementById('copyBtn');
+  const lb = document.getElementById('lightbox');
+  const lbImg = document.getElementById('lightboxImg');
+  lb.addEventListener('click', () => lb.classList.remove('open'));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') lb.classList.remove('open'); });
+
+  function showState(msg) {
+    root.innerHTML = '<div class="state">' + esc(msg) + '</div>';
+  }
+  function esc(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function b64uToBytes(str) {
+    let s = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function fmtRemain(expSec, burned) {
+    if (burned) return '阅后已失效';
+    const diff = expSec - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return '即将失效';
+    if (diff < 3600) return Math.max(1, Math.ceil(diff / 60)) + ' 分钟后失效';
+    if (diff < 86400) return Math.ceil(diff / 3600) + ' 小时后失效';
+    return Math.ceil(diff / 86400) + ' 天后失效';
+  }
+  function fmtTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso).slice(0, 16);
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function renderInline(raw, assets) {
+    const tokens = [];
+    let s = raw.replace(/`([^`\n]+)`/g, (_, c) => {
+      tokens.push('<code>' + esc(c) + '</code>');
+      return '\u0000T' + (tokens.length - 1) + '\u0000';
+    });
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+      let src = '';
+      const m = url.match(/^asset:\/\/([a-f0-9]{64})$/i);
+      if (m && assets && assets[m[1].toLowerCase()]) {
+        const a = assets[m[1].toLowerCase()];
+        if (a && a.data && /^image\/[a-z0-9.+-]+$/i.test(a.mime || '')) {
+          src = 'data:' + a.mime + ';base64,' + a.data;
+        }
+      }
+      if (!src) return esc(alt ? '[' + alt + ']' : '');
+      const cleanAlt = alt.split('|')[0];
+      tokens.push('<img src="' + src + '" alt="' + esc(cleanAlt) + '" loading="lazy">');
+      return '\u0000T' + (tokens.length - 1) + '\u0000';
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, text, url) => {
+      tokens.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(text) + '</a>');
+      return '\u0000T' + (tokens.length - 1) + '\u0000';
+    });
+    s = esc(s);
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  }
+
+  function renderMarkdown(md, assets) {
+    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^```/.test(line)) {
+        const code = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i])) { code.push(lines[i]); i++; }
+        i++;
+        out.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>');
+        continue;
+      }
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { out.push('<hr>'); i++; continue; }
+      const hm = line.match(/^(#{1,6})\s+(.+)$/);
+      if (hm) {
+        const lvl = hm[1].length;
+        out.push('<h' + lvl + '>' + renderInline(hm[2], assets) + '</h' + lvl + '>');
+        i++; continue;
+      }
+      if (/^>\s?/.test(line)) {
+        const q = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) { q.push(lines[i].replace(/^>\s?/, '')); i++; }
+        out.push('<blockquote>' + q.map(l => renderInline(l, assets)).join('<br>') + '</blockquote>');
+        continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+        const splitRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+        const head = splitRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) { rows.push(splitRow(lines[i])); i++; }
+        let tbl = '<table><thead><tr>' + head.map(c => '<th>' + renderInline(c, assets) + '</th>').join('') + '</tr></thead><tbody>';
+        for (const r of rows) tbl += '<tr>' + head.map((_, idx) => '<td>' + renderInline(r[idx] || '', assets) + '</td>').join('') + '</tr>';
+        tbl += '</tbody></table>';
+        out.push(tbl);
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const item = lines[i].replace(/^\s*[-*+]\s+/, '');
+          const tm = item.match(/^\[([ xX])\]\s*(.*)$/);
+          if (tm) {
+            const chk = tm[1].toLowerCase() === 'x' ? ' checked' : '';
+            items.push('<li class="task"><input type="checkbox" disabled' + chk + '>' + renderInline(tm[2], assets) + '</li>');
+          } else {
+            items.push('<li>' + renderInline(item, assets) + '</li>');
+          }
+          i++;
+        }
+        out.push('<ul>' + items.join('') + '</ul>');
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push('<li>' + renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''), assets) + '</li>');
+          i++;
+        }
+        out.push('<ol>' + items.join('') + '</ol>');
+        continue;
+      }
+      if (!line.trim()) { i++; continue; }
+      const para = [];
+      while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|>\s?|\s*[-*+]\s|\s*\d+\.\s|\s*([-*_])\2{2,}\s*$)/.test(lines[i])) {
+        para.push(lines[i]);
+        i++;
+      }
+      out.push('<p>' + para.map(l => renderInline(l, assets)).join('<br>') + '</p>');
+    }
+    return out.join('');
+  }
+
+  function renderMindmap(node) {
+    if (!node || typeof node !== 'object') return '';
+    const title = esc(node.text || node.title || node.label || '主题');
+    const children = Array.isArray(node.children) ? node.children : [];
+    const sub = children.length ? '<div class="tree">' + children.map(renderMindmap).join('') + '</div>' : '';
+    return '<div class="tree-node"><span class="tree-title">' + title + '</span>' + sub + '</div>';
+  }
+
+  function renderSketchCanvas(canvas, sketch) {
+    const strokes = Array.isArray(sketch.strokes) ? sketch.strokes : [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const st of strokes) {
+      const pts = Array.isArray(st.points) ? st.points : [];
+      for (const p of pts) {
+        const x = Array.isArray(p) ? p[0] : p.x;
+        const y = Array.isArray(p) ? p[1] : p.y;
+        if (typeof x === 'number' && typeof y === 'number') {
+          if (x < minX) minX = x; if (y < minY) minY = y;
+          if (x > maxX) maxX = x; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (!isFinite(minX)) return;
+    const pad = 32;
+    const w = Math.max(320, Math.min(2000, Math.ceil(maxX - minX + pad * 2)));
+    const h = Math.max(200, Math.min(2000, Math.ceil(maxY - minY + pad * 2)));
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = sketch.bg || '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (const st of strokes) {
+      const pts = Array.isArray(st.points) ? st.points : [];
+      if (pts.length < 2) continue;
+      ctx.beginPath();
+      ctx.strokeStyle = st.color || '#1f2924';
+      ctx.lineWidth = Number(st.size || st.width || 2.5);
+      pts.forEach((p, idx) => {
+        const x = (Array.isArray(p) ? p[0] : p.x) - minX + pad;
+        const y = (Array.isArray(p) ? p[1] : p.y) - minY + pad;
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+  }
+
+  try {
+    const segs = location.pathname.split('/').filter(Boolean);
+    const shareId = segs.length >= 2 && segs[0] === 's' ? segs[1] : '';
+    const keyStr = (location.hash || '').replace(/^#/, '').trim();
+    if (!shareId || !keyStr) { showState('链接不完整或已失效'); return; }
+    if (!window.crypto || !window.crypto.subtle) { showState('当前浏览器不支持打开此链接'); return; }
+
+    let keyBytes;
+    try { keyBytes = b64uToBytes(keyStr); } catch (_) { showState('链接无效'); return; }
+    if (keyBytes.length !== 32) { showState('链接无效'); return; }
+
+    const resp = await fetch('/api/v1/shares/' + encodeURIComponent(shareId), { cache: 'no-store' });
+    if (resp.status === 404) { showState('链接已失效或不存在'); return; }
+    if (!resp.ok) { showState('打开失败，请稍后重试'); return; }
+
+    const expSec = Number(resp.headers.get('X-Share-Expires-At') || '0');
+    const burned = resp.headers.get('X-Share-Burn-After-Read') === '1';
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.length < 29 || buf[0] !== 1) { showState('内容格式不支持'); return; }
+
+    const iv = buf.slice(1, 13);
+    const ct = buf.slice(13);
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    const aad = new TextEncoder().encode('runnote.share.v1');
+    let plainBuf;
+    try {
+      plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, cryptoKey, ct);
+    } catch (_) {
+      showState('无法打开此链接，请核对链接是否完整');
+      return;
+    }
+
+    const note = JSON.parse(new TextDecoder().decode(plainBuf));
+    const title = note.title || '无标题';
+    document.title = title + ' · 润记';
+    if (expSec > 0 || burned) {
+      expiryPill.textContent = fmtRemain(expSec, burned);
+      expiryPill.style.display = 'inline-block';
+    }
+
+    const tagsHtml = (Array.isArray(note.tags) ? note.tags : []).map(t => '<span class="tag">#' + esc(t) + '</span>').join('');
+    const timeStr = fmtTime(note.updatedAt);
+    let bodyHtml = '';
+    if (note.markdown) {
+      bodyHtml += renderMarkdown(note.markdown, note.assets || {});
+    }
+    if (note.type === 'mindmap' && note.mindmap) {
+      bodyHtml += '<div>' + renderMindmap(note.mindmap) + '</div>';
+    }
+    if (note.type === 'sketch' && note.sketch && Array.isArray(note.sketch.strokes) && note.sketch.strokes.length) {
+      bodyHtml += '<div class="sketch-wrap"><canvas id="sketchCanvas"></canvas></div>';
+    }
+    if (!bodyHtml) {
+      bodyHtml = '<p style="color:var(--muted)">（空笔记）</p>';
+    }
+
+    root.innerHTML =
+      '<h1 class="title">' + esc(title) + '</h1>' +
+      '<div class="meta">' + (timeStr ? '<span>' + esc(timeStr) + '</span>' : '') + tagsHtml + '</div>' +
+      '<div class="body">' + bodyHtml + '</div>';
+
+    const sc = document.getElementById('sketchCanvas');
+    if (sc && note.sketch) renderSketchCanvas(sc, note.sketch);
+
+    root.querySelectorAll('.body img').forEach((img) => {
+      img.addEventListener('click', () => {
+        lbImg.src = img.src;
+        lb.classList.add('open');
+      });
+    });
+
+    const plainCopy = [title, note.markdown || ''].filter(Boolean).join('\n\n');
+    if (plainCopy && navigator.clipboard) {
+      copyBtn.style.display = 'inline-block';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(plainCopy);
+          copyBtn.textContent = '已复制';
+          setTimeout(() => { copyBtn.textContent = '复制正文'; }, 1600);
+        } catch (_) {}
+      });
+    }
+  } catch (err) {
+    showState('打开失败，请稍后重试');
+  }
+})();
+</script>
+</body>
+</html>

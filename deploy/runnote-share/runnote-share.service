@@ -1,0 +1,17 @@
+[Unit]
+Description=RunNote Zero-Trust Temporary Share Service
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/runnote-share/config.env
+ExecStart=/usr/bin/python3 -u /opt/runnote-share/server.py
+Restart=always
+RestartSec=2
+MemoryMax=96M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
