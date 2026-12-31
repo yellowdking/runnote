@@ -929,7 +929,6 @@ function renderNoteMetaBar() {
   if (!inSpace) syncNoteLockButtonUI(els.btnNoteLock, n, summary, icons);
   const peersMap = n.syncMeta?.peers || {};
   const peerList = Object.values(peersMap);
-  const inSpace = isSpaceId(n.notebookId);
   const isDirty = summary?.syncBadge === 'dirty';
   const hasSyncPeers = peerList.length > 0 || (summary && summary.syncBadge && summary.syncBadge !== 'none');
   if (inSpace && !isTrashed) {

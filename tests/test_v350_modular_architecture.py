@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -114,7 +117,7 @@ class V350ModularArchitectureTests(unittest.TestCase):
         self.assertNotIn("机密纪要不得出现在诊断中", headless["json"])
         self.assertNotIn(str(self.root), headless["json"])
         parsed_json = json.loads(headless["json"])
-        self.assertEqual(parsed_json["appVersion"], "4.9.31")
+        self.assertEqual(parsed_json["appVersion"], "4.9.32")
 
         # Windowed RunNoteApi.export_diagnostics() writes via save file dialog (and handles cancel)
         out_diag = self.root / "exported_diag"
@@ -309,6 +312,77 @@ class V350ModularArchitectureTests(unittest.TestCase):
             raw_js = jp.read_bytes().replace(b"\r\n", b"\n")
             self.assertNotIn(b"\r", raw_js, f"Bare CR found in {jp}")
             self.assertTrue(raw_js.endswith(b"\n"), f"Missing trailing LF in {jp}")
+
+    def test_05_frontend_js_syntax_and_esm_imports(self) -> None:
+        js_root = REPO_ROOT / "web" / "js"
+        js_files = sorted(js_root.rglob("*.js"))
+        self.assertGreaterEqual(len(js_files), 20)
+
+        # 1. Pure-Python ES module import/export integrity check (runs even without Node)
+        export_decl_re = re.compile(
+            r"^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)",
+            re.M,
+        )
+        export_list_re = re.compile(r"export\s*\{([^}]+)\}")
+        import_named_re = re.compile(
+            r"import\s*\{([^}]+)\}\s*from\s*['\"](\.[^'\"]+)['\"]",
+            re.S,
+        )
+        import_path_re = re.compile(r"import\s+[^'\"]*?from\s*['\"](\.[^'\"]+)['\"]", re.S)
+
+        exports_by_file: dict[Path, set[str]] = {}
+        sources: dict[Path, str] = {}
+        for jf in js_files:
+            src = jf.read_text(encoding="utf-8")
+            sources[jf] = src
+            names = set(export_decl_re.findall(src))
+            for block in export_list_re.findall(src):
+                for item in block.split(","):
+                    part = item.strip()
+                    if not part:
+                        continue
+                    if " as " in part:
+                        names.add(part.split(" as ", 1)[1].strip())
+                    else:
+                        names.add(part)
+            exports_by_file[jf.resolve()] = names
+
+        for jf, src in sources.items():
+            for rel in import_path_re.findall(src):
+                target = (jf.parent / rel).resolve()
+                self.assertTrue(
+                    target.is_file(),
+                    f"Broken JS import in {jf.relative_to(REPO_ROOT)}: {rel}",
+                )
+            for names_block, rel in import_named_re.findall(src):
+                target = (jf.parent / rel).resolve()
+                exported = exports_by_file.get(target, set())
+                for item in names_block.split(","):
+                    part = re.sub(r"//.*", "", item).strip()
+                    if not part:
+                        continue
+                    sym = part.split(" as ", 1)[0].strip() if " as " in part else part
+                    self.assertIn(
+                        sym,
+                        exported,
+                        f"Missing export '{sym}' in {target.relative_to(REPO_ROOT)} "
+                        f"(imported by {jf.relative_to(REPO_ROOT)})",
+                    )
+
+        # 2. Full JS parser/syntax check (catches SyntaxError & duplicate const/let)
+        node_bin = shutil.which("node")
+        if node_bin:
+            failures: list[str] = []
+            for jf in js_files:
+                proc = subprocess.run(
+                    [node_bin, "--check", "--input-type=module"],
+                    input=jf.read_bytes(),
+                    capture_output=True,
+                )
+                if proc.returncode != 0:
+                    err = proc.stderr.decode("utf-8", errors="replace").strip()
+                    failures.append(f"{jf.relative_to(REPO_ROOT)}:\n{err}")
+            self.assertEqual(failures, [], "JS syntax check failed:\n" + "\n\n".join(failures))
 
 
 if __name__ == "__main__":
