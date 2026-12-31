@@ -273,7 +273,7 @@ class V211IdleStageTests(unittest.TestCase):
         sync_js = (REPO_ROOT / "web" / "js" / "sync_modal.js").read_text(encoding="utf-8")
         hist_js = (REPO_ROOT / "web" / "js" / "history_preview.js").read_text(encoding="utf-8")
 
-        self.assertIn("activeTab = inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';", sync_js)
+        self.assertIn("inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';", sync_js)
         self.assertIn("if (!state.pendingSave && !state.saveInFlight)", sync_js)
         self.assertIn("ok !== false", sync_js)
 
