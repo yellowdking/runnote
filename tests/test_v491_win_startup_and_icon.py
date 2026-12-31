@@ -171,7 +171,7 @@ class TestV491WinStartupAndIcon(unittest.TestCase):
 
             ver_file = build_portable.write_windows_version_info(td_p / "ver.txt", "4.9.28")
             ver_txt = ver_file.read_text(encoding="utf-8")
-            self.assertIn("filevers=(4, 9, 27, 0)", ver_txt)
+            self.assertIn("filevers=(4, 9, 28, 0)", ver_txt)
             self.assertIn("StringStruct('ProductName', '润记')", ver_txt)
 
             iss = build_portable.render_windows_inno_setup_iss(
