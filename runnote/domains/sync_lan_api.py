@@ -69,6 +69,7 @@ class SyncLanApiMixin:
 
                 self._sync_engine = SyncEngine(self._vault)
                 self._sync_engine.set_inbox_badge_callback(self._push_inbox_badge_to_ui)
+                self._sync_engine.set_space_event_callback(self._push_space_event_to_ui)
             return self._sync_engine
 
     def _push_inbox_badge_to_ui(self, count: int) -> None:
@@ -78,6 +79,13 @@ class SyncLanApiMixin:
         with contextlib.suppress(Exception):
             win.evaluate_js(f"window.__runnoteOnSyncInbox?.({max(0, int(count))})")
 
+    def _push_space_event_to_ui(self, kind: str, space_id: str = "") -> None:
+        win = getattr(self, "_window", None)
+        if win is None or not getattr(self._vault, "is_unlocked", False):
+            return
+        with contextlib.suppress(Exception):
+            win.evaluate_js(f"window.__runnoteOnSpaceEvent?.({json.dumps(str(kind))},{json.dumps(str(space_id))})")
+
     def _prune_sync_devices_bg(self) -> None:
         with contextlib.suppress(Exception):
             if self._vault.is_unlocked:
@@ -86,7 +94,9 @@ class SyncLanApiMixin:
     def _start_sync_bg_watcher(self) -> None:
         with contextlib.suppress(Exception):
             if self._vault.is_unlocked:
-                self._get_sync_engine().start_bg_watcher()
+                eng = self._get_sync_engine()
+                eng.start_bg_watcher()
+                eng.reconcile_spaces()
 
     def _cancel_autopush_timer(self, note_id: str) -> None:
         with self._lock:
@@ -105,7 +115,9 @@ class SyncLanApiMixin:
             self._autopush_timers.clear()
 
     def _schedule_autopush_if_needed(self, note_id: str, summary: dict[str, Any]) -> None:
-        if not summary.get("autoPush") or summary.get("syncBadge") != "dirty":
+        is_space = str(summary.get("notebookId") or "").strip().lower().startswith("space_") and not bool(summary.get("noteLocked"))
+        is_auto = bool(summary.get("autoPush") and summary.get("syncBadge") == "dirty")
+        if not is_space and not is_auto:
             return
 
         def _fire():
@@ -114,7 +126,10 @@ class SyncLanApiMixin:
                 if not self._vault.is_unlocked:
                     return
             try:
-                self.sync_push_note(note_id)
+                if is_space:
+                    self.sync_push_space_note(note_id)
+                if is_auto:
+                    self.sync_push_note(note_id)
             except Exception:
                 pass
 
@@ -122,7 +137,8 @@ class SyncLanApiMixin:
             prev = self._autopush_timers.pop(note_id, None)
             if prev is not None:
                 prev.cancel()
-            t = threading.Timer(AUTOPUSH_DEBOUNCE_SEC, _fire)
+            delay = 3.0 if is_space else AUTOPUSH_DEBOUNCE_SEC
+            t = threading.Timer(delay, _fire)
             t.daemon = True
             self._autopush_timers[note_id] = t
             t.start()
@@ -268,17 +284,26 @@ class SyncLanApiMixin:
 
         return self._run_sync(_do, stage="pull_inbox")
 
-    def sync_fetch_peer_catalog(self, device_id: str = "") -> dict[str, Any]:
-        return self._run_sync(lambda e: e.fetch_peer_catalog(device_id or ""), stage="fetch_peer_catalog")
+    def sync_list_spaces(self) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.list_spaces(), stage="space_list")
 
-    def sync_pull_peer_notes(self, device_id: str = "", note_ids: list[str] | None = None) -> dict[str, Any]:
-        def _do(e):
-            res = e.pull_peer_notes(device_id or "", list(note_ids or []))
-            if res.get("ok") and "count" not in res:
-                res["count"] = len(res.get("imported") or [])
-            return res
+    def sync_create_space(self, name: str = "", color: str = "jade", device_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.create_space(name or "", color=color or "jade", device_ids=list(device_ids or [])), stage="space_create")
 
-        return self._run_sync(_do, stage="pull_peer_notes")
+    def sync_invite_space(self, space_id: str = "", device_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.invite_to_space(space_id or "", list(device_ids or [])), stage="space_invite")
+
+    def sync_respond_space_invite(self, space_id: str = "", accept: bool = True) -> dict[str, Any]:
+        return self._run_sync(lambda e: e.respond_space_invite(space_id or "", bool(accept)), stage="space_respond")
+
+    def sync_leave_space(self, space_id: str = "", target_device_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.leave_space(space_id or "", target_device_id=target_device_id or ""), stage="space_leave")
+
+    def sync_push_space_note(self, note_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.push_space_note(note_id or ""), stage="space_push")
+
+    def sync_reconcile_spaces(self, space_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.reconcile_spaces(space_id=(space_id or "").strip() or None), stage="space_reconcile")
 
     # ---- Temporary Web Share ----
 

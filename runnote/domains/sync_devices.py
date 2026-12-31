@@ -166,6 +166,10 @@ def revoke_device_on_engine(
         if getattr(engine._vault, "is_unlocked", False) and hasattr(engine._vault, "clear_peer_autopush"):
             with contextlib.suppress(Exception):
                 engine._vault.clear_peer_autopush(dev_id)
+        with contextlib.suppress(Exception):
+            from .shared_spaces import remove_peer_from_all_spaces_on_engine
+
+            remove_peer_from_all_spaces_on_engine(engine, dev_id, allow_bg=allow_bg)
         engine._persist_state(allow_bg=allow_bg)
         # If UI is locked and no paired devices remain, tear down bg sync watcher & wipe bg key immediately!
         if not getattr(engine._vault, "is_unlocked", False) and not engine.has_bg_sync_targets():
@@ -310,64 +314,3 @@ def restore_backup_in_vault(vault: Any, src_path: str | Path, *, atomic_write_fn
         vault.unlock("")
         return {"status": vault.status(), "needsUnlock": False}
     return {"status": status, "needsUnlock": True}
-
-
-def bg_list_pullable_catalog_from_vault(vault: Any, dek: bytes) -> list[dict[str, Any]]:
-    """Read-only catalog of pullable notes (strictly excludes trashed & privacy-locked notes)."""
-    from ..crypto import KIND_INDEX, VaultCorruptionError, decrypt_json
-    from ..vault_codec import SAFE_ID_RE
-
-    if vault._dek is not None and vault._index:
-        entries_map = vault._index
-    elif vault.index_path.is_file():
-        try:
-            loaded = decrypt_json(vault.index_path.read_bytes(), dek, expected_kind=KIND_INDEX, file_id="index")
-            raw_notes = loaded.get("notes") if isinstance(loaded, dict) else {}
-            entries_map = raw_notes if isinstance(raw_notes, dict) else {}
-        except VaultCorruptionError:
-            entries_map = {}
-    else:
-        entries_map = {}
-
-    catalog: list[dict[str, Any]] = []
-    for nid, entry in entries_map.items():
-        if not isinstance(entry, dict) or entry.get("trashed") or entry.get("noteLocked"):
-            continue
-        clean_id = str(entry.get("id") or nid or "").strip()
-        if not clean_id or not SAFE_ID_RE.match(clean_id):
-            continue
-        catalog.append(
-            {
-                "id": clean_id,
-                "title": str(entry.get("title") or "无标题")[:120],
-                "type": str(entry.get("type") or "text"),
-                "updatedAt": str(entry.get("updatedAt") or ""),
-                "rev": int(entry.get("rev") or 1),
-                "contentHash": str(entry.get("contentHash") or ""),
-                "tags": [str(t).strip() for t in (entry.get("tags") or []) if str(t).strip()][:16],
-            }
-        )
-    catalog.sort(key=lambda item: item.get("updatedAt") or "", reverse=True)
-    return catalog
-
-
-def bg_get_pullable_note_from_vault(vault: Any, dek: bytes, note_id: str) -> tuple[dict[str, Any], str]:
-    """Read-only single note decrypt; hard-rejects trashed or privacy-locked notes."""
-    from ..crypto import KIND_NOTE, decrypt_json
-    from ..domains.note_lock_api import normalize_note_lock
-    from ..vault_codec import SAFE_ID_RE
-
-    nid = str(note_id or "").strip()
-    if not nid or not SAFE_ID_RE.match(nid):
-        raise FileNotFoundError("找不到该笔记")
-    npath = vault._note_path(nid)
-    if not npath.is_file():
-        raise FileNotFoundError("找不到该笔记")
-    note = decrypt_json(npath.read_bytes(), dek, expected_kind=KIND_NOTE, file_id=nid)
-    if not isinstance(note, dict) or note.get("trashed") or normalize_note_lock(note.get("noteLock")) is not None:
-        raise PermissionError("该笔记受隐私锁保护或不可获取")
-    ocr_text = str((vault._index.get(nid) or {}).get("ocrText") or "") if (vault._dek is not None and nid in vault._index) else ""
-    if not ocr_text:
-        smeta = note.get("syncMeta") if isinstance(note.get("syncMeta"), dict) else {}
-        ocr_text = str(smeta.get("ocrText") or note.get("ocrText") or "")
-    return note, ocr_text[:4000]

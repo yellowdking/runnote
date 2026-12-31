@@ -22,7 +22,7 @@ import {
   renderShareDock,
   showShareDock,
 } from './sync_share_dock.js';
-import { openPeerPullModal } from './sync_peer_pull.js';
+import { renderSpacesTabHtml, wireSpacesTab } from './sync_spaces.js';
 import { bindWebShareContext, openWebShareModal } from './sync_web_share.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
@@ -189,6 +189,10 @@ async function openSyncModal(initialTab = '') {
   const builtinTapTracker = createSevenTapTracker(null, 2500);
   let devices = [];
   let inboxItems = [];
+  let spaces = [];
+  let spaceInvites = [];
+  let spaceCreateOpen = false;
+  let spaceInviteTargetId = null;
   let lastReceivedItems = [];
   let activeSession = null;
   let pollTimer = null;
@@ -245,15 +249,24 @@ async function openSyncModal(initialTab = '') {
       relayCardState.deviceLabelDraft = st.deviceLabel || relayCardState.deviceLabelDraft || DEFAULT_DEVICE_LABEL;
     }
     if (syncStatus.available) {
-      const [devRes, inbRes] = await Promise.all([api.sync_list_devices(), api.sync_list_inbox()]);
+      const [devRes, inbRes, spRes] = await Promise.all([
+        api.sync_list_devices(),
+        api.sync_list_inbox(),
+        api.sync_list_spaces(),
+      ]);
       if (devRes.ok && Array.isArray(devRes.devices)) {
         devices = devRes.devices;
         state.pairedDevices = devices;
       }
       if (inbRes.ok && Array.isArray(inbRes.items)) {
         inboxItems = inbRes.items;
-        updateInboxBadge(inboxItems.length);
       }
+      if (spRes?.ok) {
+        spaces = Array.isArray(spRes.spaces) ? spRes.spaces : [];
+        spaceInvites = Array.isArray(spRes.invites) ? spRes.invites : [];
+        state.spaceInviteCount = spaceInvites.length;
+      }
+      updateInboxBadge(inboxItems.length);
     }
   };
 
@@ -395,11 +408,23 @@ async function openSyncModal(initialTab = '') {
       return `<div class="relay-builtin-row"><input id="sync-oneshot-recv-uri" class="run-input" type="text" placeholder="粘贴单次接收码或链接" autocomplete="off" ${syncStatus.available ? '' : 'disabled'} /><button id="btn-sync-oneshot-recv" class="btn btn-primary btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>接收</button></div>${activeSession?.originTab === 'recv' || (activeSession?.kind === 'oneshot_recv' && !activeSession?.originTab) ? renderSessionPanel() : ''}${recentHtml}<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><div style="display:inline-flex;align-items:center;gap:8px;"><button id="btn-sync-refresh-inbox" class="btn btn-soft btn-sm" type="button" ${syncStatus.available ? '' : 'disabled'}>${icons.ui('refresh', 14)}<span>刷新</span></button>${inboxItems.length >= 2 ? `<span class="sync-pending-count">待接收 ${inboxItems.length} 篇</span>` : ''}</div>${inboxItems.length >= 2 ? `<button id="btn-sync-pull-all" class="btn btn-primary btn-sm" type="button">全部接收</button>` : ''}</div><div class="sync-list">${listHtml}</div>`;
     }
 
+    if (activeTab === 'spaces') {
+      return renderSpacesTabHtml({
+        spaces,
+        invites: spaceInvites,
+        devices,
+        createOpen: spaceCreateOpen,
+        inviteTargetId: spaceInviteTargetId,
+        escapeHtml,
+        icons,
+      });
+    }
+
     const devHtml = devices.length
       ? devices
           .map(
             (d) =>
-              `<div class="sync-item-card"><div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;"><span class="note-type-dot type-topology">${icons.ui(isMobilePeer(d) ? 'phone' : 'device', 14)}</span><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div></div></div><div style="display:flex;gap:6px;"><button class="btn btn-soft btn-sm" data-pull-dev="${escapeHtml(d.id)}" type="button">获取</button><button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button></div></div>`
+              `<div class="sync-item-card"><div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;"><span class="note-type-dot type-topology">${icons.ui(isMobilePeer(d) ? 'phone' : 'device', 14)}</span><div class="sync-item-info"><div class="sync-item-title">${escapeHtml(d.label || '已配对设备')}</div></div></div><div style="display:flex;gap:6px;"><button class="btn btn-danger btn-sm" data-revoke-dev="${escapeHtml(d.id)}" type="button">移除</button></div></div>`
           )
           .join('')
       : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">暂无已配对设备</div>`;
@@ -415,6 +440,7 @@ async function openSyncModal(initialTab = '') {
   const renderSyncBody = () => {
     const currentLabelVal = relayCardState.deviceLabelDraft || syncStatus.deviceLabel || DEFAULT_DEVICE_LABEL;
     const recvTabLabel = inboxItems.length > 0 ? `接收 (${inboxItems.length})` : '接收';
+    const spaceTabLabel = spaceInvites.length > 0 ? `空间 (${spaceInvites.length})` : '空间';
     const relayCardHtml = renderRelayConfigCardHtml({
       prefix: 'sync-relay',
       status: relayCardState.status,
@@ -429,7 +455,7 @@ async function openSyncModal(initialTab = '') {
       escapeHtml,
     });
 
-    bodyEl.innerHTML = `<div class="relay-bar">${relayCardHtml}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
+    bodyEl.innerHTML = `<div class="relay-bar">${relayCardHtml}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'spaces' ? ' active' : ''}" data-stab="spaces">${icons.ui('sync', 14)}<span>${escapeHtml(spaceTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
     wireRelayConfigCard({
       $,
@@ -579,27 +605,36 @@ async function openSyncModal(initialTab = '') {
       });
     });
 
-    bodyEl.querySelectorAll('[data-pull-dev]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const dev = devices.find((d) => d.id === btn.dataset.pullDev);
-        if (!dev) return;
-        openPeerPullModal(dev, {
-          $,
-          state,
-          els,
-          escapeHtml,
-          formatTime,
-          notify,
-          handlePulledNotes,
-          onBack: async () => {
-            if (backdrop.isConnected) {
-              await loadSyncData();
-              renderSyncBody();
+    if (activeTab === 'spaces') {
+      wireSpacesTab({
+        $,
+        bodyEl,
+        api,
+        notify,
+        setCreateOpen: (v) => {
+          spaceCreateOpen = v;
+        },
+        setInviteTargetId: (v) => {
+          spaceInviteTargetId = v;
+        },
+        onSpacesChanged: async (newCfg) => {
+          if (newCfg && Array.isArray(newCfg.notebooks)) {
+            state.config = { ...state.config, ...newCfg };
+            renderNavSection();
+          } else {
+            const cfgRes = await api.get_config();
+            if (cfgRes?.ok && cfgRes.config) {
+              state.config = { ...state.config, ...cfgRes.config };
+              renderNavSection();
             }
-          },
-        });
+          }
+          await loadSyncData();
+          await refreshNoteList();
+          if (backdrop.isConnected) renderSyncBody();
+        },
+        render: renderSyncBody,
       });
-    });
+    }
 
     bodyEl.querySelectorAll('[data-revoke-dev]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -727,7 +762,7 @@ async function openSyncModal(initialTab = '') {
   await loadSyncData(true);
   if (!backdrop.isConnected || !state?.status?.unlocked) return;
   if (!activeTab) {
-    activeTab = inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';
+    activeTab = spaceInvites.length > 0 ? 'spaces' : inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';
   }
   renderSyncBody();
 }
@@ -762,9 +797,10 @@ function updateInboxBadge(count) {
   if (!state || !els) return;
   const n = Math.max(0, Number(count || 0));
   state.inboxCount = n;
+  const total = n + Math.max(0, Number(state.spaceInviteCount || 0));
   if (!els.syncInboxBadge) return;
-  if (n > 0) {
-    els.syncInboxBadge.textContent = n > 99 ? '99+' : String(n);
+  if (total > 0) {
+    els.syncInboxBadge.textContent = total > 99 ? '99+' : String(total);
     els.syncInboxBadge.classList.remove('hidden');
   } else {
     els.syncInboxBadge.classList.add('hidden');
@@ -776,10 +812,39 @@ window.__runnoteOnSyncInbox = (count) => {
   updateInboxBadge(count);
 };
 
+window.__runnoteOnSpaceEvent = async (kind) => {
+  if (!state?.status?.unlocked) return;
+  try {
+    const [spRes, cfgRes] = await Promise.all([api.sync_list_spaces(), api.get_config()]);
+    if (cfgRes?.ok && cfgRes.config) {
+      state.config = { ...state.config, ...cfgRes.config };
+      renderNavSection();
+    }
+    if (spRes?.ok) {
+      state.spaceInviteCount = Array.isArray(spRes.invites) ? spRes.invites.length : 0;
+      updateInboxBadge(state.inboxCount || 0);
+    }
+    if (kind === 'note_synced') {
+      await refreshNoteList();
+      if (state.activeNote && !state.pendingSave && !state.saveInFlight) {
+        const fresh = await api.get_note(state.activeNote.id);
+        if (fresh?.ok && fresh.note && fresh.note.syncMeta?.contentHash !== state.activeNote.syncMeta?.contentHash) {
+          await openNoteById(state.activeNote.id);
+        }
+      }
+    } else if (kind === 'invite') {
+      notify('收到共享空间邀请', 'info');
+    }
+  } catch {}
+};
+
 async function checkSyncInboxQuietly() {
   if (!state.status?.unlocked) return;
   try {
-    const res = await api.sync_check_inbox();
+    const [res, spRes] = await Promise.all([api.sync_check_inbox(), api.sync_list_spaces()]);
+    if (spRes?.ok) {
+      state.spaceInviteCount = Array.isArray(spRes.invites) ? spRes.invites.length : 0;
+    }
     if (res?.ok) {
       updateInboxBadge(res.count ?? res.items?.length ?? 0);
     }

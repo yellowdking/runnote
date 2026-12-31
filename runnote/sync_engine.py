@@ -19,10 +19,17 @@ from pathlib import Path
 from typing import Any
 
 from .crypto import replace_with_win_retry
-from .domains.peer_pull import (
-    fetch_peer_catalog_on_engine,
+from .domains.shared_spaces import (
+    create_space_on_engine,
+    invite_to_space_on_engine,
+    leave_space_on_engine,
+    list_spaces_on_engine,
+    push_space_note_on_engine,
+    reconcile_spaces_on_engine,
+    respond_space_invite_on_engine,
+)
+from .domains.space_sync import (
     poll_inbox_controls_on_engine,
-    pull_peer_notes_on_engine,
     run_bg_inbox_watcher_loop,
 )
 from .domains.sync_devices import (
@@ -35,9 +42,9 @@ from .domains.sync_relay import (
     DEFAULT_DEVICE_LABEL,
     SYNCTOOL_APP_ID,
     SYNCTOOL_FALLBACK_TAG,
-    SYNCTOOL_PULL_SCHEMA,
     SYNCTOOL_RELEASE_URL,
     SYNCTOOL_SCHEMA,
+    SYNCTOOL_SPACE_SCHEMA,
     SYNCTOOL_VERSION,
     _BUILTIN_RELAY_DOMAIN,
     _BUILTIN_RELAY_SEALED_HEX,
@@ -179,23 +186,26 @@ class SyncEngine:
         self._sessions: dict[str, _SyncSession] = {}
         self._last_device_prune_mono: float = 0.0
         self._burning_items: set[str] = set()
-        self._processing_pull_items: set[str] = set()
-        self._pull_catalog_events: dict[str, threading.Event] = {}
-        self._pull_catalog_targets: dict[str, str] = {}
-        self._pull_catalogs: dict[str, dict[str, Any]] = {}
-        self._active_note_pulls: dict[str, str] = {}
-        self._pull_done_events: dict[str, threading.Event] = {}
-        self._pull_done_meta: dict[str, dict[str, Any]] = {}
-        self._pull_imported: dict[str, list[dict[str, Any]]] = {}
+        self._processing_space_items: set[str] = set()
         self._bg_watch_stop: threading.Event | None = None
         self._bg_watch_thread: threading.Thread | None = None
         self._bg_watch_proc: subprocess.Popen[str] | None = None
         self._bg_watch_epoch: int = 0
         self._on_inbox_count: Any = None
+        self._on_space_event: Any = None
         atexit.register(self._atexit_cleanup)
 
     def set_inbox_badge_callback(self, cb: Any) -> None:
         self._on_inbox_count = cb
+
+    def set_space_event_callback(self, cb: Any) -> None:
+        self._on_space_event = cb
+
+    def _notify_space_event(self, kind: str, space_id: str = "") -> None:
+        cb = self._on_space_event
+        if callable(cb) and getattr(self._vault, "is_unlocked", False):
+            with contextlib.suppress(Exception):
+                cb(kind, space_id)
 
     def _notify_inbox_badge(self, count: int) -> None:
         cb = self._on_inbox_count
@@ -966,10 +976,7 @@ class SyncEngine:
     ) -> tuple[Path, Path, list[tuple[Path, str]], dict[str, Any]]:
         from .vault_codec import stage_parcel_files_for_send
 
-        if bg_read_mode and hasattr(self._vault, "bg_get_pullable_note"):
-            note, _ = self._vault.bg_get_pullable_note(note_id)
-        else:
-            note = self._vault.get_note(note_id)
+        note = self._vault.get_note(note_id)
         origin_device_id = ""
         if self._ephemeral_dir and self._ephemeral_dir.exists():
             ks = self._read_keystore_dict(self._ephemeral_dir)
@@ -1050,11 +1057,26 @@ class SyncEngine:
     def push_note(self, note_id: str, device_id: str = "") -> dict[str, Any]:
         return push_note_on_engine(self, note_id, device_id=device_id)
 
-    def fetch_peer_catalog(self, device_id: str, *, timeout_sec: float = 25.0) -> dict[str, Any]:
-        return fetch_peer_catalog_on_engine(self, device_id, timeout_sec=timeout_sec)
+    def list_spaces(self) -> dict[str, Any]:
+        return list_spaces_on_engine(self)
 
-    def pull_peer_notes(self, device_id: str, note_ids: list[str], *, timeout_sec: float = 60.0) -> dict[str, Any]:
-        return pull_peer_notes_on_engine(self, device_id, note_ids, timeout_sec=timeout_sec)
+    def create_space(self, name: str, *, color: str = "jade", device_ids: list[str] | None = None) -> dict[str, Any]:
+        return create_space_on_engine(self, name, color=color, device_ids=device_ids)
+
+    def invite_to_space(self, space_id: str, device_ids: list[str]) -> dict[str, Any]:
+        return invite_to_space_on_engine(self, space_id, device_ids)
+
+    def respond_space_invite(self, space_id: str, accept: bool) -> dict[str, Any]:
+        return respond_space_invite_on_engine(self, space_id, accept)
+
+    def leave_space(self, space_id: str, *, target_device_id: str = "") -> dict[str, Any]:
+        return leave_space_on_engine(self, space_id, target_device_id=target_device_id)
+
+    def push_space_note(self, note_id: str) -> dict[str, Any]:
+        return push_space_note_on_engine(self, note_id)
+
+    def reconcile_spaces(self, *, space_id: str | None = None) -> dict[str, Any]:
+        return reconcile_spaces_on_engine(self, space_id=space_id)
 
     def poll_inbox_controls(self, *, allow_bg: bool = False) -> list[dict[str, Any]]:
         return poll_inbox_controls_on_engine(self, allow_bg=allow_bg)

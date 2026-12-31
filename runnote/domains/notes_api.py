@@ -192,6 +192,7 @@ class NotesApiMixin:
     def create_note(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         def _run():
             note, summary = self._vault.create_note(payload or {})
+            self._schedule_autopush_if_needed(summary["id"], summary)
             diag_logger.record("NOTE", "NOTE-CREATE", "create_note", ok=True, detail=f"type={summary.get('type')}")
             return {"ok": True, "note": note, "summary": summary}
 
@@ -257,6 +258,9 @@ class NotesApiMixin:
         def _run():
             self._cancel_autopush_timer(note_id)
             self._vault.delete_note(note_id, permanent=bool(permanent))
+            if not permanent:
+                with contextlib.suppress(Exception):
+                    self._schedule_autopush_if_needed(note_id, self._vault.get_note_summary(note_id))
             diag_logger.record("NOTE", "NOTE-DELETE", "delete_note", ok=True, detail=f"perm={bool(permanent)}")
             return {"ok": True}
 

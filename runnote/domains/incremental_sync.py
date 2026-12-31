@@ -69,10 +69,7 @@ def stage_parcel_files_for_send_impl(
     from ..vault_codec import compute_note_content_hash, html_to_markdown
 
     ocr_text = ""
-    if bg_read_mode and hasattr(vault, "bg_get_pullable_note"):
-        note, ocr_text = vault.bg_get_pullable_note(note_id)
-    else:
-        note = vault.get_note(note_id)
+    note = vault.get_note(note_id)
     eff_mime_to_ext = mime_to_ext if mime_to_ext is not None else _MIME_TO_EXT
     raw_aids = asset_ids if asset_ids is not None else collect_note_asset_ids(note)
     clean_asset_ids = list(dict.fromkeys(str(a).strip().lower() for a in raw_aids if _ASSET_HEX64_RE.match(str(a).strip().lower())))

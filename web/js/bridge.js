@@ -1037,8 +1037,13 @@ export const api = {
   sync_recv_oneshot: (uriOrCode = '') => callPy('sync_recv_oneshot', uriOrCode),
   sync_list_inbox: () => callPy('sync_list_inbox'),
   sync_pull_inbox: (itemId = null) => callPy('sync_pull_inbox', itemId),
-  sync_fetch_peer_catalog: (deviceId = '') => callPy('sync_fetch_peer_catalog', deviceId),
-  sync_pull_peer_notes: (deviceId = '', noteIds = []) => callPy('sync_pull_peer_notes', deviceId, noteIds),
+  sync_list_spaces: () => callPy('sync_list_spaces'),
+  sync_create_space: (name = '', color = 'jade', deviceIds = []) => callPy('sync_create_space', name, color, deviceIds),
+  sync_invite_space: (spaceId = '', deviceIds = []) => callPy('sync_invite_space', spaceId, deviceIds),
+  sync_respond_space_invite: (spaceId = '', accept = true) => callPy('sync_respond_space_invite', spaceId, accept),
+  sync_leave_space: (spaceId = '', targetDeviceId = '') => callPy('sync_leave_space', spaceId, targetDeviceId),
+  sync_push_space_note: (noteId = '') => callPy('sync_push_space_note', noteId),
+  sync_reconcile_spaces: (spaceId = '') => callPy('sync_reconcile_spaces', spaceId),
 
   /* ---------- v2 托盘与速记 ---------- */
   quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),

@@ -271,7 +271,7 @@ def push_note_on_engine(engine: Any, note_id: str, device_id: str = "") -> dict[
 
 
 def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
-    from .peer_pull import process_inbox_entries_on_engine
+    from .space_sync import process_inbox_entries_on_engine
 
     if engine.bin_path is None:
         return {"ok": False, "error": "未检测到同步组件"}
@@ -300,7 +300,7 @@ def list_inbox_on_engine(engine: Any, app_id: str) -> dict[str, Any]:
 
 
 def pull_inbox_on_engine(engine: Any, app_id: str, item_id: str | None = None) -> dict[str, Any]:
-    from .peer_pull import is_pull_control_schema
+    from .space_sync import is_legacy_pull_schema, is_space_schema
 
     if engine.bin_path is None:
         return {"ok": False, "error": "未检测到同步组件"}
@@ -323,7 +323,7 @@ def pull_inbox_on_engine(engine: Any, app_id: str, item_id: str | None = None) -
                 continue
             manifest = item.get("manifest") if isinstance(item.get("manifest"), dict) else {}
             schema = str(manifest.get("schema") or "").strip()
-            if is_pull_control_schema(schema):
+            if is_space_schema(schema) or is_legacy_pull_schema(schema):
                 continue
             minfo = engine._observe_verified_manifest(
                 manifest, is_note_transfer=not bool(extract_manifest_peer_info(manifest)["isProfile"])

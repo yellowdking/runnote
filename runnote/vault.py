@@ -1163,6 +1163,8 @@ class VaultManager:
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
         raw_nl = note["noteLock"] if "noteLock" in note else (existing_disk or {}).get("noteLock")
         if (norm_nl := normalize_note_lock(raw_nl)) is not None:
+            if str(clean_note.get("notebookId") or "").strip().lower().startswith("space_"):
+                raise PermissionError("隐私锁笔记不可移入共享空间")
             clean_note["noteLock"] = norm_nl
 
         prev_ocr = str(existing_meta.get("ocrText") or "")
@@ -1512,16 +1514,6 @@ class VaultManager:
     def bg_load_sync_state(self) -> bytes | None:
         from .domains.sync_devices import bg_load_sync_state_from_vault as _ld
         return _ld(self, self._require_bg_sync_dek())
-
-    @_synchronized
-    def bg_list_pullable_catalog(self) -> list[dict[str, Any]]:
-        from .domains.sync_devices import bg_list_pullable_catalog_from_vault as _cat
-        return _cat(self, self._require_bg_sync_dek())
-
-    @_synchronized
-    def bg_get_pullable_note(self, note_id: str) -> tuple[dict[str, Any], str]:
-        from .domains.sync_devices import bg_get_pullable_note_from_vault as _get
-        return _get(self, self._require_bg_sync_dek(), note_id)
 
     @_synchronized
     def bg_get_asset_bytes(self, asset_id: str) -> tuple[bytes, str]:

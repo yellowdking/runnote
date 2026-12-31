@@ -355,18 +355,19 @@ function renderNavSection() {
       ? VOICE_ICON_SVG
       : icons.modeIcon(state.filterType, 12);
   const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
+  const inNav = !state.todoBoardOpen && !state.graphViewOpen;
+  const chip = (act, attr, body) => `<button class="nav-chip${act ? ' active' : ''}" ${attr}>${body}</button>`;
   const chips = [
-    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'all' ? ' active' : ''}" data-view="all">${icons.ui('folder', 12)}<span>全部</span></button>`,
-    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'favorite' ? ' active' : ''}" data-view="favorite">${icons.ui('star', 12)}<span>星标</span></button>`,
-    `<button class="nav-chip${state.todoBoardOpen ? ' active' : ''}" data-action="open-todos">${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}</button>`,
-    `<button class="nav-chip${state.graphViewOpen ? ' active' : ''}" data-action="open-graph">${icons.ui('topology', 12)}<span>图谱</span></button>`,
-    `<button class="nav-chip${isTypeFiltered ? ' active' : ''}" data-action="pick-type" title="按类型筛选">${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span></button>`,
-    ...notebooks.map(
-      (nb) =>
-        `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(nb.id)}"><span>${escapeHtml(nb.name)}</span></button>`
+    chip(inNav && state.filterView === 'all', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
+    chip(inNav && state.filterView === 'favorite', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
+    chip(state.todoBoardOpen, 'data-action="open-todos"', `${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}`),
+    chip(state.graphViewOpen, 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
+    chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
+    ...notebooks.map((nb) =>
+      chip(inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id, `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`, `${(nb.id || '').startsWith('space_') ? icons.ui('sync', 11) : ''}<span>${escapeHtml(nb.name)}</span>`)
     ),
-    `<button class="nav-chip${!state.todoBoardOpen && !state.graphViewOpen && state.filterView === 'trash' ? ' active' : ''}" data-view="trash">${icons.ui('trash', 12)}<span>回收站</span></button>`,
-    `<button class="nav-chip" data-action="add-notebook" title="新建笔记本">${icons.ui('plus', 12)}</button>`,
+    chip(inNav && state.filterView === 'trash', 'data-view="trash"', `${icons.ui('trash', 12)}<span>回收站</span>`),
+    chip(false, 'data-action="add-notebook" title="新建笔记本"', icons.ui('plus', 12)),
   ];
   els.navSection.innerHTML = chips.join('');
 
@@ -1630,7 +1631,12 @@ function initStaticUI() {
   // 笔记元信息条交互
   els.notebookSelect.addEventListener('change', () => {
     if (!state.activeNote) return;
-    state.activeNote.notebookId = els.notebookSelect.value;
+    const v = els.notebookSelect.value;
+    if (v.startsWith('space_') && state.activeNote.noteLock?.enabled) {
+      els.notebookSelect.value = state.activeNote.notebookId || '';
+      return notify('隐私锁笔记不可移入共享空间', 'warn');
+    }
+    state.activeNote.notebookId = v;
     scheduleSave();
   });
 

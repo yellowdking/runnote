@@ -252,6 +252,12 @@ def apply_incoming_sync_note_in_vault(
         cand_aids = list(dict.fromkeys(str(a).strip().lower() for a in (meta.get("allAssetIds") or collect_note_asset_ids(inc)) if re.match(r"^[a-f0-9]{64}$", str(a).strip().lower())))
         present_aids = [aid for aid in cand_aids if (vault.has_asset(aid) if hasattr(vault, "has_asset") else False)]
 
+    space_id = str(meta.get("spaceId") or "").strip().lower()
+    if space_id.startswith("space_"):
+        inc["notebookId"] = space_id
+    if "trashed" in meta:
+        inc["trashed"] = bool(meta["trashed"])
+
     if not vault._note_path(note_id).is_file():
         inc.pop("sortOrder", None)
         inc["ocrText"] = inc_ocr_text
@@ -298,7 +304,10 @@ def apply_incoming_sync_note_in_vault(
             synced_hash=shash, peer_last_hash=inc_hash, synced_rev=srev, synced_asset_ids=present_aids,
         )
 
-    if inc_hash == local_hash or inc_norm_hash == local_hash or (peer_last_hash and inc_hash == peer_last_hash and local_hash == last_synced_hash):
+    trashed_changed = ("trashed" in inc) and (bool(inc.get("trashed", False)) != bool(local_note.get("trashed", False)))
+    nb_changed = bool(space_id.startswith("space_") and str(local_note.get("notebookId") or "").strip().lower() != space_id)
+
+    if not trashed_changed and not nb_changed and (inc_hash == local_hash or inc_norm_hash == local_hash or (peer_last_hash and inc_hash == peer_last_hash and local_hash == last_synced_hash)):
         local_sync["ocrAssetIds"] = list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids]))
         local_note["syncMeta"] = local_sync
         atomic_write_bytes(vault._note_path(note_id), encrypt_json(local_note, dek, kind=KIND_NOTE, file_id=note_id))
@@ -309,13 +318,15 @@ def apply_incoming_sync_note_in_vault(
     local_clean = bool(last_synced_hash and local_hash == last_synced_hash)
     known_clean_bases = {h for h in (local_hash, last_synced_hash, peer_last_hash) if h}
     incoming_extends = bool(inc_base and (inc_base == local_hash or (local_clean and inc_base in known_clean_bases)))
-    if incoming_extends or local_clean or (not inc_base and not last_synced_hash):
+    if incoming_extends or local_clean or (not inc_base and not last_synced_hash) or inc_hash == local_hash or inc_norm_hash == local_hash:
         snapshot_cb(note_id, label="同步前") if snapshot_cb is not None else vault._write_history_snapshot(local_note, label="同步前", auto=True)
         merged_note = copy.deepcopy(local_note)
         merged_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
         merged_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
         merged_note["content"] = copy.deepcopy(inc.get("content"))
         merged_note["updatedAt"] = inc.get("updatedAt") or utc_now_iso()
+        if space_id.startswith("space_"):
+            merged_note["notebookId"] = space_id
         _apply_note_lock_field(vault, note_id, local_note, merged_note, normalize_note_lock(inc.get("noteLock")))
         if "trashed" in inc:
             merged_note["trashed"] = bool(inc["trashed"])
