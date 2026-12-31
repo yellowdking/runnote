@@ -1836,6 +1836,7 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
             n_open, _ = self.vault.create_note({
                 "type": "text",
                 "title": "端到端同步测试",
+                "sortOrder": 99999.0,
                 "content": {"html": f'<p>初版正文</p><figure data-asset-id="{aid}"><img data-asset-id="{aid}" /></figure>', "embeds": []},
             })
             n_secret, _ = self.vault.create_note({"type": "text", "title": "绝密笔记", "content": {"html": "<p>secret</p>", "embeds": []}})
@@ -1942,6 +1943,8 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
                 self.assertEqual(pull1["skippedCount"], 2)
                 b_note = vault_b.get_note(n_open["id"])
                 self.assertEqual(b_note["title"], "端到端同步测试")
+                b_unpinned = [e for e in vault_b.list_notes() if not e.get("pinned")]
+                self.assertEqual(b_unpinned[0]["id"], n_open["id"])
                 b_png, b_mime = vault_b.get_asset_bytes(aid)
                 self.assertEqual(b_png, png_bytes)
                 self.assertEqual(b_mime, "image/png")

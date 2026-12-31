@@ -253,6 +253,7 @@ def apply_incoming_sync_note_in_vault(
         present_aids = [aid for aid in cand_aids if (vault.has_asset(aid) if hasattr(vault, "has_asset") else False)]
 
     if not vault._note_path(note_id).is_file():
+        inc.pop("sortOrder", None)
         inc["ocrText"] = inc_ocr_text
         created = vault._create_note_internal(inc, persist_index=False)
         saved_hash = compute_note_content_hash(created)
