@@ -852,6 +852,43 @@ input::-ms-clear {
   font-weight: 500;
 }
 
+.nav-chip-divider {
+  display: inline-block;
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  align-self: center;
+  background: var(--border-soft);
+  flex-shrink: 0;
+}
+
+.nav-chip.is-space {
+  background: rgba(46, 139, 138, 0.09);
+  border: 1px solid var(--accent-ring);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.nav-chip.is-space:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.nav-chip.is-space.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 2px 6px rgba(46, 139, 138, 0.22);
+}
+
+.nav-chip.is-drop-hover {
+  background: var(--accent) !important;
+  border-color: var(--accent) !important;
+  color: var(--on-accent) !important;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  transform: scale(1.04);
+}
+
 .nav-chip svg {
   width: 12.5px;
   height: 12.5px;
@@ -906,6 +943,50 @@ input::-ms-clear {
   background: var(--bg-surface);
   border-color: var(--accent-ring);
   box-shadow: var(--shadow-sm), var(--glaze-top);
+}
+
+.note-card.is-in-space::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.mini-space-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.mini-space-pill svg {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+}
+
+.mini-space-pill span {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-card-actions .icon-btn.is-in-space {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .note-card-header {
@@ -2515,6 +2596,188 @@ body.is-dragging-text-img * {
   background: var(--accent-soft);
   border-color: var(--accent-ring);
   color: var(--accent);
+}
+
+.meta-space-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 180px;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.meta-space-pill svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.meta-space-pill:hover {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.meta-space-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  padding-right: 6px;
+}
+
+.meta-space-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta-space-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--accent);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.meta-space-rm:hover {
+  background: rgba(46, 139, 138, 0.18);
+  opacity: 1;
+}
+
+.share-dock-subhead {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 2px 0;
+}
+
+.share-target-card.is-space {
+  border-color: var(--accent-ring);
+  background: rgba(46, 139, 138, 0.06);
+}
+
+.share-target-card.is-space .share-target-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.share-target-card.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.send-space-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+}
+
+.send-space-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.send-space-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.send-space-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-ring);
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-run);
+}
+
+.send-space-chip svg {
+  width: 12px;
+  height: 12px;
+}
+
+.send-space-chip:hover {
+  background: var(--accent-soft);
+}
+
+.send-space-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.space-pop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.space-pop-item:hover {
+  background: var(--bg-inset);
+}
+
+.space-pop-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.space-pop-item.danger {
+  color: var(--danger);
+}
+
+.space-pop-item svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
 }
 
 /* 右侧「分享给其他设备」圆角磨砂感应舱 */

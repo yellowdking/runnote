@@ -41,17 +41,23 @@ import { mountNodeLinksCompanion } from './editors/node-links-companion.js';
 import { VOICE_ICON_SVG, normalizeVoiceConfig } from './editors/voice-editor.js';
 import {
   RELAY_DEPLOY_CMD,
+  bindNoteSpaceMetaControls,
   bindSyncAppContext,
   checkSyncInboxQuietly,
   copyToClipboard,
   hideShareDock,
   initSidebarDragAndShare,
+  isSpaceId,
   openNewNotebookModal,
+  openNoteSpacePopover,
   openSyncModal,
   refreshPairedDevicesCache,
   renderHistoryDrawer,
+  renderNavSectionHtml,
+  renderNoteCardHtml,
   renderRelayDeployGuideHtml,
   startInboxMonitor,
+  syncNoteSpaceMetaBar,
   toggleHistoryDrawer,
   updateInboxBadge,
 } from './sync_modal.js';
@@ -159,6 +165,7 @@ const els = {
   vaultStatusLabel: $('vault-status-label'),
   noteMetaBar: $('note-meta-bar'),
   notebookSelect: $('note-notebook-select'),
+  btnNoteSpace: $('btn-note-space'),
   tagsList: $('note-tags-list'),
   tagInput: $('note-tag-input'),
   btnNotePushSync: $('btn-note-push-sync'),
@@ -343,40 +350,16 @@ async function refreshNoteList() {
 }
 
 function renderNavSection() {
-  const notebooks = state.config.notebooks || [];
-  const todoBadge =
-    state.todoPendingCount > 0
-      ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>`
-      : '';
-  const isTypeFiltered = state.filterType !== 'all';
-  const typeChipIcon = !isTypeFiltered
-    ? ''
-    : state.filterType === 'voice'
-      ? VOICE_ICON_SVG
-      : icons.modeIcon(state.filterType, 12);
-  const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
-  const inNav = !state.todoBoardOpen && !state.graphViewOpen;
-  const chip = (act, attr, body) => `<button class="nav-chip${act ? ' active' : ''}" ${attr}>${body}</button>`;
-  const chips = [
-    chip(inNav && state.filterView === 'all', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
-    chip(inNav && state.filterView === 'favorite', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
-    chip(state.todoBoardOpen, 'data-action="open-todos"', `${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}`),
-    chip(state.graphViewOpen, 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
-    chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
-    ...notebooks.map((nb) =>
-      chip(inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id, `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`, `${(nb.id || '').startsWith('space_') ? icons.ui('sync', 11) : ''}<span>${escapeHtml(nb.name)}</span>`)
-    ),
-    chip(inNav && state.filterView === 'trash', 'data-view="trash"', `${icons.ui('trash', 12)}<span>回收站</span>`),
-    chip(false, 'data-action="add-notebook" title="新建笔记本"', icons.ui('plus', 12)),
-  ];
-  els.navSection.innerHTML = chips.join('');
-
-  // 同步顶部笔记本选择器
-  els.notebookSelect.innerHTML = notebooks
-    .map((nb) => `<option value="${escapeHtml(nb.id)}">${escapeHtml(nb.name)}</option>`)
-    .join('');
-  if (state.activeNote?.notebookId) {
-    els.notebookSelect.value = state.activeNote.notebookId;
+  els.navSection.innerHTML = renderNavSectionHtml({
+    state,
+    icons,
+    escapeHtml,
+    todoPendingCount: state.todoPendingCount,
+    typeLabels: TYPE_FILTER_LABELS,
+    voiceIconSvg: VOICE_ICON_SVG,
+  });
+  if (state.activeNote) {
+    syncNoteSpaceMetaBar(els, state, icons, escapeHtml);
   }
 }
 
@@ -406,47 +389,8 @@ function renderNoteList() {
   els.noteList.innerHTML =
     trashBannerHtml +
     state.notes
-      .map((n) => {
-      const isActive = state.activeNote?.id === n.id;
-      const tagsHtml = (n.tags || [])
-        .slice(0, 2)
-        .map((t) => `<span class="mini-tag">#${escapeHtml(t)}</span>`)
-        .join('');
-      const lockMark = n.noteLocked ? `<span class="note-lock-mini" title="已加锁">${icons.ui('lock', 11)}</span>` : '';
-      const badges = `${n.pinned ? icons.ui('pin', 12) : ''}${n.favorite ? icons.ui('starFilled', 12) : ''}`;
-      const syncDot =
-        n.syncBadge === 'dirty'
-          ? `<span class="note-sync-dot dirty" title="待同步">${icons.ui('sync', 11)}</span>`
-          : n.syncBadge === 'synced'
-          ? `<span class="note-sync-dot synced" title="已同步">${icons.ui('sync', 11)}</span>`
-          : '';
-      const quickActions = n.trashed
-        ? `<button class="icon-btn" data-card-act="restore" title="还原">${icons.ui('restore', 13)}</button>
-           <button class="icon-btn" data-card-act="purge" title="彻底删除">${icons.ui('trash', 13)}</button>`
-        : `<button class="icon-btn" data-card-act="pin" title="${n.pinned ? '取消置顶' : '置顶'}">${icons.ui('pin', 13)}</button>
-           <button class="icon-btn" data-card-act="fav" title="${n.favorite ? '取消星标' : '星标'}">${icons.ui(n.favorite ? 'starFilled' : 'star', 13)}</button>
-           <button class="icon-btn" data-card-act="trash" title="移入回收站">${icons.ui('trash', 13)}</button>`;
-      const metaLeft = n.noteLocked
-        ? `<span class="note-locked-excerpt">${escapeHtml(n.excerpt || '已加锁')}</span>`
-        : tagsHtml || (n.type === 'voice' ? '语音' : MODE_META[n.type]?.label || '');
-
-      return `
-        <div class="note-card${isActive ? ' active' : ''}" data-note-id="${escapeHtml(n.id)}" data-pinned="${n.pinned ? '1' : '0'}">
-          <div class="note-card-header">
-            <span class="note-type-dot type-${escapeHtml(n.type)}">${n.type === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(n.type, 13)}</span>
-            <span class="note-card-title">${escapeHtml(n.title || '无标题笔记')}</span>
-            ${lockMark}
-            ${badges ? `<span class="note-card-badges">${badges}</span>` : ''}
-          </div>
-          <div class="note-card-meta">
-            <span class="note-card-tags">${metaLeft}</span>
-            <span style="display:inline-flex;align-items:center;gap:4px;">${syncDot}<span>${formatTime(n.updatedAt)}</span></span>
-          </div>
-          <div class="note-card-actions">${quickActions}</div>
-        </div>
-      `;
-    })
-    .join('');
+      .map((n) => renderNoteCardHtml(n, { state, icons, escapeHtml, formatTime, modeMeta: MODE_META, voiceIconSvg: VOICE_ICON_SVG }))
+      .join('');
 }
 
 /* ==========================================================================
@@ -942,11 +886,7 @@ function updateReturnPill() {
 function renderNoteMetaBar() {
   const n = state.activeNote;
   if (!n) return;
-  const notebooks = state.config.notebooks || [];
-  const validNb = notebooks.some((nb) => nb.id === n.notebookId)
-    ? n.notebookId
-    : notebooks[0]?.id || 'nb-default';
-  els.notebookSelect.value = validNb;
+  syncNoteSpaceMetaBar(els, state, icons, escapeHtml);
   els.tagsList.innerHTML = (n.tags || [])
     .map(
       (t) =>
@@ -968,9 +908,19 @@ function renderNoteMetaBar() {
   syncNoteLockButtonUI(els.btnNoteLock, n, summary, icons);
   const peersMap = n.syncMeta?.peers || {};
   const peerList = Object.values(peersMap);
+  const inSpace = isSpaceId(n.notebookId);
+  const isDirty = summary?.syncBadge === 'dirty';
   const hasSyncPeers = peerList.length > 0 || (summary && summary.syncBadge && summary.syncBadge !== 'none');
-  if (hasSyncPeers && !isTrashed) {
-    const isDirty = summary?.syncBadge === 'dirty';
+  if (inSpace && !isTrashed) {
+    els.btnNoteAutoPush.classList.add('hidden');
+    if (isDirty) {
+      els.btnNotePushSync.classList.remove('hidden');
+      els.btnNotePushSync.classList.add('dirty');
+      els.btnNotePushSync.innerHTML = `${icons.ui('sync', 12)}<span>待同步</span>`;
+    } else {
+      els.btnNotePushSync.classList.add('hidden');
+    }
+  } else if (hasSyncPeers && !isTrashed) {
     const autoPushOn = peerList.some((p) => Boolean(p?.autoPush));
     els.btnNotePushSync.classList.remove('hidden');
     els.btnNotePushSync.classList.toggle('dirty', isDirty);
@@ -1554,6 +1504,22 @@ function initStaticUI() {
       if (actBtn) {
         e.stopPropagation();
         const act = actBtn.dataset.cardAct;
+        if (act === 'space') {
+          await openNoteSpacePopover(actBtn, noteId, {
+            api,
+            state,
+            els,
+            icons,
+            escapeHtml,
+            notify,
+            closePopovers,
+            flushPendingSave,
+            refreshNoteList,
+            renderNoteMetaBar,
+            openSyncModal,
+          });
+          return;
+        }
         if (act === 'trash') {
           const isCurrent = state.activeNote?.id === noteId;
           if (isCurrent) {
@@ -1629,15 +1595,19 @@ function initStaticUI() {
   });
 
   // 笔记元信息条交互
-  els.notebookSelect.addEventListener('change', () => {
-    if (!state.activeNote) return;
-    const v = els.notebookSelect.value;
-    if (v.startsWith('space_') && state.activeNote.noteLock?.enabled) {
-      els.notebookSelect.value = state.activeNote.notebookId || '';
-      return notify('隐私锁笔记不可移入共享空间', 'warn');
-    }
-    state.activeNote.notebookId = v;
-    scheduleSave();
+  bindNoteSpaceMetaControls(els, {
+    api,
+    state,
+    els,
+    icons,
+    escapeHtml,
+    notify,
+    closePopovers,
+    flushPendingSave,
+    refreshNoteList,
+    renderNoteMetaBar,
+    openSyncModal,
+    scheduleSave,
   });
 
   els.tagsList.addEventListener('click', (e) => {

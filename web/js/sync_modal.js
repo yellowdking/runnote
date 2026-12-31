@@ -22,7 +22,20 @@ import {
   renderShareDock,
   showShareDock,
 } from './sync_share_dock.js';
-import { renderSpacesTabHtml, wireSpacesTab } from './sync_spaces.js';
+import {
+  bindNoteSpaceMetaControls,
+  isSpaceId,
+  moveNoteToNotebook,
+  openNoteSpacePopover,
+  renderNavSectionHtml,
+  renderNoteCardHtml,
+  renderSendTabSpacesHtml,
+  renderSpacesTabHtml,
+  spaceIconSvg,
+  syncNoteSpaceMetaBar,
+  wireSendTabSpaces,
+  wireSpacesTab,
+} from './sync_spaces.js';
 import { bindWebShareContext, openWebShareModal } from './sync_web_share.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
@@ -162,7 +175,7 @@ function detectSyncUriPurpose(raw) {
   return '';
 }
 
-async function openSyncModal(initialTab = '') {
+async function openSyncModal(initialTab = '', { autoCreateSpace = false } = {}) {
   closePopovers();
   closeModals();
 
@@ -191,7 +204,7 @@ async function openSyncModal(initialTab = '') {
   let inboxItems = [];
   let spaces = [];
   let spaceInvites = [];
-  let spaceCreateOpen = false;
+  let spaceCreateOpen = Boolean(autoCreateSpace);
   let spaceInviteTargetId = null;
   let lastReceivedItems = [];
   let activeSession = null;
@@ -379,10 +392,17 @@ async function openSyncModal(initialTab = '') {
 
     if (activeTab === 'send') {
       const noteTitle = state.activeNote ? state.activeNote.title || '无标题' : '未选择笔记';
+      const sendSpacesHtml = renderSendTabSpacesHtml({
+        spaces,
+        activeNote: state.activeNote,
+        activeNoteLocked: state.activeNoteLocked,
+        icons,
+        escapeHtml,
+      });
       const deviceOptions = devices.length
         ? devices.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || d.id)}</option>`).join('')
         : `<option value="">暂无已配对设备</option>`;
-      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${state.activeNote?.type === 'voice' ? '语音' : MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次接收码</span></button><button id="btn-sync-web-share" class="btn btn-soft btn-sm" type="button" ${state.activeNote ? '' : 'disabled'}>${icons.ui('link', 14)}<span>网页链接</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
+      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${state.activeNote?.type === 'voice' ? '语音' : MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div>${sendSpacesHtml}<div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次接收码</span></button><button id="btn-sync-web-share" class="btn btn-soft btn-sm" type="button" ${state.activeNote ? '' : 'disabled'}>${icons.ui('link', 14)}<span>网页链接</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
     }
 
     if (activeTab === 'recv') {
@@ -455,7 +475,7 @@ async function openSyncModal(initialTab = '') {
       escapeHtml,
     });
 
-    bodyEl.innerHTML = `<div class="relay-bar">${relayCardHtml}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'spaces' ? ' active' : ''}" data-stab="spaces">${icons.ui('sync', 14)}<span>${escapeHtml(spaceTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
+    bodyEl.innerHTML = `<div class="relay-bar">${relayCardHtml}</div><div style="display:flex;justify-content:center;"><div class="pill-tabs"><button class="pill-tab${activeTab === 'send' ? ' active' : ''}" data-stab="send">${icons.ui('send', 14)}<span>发送</span></button><button class="pill-tab${activeTab === 'recv' ? ' active' : ''}" data-stab="recv">${icons.ui('inbox', 14)}<span>${escapeHtml(recvTabLabel)}</span></button><button class="pill-tab${activeTab === 'spaces' ? ' active' : ''}" data-stab="spaces">${spaceIconSvg(14)}<span>${escapeHtml(spaceTabLabel)}</span></button><button class="pill-tab${activeTab === 'devices' ? ' active' : ''}" data-stab="devices">${icons.ui('device', 14)}<span>设备</span></button></div></div><div style="display:flex;flex-direction:column;gap:12px;">${renderTabContent()}</div>`;
 
     wireRelayConfigCard({
       $,
@@ -480,6 +500,21 @@ async function openSyncModal(initialTab = '') {
         renderSyncBody();
       });
     });
+
+    if (activeTab === 'send') {
+      wireSendTabSpaces({
+        bodyEl,
+        ctx: { api, state, notify, flushPendingSave, refreshNoteList, renderNoteMetaBar },
+        onOpenSpacesTab: (openCreate) => {
+          activeTab = 'spaces';
+          spaceCreateOpen = Boolean(openCreate);
+          spaceInviteTargetId = null;
+          renderSyncBody();
+          if (openCreate) setTimeout(() => $('space-create-name')?.focus(), 30);
+        },
+        onMoved: () => renderSyncBody(),
+      });
+    }
 
     $('btn-sync-send-dev')?.addEventListener('click', async () => {
       if (!state.activeNote) return;
@@ -765,6 +800,9 @@ async function openSyncModal(initialTab = '') {
     activeTab = spaceInvites.length > 0 ? 'spaces' : inboxItems.length > 0 || !state.activeNote ? 'recv' : 'send';
   }
   renderSyncBody();
+  if (activeTab === 'spaces' && spaceCreateOpen) {
+    setTimeout(() => $('space-create-name')?.focus(), 40);
+  }
 }
 
 window.__runnoteOpenQuickCapture = () => {
@@ -888,6 +926,7 @@ async function handlePulledNotes(res) {
 
 export {
   RELAY_DEPLOY_CMD,
+  bindNoteSpaceMetaControls,
   checkSyncInboxQuietly,
   copyToClipboard,
   detectSyncUriPurpose,
@@ -897,17 +936,23 @@ export {
   hideShareDock,
   initSidebarDragAndShare,
   isQrSyncSession,
+  isSpaceId,
+  moveNoteToNotebook,
   openMatchAndShareModal,
   openNewNotebookModal,
+  openNoteSpacePopover,
   openQuickCaptureModal,
   openRelayInlineModal,
   openSyncModal,
   refreshPairedDevicesCache,
   renderHistoryDrawer,
+  renderNavSectionHtml,
+  renderNoteCardHtml,
   renderRelayDeployGuideHtml,
   renderShareDock,
   showShareDock,
   startInboxMonitor,
+  syncNoteSpaceMetaBar,
   toggleHistoryDrawer,
   updateInboxBadge,
 };

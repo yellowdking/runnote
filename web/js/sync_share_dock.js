@@ -1,6 +1,7 @@
 import api from './bridge.js';
 import icons from './icons.js';
 import { openRelayInlineModal } from './modals.js';
+import { getSpaces, isSpaceId, moveNoteToNotebook, spaceIconSvg } from './sync_spaces.js';
 
 let $ = (id) => document.getElementById(id);
 let state = null;
@@ -38,8 +39,23 @@ export function bindShareDockContext(ctx) {
   if (ctx.refreshPairedDevicesCache) refreshPairedDevicesCacheFn = ctx.refreshPairedDevicesCache;
 }
 
-export function renderShareDock() {
+export function renderShareDock(dragInfo = null) {
+  const spaces = getSpaces(state);
   const devs = state?.pairedDevices || [];
+  const isLocked = Boolean(dragInfo?.noteLocked);
+  const curNb = dragInfo?.notebookId || '';
+
+  const spaceSection = spaces.length
+    ? `<div class="share-dock-subhead">${spaceIconSvg(12)}<span>共享空间</span></div>${spaces
+        .map((sp) => {
+          const already = curNb === sp.id;
+          const disabled = isLocked || already;
+          const subTxt = isLocked ? '已加锁' : already ? '已在空间' : '松开加入';
+          return `<div class="share-target-card is-space${disabled ? ' is-disabled' : ''}" data-share-space="${escapeHtml(sp.id)}" data-share-label="${escapeHtml(sp.name || '共享空间')}"><span class="share-target-icon">${spaceIconSvg(16)}</span><div class="share-target-text"><div class="share-target-name">${escapeHtml(sp.name || '共享空间')}</div><div class="share-target-sub" data-sub-default="${subTxt}">${subTxt}</div></div></div>`;
+        })
+        .join('')}<div class="share-dock-subhead">${icons.ui('send', 12)}<span>发送给设备</span></div>`
+    : '';
+
   const devCards = devs
     .map((d) => {
       const mobile = isMobilePeer(d);
@@ -48,14 +64,14 @@ export function renderShareDock() {
     })
     .join('');
 
-  els.shareDock.innerHTML = `<div class="share-dock-head">${icons.ui('send', 15)}<span>发送给设备</span></div><div class="share-dock-list">${devCards}<div class="share-target-card is-match-new" data-share-device="" data-share-label="临时分享"><span class="share-target-icon">${icons.ui('qr', 16)}</span><div class="share-target-text"><div class="share-target-name">临时分享</div><div class="share-target-sub" data-sub-default="单次发送，不配对">单次发送，不配对</div></div></div></div>`;
+  els.shareDock.innerHTML = `<div class="share-dock-head">${icons.ui('send', 15)}<span>${spaces.length ? '加入空间或发送' : '发送给设备'}</span></div><div class="share-dock-list">${spaceSection}${devCards}<div class="share-target-card is-match-new" data-share-device="" data-share-label="临时分享"><span class="share-target-icon">${icons.ui('qr', 16)}</span><div class="share-target-text"><div class="share-target-name">临时分享</div><div class="share-target-sub" data-sub-default="单次发送，不配对">单次发送，不配对</div></div></div></div>`;
 }
 
-export function showShareDock() {
-  renderShareDock();
+export function showShareDock(dragInfo = null) {
+  renderShareDock(dragInfo);
   els.shareDock.classList.remove('hidden');
   refreshPairedDevicesCacheFn().then(() => {
-    if (!els.shareDock.classList.contains('hidden')) renderShareDock();
+    if (!els.shareDock.classList.contains('hidden')) renderShareDock(dragInfo);
   });
 }
 
@@ -324,6 +340,7 @@ export function initSidebarDragAndShare() {
       const sub = el.querySelector('.share-target-sub');
       if (sub) sub.textContent = sub.dataset.subDefault || '';
     });
+    els.navSection?.querySelectorAll('.nav-chip.is-drop-hover').forEach((el) => el.classList.remove('is-drop-hover'));
     hideShareDock();
     drag = null;
   };
@@ -347,6 +364,8 @@ export function initSidebarDragAndShare() {
       noteId,
       noteTitle: item.title || '无标题',
       noteType: item.type || 'text',
+      notebookId: item.notebookId || '',
+      noteLocked: Boolean(item.noteLocked),
       pinned: Boolean(item.pinned),
       startX: e.clientX,
       startY: e.clientY,
@@ -355,6 +374,7 @@ export function initSidebarDragAndShare() {
       ghostEl: null,
       dropLineEl: null,
       hoverTarget: null,
+      hoverNavChip: null,
       insertInfo: null,
     };
   });
@@ -380,20 +400,29 @@ export function initSidebarDragAndShare() {
       line.className = 'note-drop-line hidden';
       document.body.appendChild(line);
       drag.dropLineEl = line;
-      showShareDock();
+      showShareDock(drag);
     }
 
     clearWindowSelection();
     let matchedTarget = null;
-    els.shareDock.querySelectorAll('.share-target-card').forEach((tc) => {
+    els.shareDock.querySelectorAll('.share-target-card:not(.is-disabled)').forEach((tc) => {
       const r = tc.getBoundingClientRect();
       const inside = e.clientX >= r.left - 8 && e.clientX <= r.right + 8 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4;
       tc.classList.toggle('is-hover', inside);
       const sub = tc.querySelector('.share-target-sub');
-      if (sub) sub.textContent = inside ? '松开发送' : sub.dataset.subDefault || '';
+      if (sub) sub.textContent = inside ? (tc.dataset.shareSpace ? '松开加入' : '松开发送') : sub.dataset.subDefault || '';
       if (inside) matchedTarget = tc;
     });
     drag.hoverTarget = matchedTarget;
+
+    let matchedChip = null;
+    els.navSection?.querySelectorAll('.nav-chip[data-nb]').forEach((nc) => {
+      const r = nc.getBoundingClientRect();
+      const inside = !matchedTarget && e.clientX >= r.left - 4 && e.clientX <= r.right + 4 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4;
+      nc.classList.toggle('is-drop-hover', inside);
+      if (inside) matchedChip = nc;
+    });
+    drag.hoverNavChip = matchedChip;
 
     const dockVisible = !els.shareDock.classList.contains('hidden');
     const dockRect = dockVisible ? els.shareDock.getBoundingClientRect() : null;
@@ -408,7 +437,7 @@ export function initSidebarDragAndShare() {
     drag.ghostEl.style.left = `${clampedLeft}px`;
     drag.ghostEl.style.top = `${Math.max(12, Math.min(window.innerHeight - gh - 12, e.clientY - gh / 2))}px`;
 
-    if (matchedTarget) {
+    if (matchedTarget || matchedChip) {
       drag.dropLineEl.classList.add('hidden');
       drag.insertInfo = null;
       return;
@@ -458,7 +487,36 @@ export function initSidebarDragAndShare() {
     if (!cur.active) return;
     state.justDraggedTs = Date.now();
     if (cur.hoverTarget) {
+      if (cur.hoverTarget.dataset.shareSpace) {
+        await moveNoteToNotebook(cur.noteId, cur.hoverTarget.dataset.shareSpace, {
+          api,
+          state,
+          notify,
+          flushPendingSave,
+          refreshNoteList,
+          renderNoteMetaBar,
+        });
+        return;
+      }
       await handleDropShareNote(cur.noteId, cur.noteTitle, cur.hoverTarget.dataset.shareDevice || '', cur.hoverTarget.dataset.shareLabel || '');
+      return;
+    }
+    if (cur.hoverNavChip) {
+      const nbId = cur.hoverNavChip.dataset.nb || '';
+      if (nbId) {
+        if (isSpaceId(nbId) && cur.noteLocked) {
+          notify('已加锁', 'warn');
+          return;
+        }
+        await moveNoteToNotebook(cur.noteId, nbId, {
+          api,
+          state,
+          notify,
+          flushPendingSave,
+          refreshNoteList,
+          renderNoteMetaBar,
+        });
+      }
       return;
     }
     if (cur.insertInfo) {
