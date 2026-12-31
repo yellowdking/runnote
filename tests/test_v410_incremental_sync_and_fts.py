@@ -477,8 +477,8 @@ class V410IncrementalSyncAndFtsTests(unittest.TestCase):
         self.assertTrue(any(self.vm.backups_dir.glob("pre_restore_*.rnbak")))
 
     def test_05_invariants_vendored_hashes_line_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "4.9.26")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.26")
+        self.assertEqual(runnote.__version__, "4.9.27")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "4.9.27")
 
         # 1. All 6 iOS-vendored files 100% untouched
         for rel_path, expected_sha in EXPECTED_IOS_VENDORED_SHA256.items():

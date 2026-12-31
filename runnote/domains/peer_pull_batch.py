@@ -303,3 +303,70 @@ def enrich_catalog_notes(vault: Any, raw_notes: list[Any]) -> list[dict[str, Any
             "syncState": sync_state,
         })
     return enriched
+
+
+def poll_wait_step(attempt: int, bg_alive: bool) -> float:
+    ramp = (0.6, 0.8, 1.2, 2.0) if bg_alive else (0.5, 0.7, 1.0, 1.2)
+    return ramp[min(max(0, int(attempt)), len(ramp) - 1)]
+
+
+def record_pull_timing(stage: str, *, ok: bool, send_ms: float, total_ms: float, polls: int, count: int = 0) -> None:
+    with contextlib.suppress(Exception):
+        from .diag import diag_logger
+
+        diag_logger.record(
+            "SYNC",
+            stage,
+            f"send={int(send_ms)}ms total={int(total_ms)}ms polls={polls} count={count}",
+            ok=ok,
+            duration_ms=total_ms,
+        )
+
+
+def send_catalog_response(
+    engine: Any,
+    sender_id: str,
+    req_id: str,
+    *,
+    allow_bg: bool,
+    send_frame_fn: Any,
+) -> None:
+    if not hasattr(engine._vault, "bg_list_pullable_catalog"):
+        return
+    try:
+        notes = engine._vault.bg_list_pullable_catalog()
+    except Exception:
+        return
+    cfg_dir = engine._ensure_hydrated(allow_bg=allow_bg)
+    ks, meta = engine._read_keystore_dict(cfg_dir), engine._read_sync_meta(cfg_dir)
+    local_id = str(meta.get("deviceId") or ks.get("device_id") or "").strip().lower()
+    local_label = str(ks.get("local_label") or meta.get("deviceLabel") or "润记桌面端").strip()
+    blob_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(blob_dir, 0o700)
+        cat_file = blob_dir / "catalog.json"
+        cat_doc = {"version": 1, "reqId": req_id, "deviceId": local_id, "deviceLabel": local_label, "notes": notes}
+        cat_file.write_text(json.dumps(cat_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        ok, err_obj = send_frame_fn(
+            engine,
+            sender_id,
+            {"op": "catalog_resp", "reqId": req_id, "respondedAt": int(time.time()), "noteCount": len(notes)},
+            extra_files=[(cat_file, "catalog")],
+            allow_bg=allow_bg,
+        )
+        if not ok and isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
+            engine.handle_peer_token_revoked(sender_id, allow_bg=allow_bg)
+    finally:
+        _secure_delete_dir(blob_dir)
+
+
+def extract_catalog_from_recv_data(data: dict[str, Any]) -> dict[str, Any] | None:
+    for fstr in (data.get("files") if isinstance(data.get("files"), list) else []):
+        fpath = Path(fstr)
+        if fpath.is_file() and fpath.name.endswith(".json"):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(fpath.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("notes"), list):
+                    return parsed
+    return None

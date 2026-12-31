@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Any
 
 from ..qr_codec import SYNCTOOL_PROFILE_SCHEMA, _map_sync_error, _secure_delete_dir, _ts_to_iso
-from .peer_pull_batch import enrich_catalog_notes, import_note_batch_into_vault, send_note_batch_response
+from .peer_pull_batch import (
+    enrich_catalog_notes,
+    extract_catalog_from_recv_data,
+    import_note_batch_into_vault,
+    poll_wait_step,
+    record_pull_timing,
+    send_catalog_response,
+    send_note_batch_response,
+)
 from .sync_devices import is_active_paired_device_on_engine
 from .sync_relay import SYNCTOOL_APP_ID, SYNCTOOL_PULL_SCHEMA, _CREATE_NO_WINDOW
 
@@ -86,34 +94,8 @@ def _is_fresh_req(inline: dict[str, Any]) -> bool:
 
 def _handle_catalog_req(engine: Any, sender_id: str, inline: dict[str, Any], *, allow_bg: bool) -> None:
     req_id = str(inline.get("reqId") or "").strip()[:64]
-    if not req_id or not _is_fresh_req(inline) or not hasattr(engine._vault, "bg_list_pullable_catalog"):
-        return
-    try:
-        notes = engine._vault.bg_list_pullable_catalog()
-    except Exception:
-        return
-    cfg_dir = engine._ensure_hydrated(allow_bg=allow_bg)
-    ks, meta = engine._read_keystore_dict(cfg_dir), engine._read_sync_meta(cfg_dir)
-    local_id = str(meta.get("deviceId") or ks.get("device_id") or "").strip().lower()
-    local_label = str(ks.get("local_label") or meta.get("deviceLabel") or "润记桌面端").strip()
-    blob_dir = Path(tempfile.mkdtemp(prefix=f"RunNote_pull_{os.getpid()}_"))
-    try:
-        with contextlib.suppress(OSError):
-            os.chmod(blob_dir, 0o700)
-        cat_file = blob_dir / "catalog.json"
-        cat_doc = {"version": 1, "reqId": req_id, "deviceId": local_id, "deviceLabel": local_label, "notes": notes}
-        cat_file.write_text(json.dumps(cat_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        ok, err_obj = _send_pull_frame(
-            engine,
-            sender_id,
-            {"op": "catalog_resp", "reqId": req_id, "respondedAt": int(time.time()), "noteCount": len(notes)},
-            extra_files=[(cat_file, "catalog")],
-            allow_bg=allow_bg,
-        )
-        if not ok and isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
-            engine.handle_peer_token_revoked(sender_id, allow_bg=allow_bg)
-    finally:
-        _secure_delete_dir(blob_dir)
+    if req_id and _is_fresh_req(inline):
+        send_catalog_response(engine, sender_id, req_id, allow_bg=allow_bg, send_frame_fn=_send_pull_frame)
 
 
 def _handle_note_req(engine: Any, sender_id: str, inline: dict[str, Any], *, allow_bg: bool) -> None:
@@ -135,17 +117,6 @@ def _handle_note_req(engine: Any, sender_id: str, inline: dict[str, Any], *, all
     )
 
 
-def _extract_catalog_from_recv_data(data: dict[str, Any]) -> dict[str, Any] | None:
-    for fstr in (data.get("files") if isinstance(data.get("files"), list) else []):
-        fpath = Path(fstr)
-        if fpath.is_file() and fpath.name.endswith(".json"):
-            with contextlib.suppress(Exception):
-                parsed = json.loads(fpath.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("notes"), list):
-                    return parsed
-    return None
-
-
 def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str, Any], inline: dict[str, Any], *, allow_bg: bool) -> None:
     with engine._lock:
         if iid in engine._processing_pull_items:
@@ -165,7 +136,7 @@ def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str
             _handle_note_req(engine, sender_id, inline, allow_bg=allow_bg)
         elif op == "catalog_resp":
             req_id = str(inline.get("reqId") or "").strip()
-            cat_doc = _extract_catalog_from_recv_data(recv_data or {})
+            cat_doc = extract_catalog_from_recv_data(recv_data or {})
             if req_id and cat_doc is not None:
                 with engine._pull_lock:
                     expected_dev = engine._pull_catalog_targets.get(req_id, "")
@@ -343,19 +314,22 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
         engine._pull_catalog_events[req_id] = ev
         engine._pull_catalog_targets[req_id] = dev_id
         engine._pull_catalogs.pop(req_id, None)
+    t0 = time.monotonic()
     try:
         ok, err_obj = _send_pull_frame(engine, dev_id, {"op": "catalog_req", "reqId": req_id, "requestedAt": int(time.time())})
+        send_ms = (time.monotonic() - t0) * 1000.0
         if not ok:
+            record_pull_timing("PULL-CATALOG", ok=False, send_ms=send_ms, total_ms=send_ms, polls=0)
             if isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
                 engine.handle_peer_token_revoked(dev_id)
                 return {"ok": False, "code": "PEER_UNPAIRED", "error": "对方已解除配对，请重新配对"}
             return {"ok": False, "error": _map_sync_error(err_obj, "请求对方目录失败")}
 
-        deadline = time.monotonic() + max(2.0, float(timeout_sec))
+        deadline, attempt = time.monotonic() + max(2.0, float(timeout_sec)), 0
         while time.monotonic() < deadline:
-            wait_step = 3.0 if _bg_watcher_alive(engine) else 1.0
-            if ev.wait(timeout=wait_step):
+            if ev.wait(timeout=poll_wait_step(attempt, _bg_watcher_alive(engine))):
                 break
+            attempt += 1
             if not getattr(engine._vault, "is_unlocked", False):
                 return {"ok": False, "error": "请先解锁润记"}
             poll_inbox_controls_on_engine(engine, allow_bg=False)
@@ -365,10 +339,13 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
 
         with engine._pull_lock:
             resp = engine._pull_catalogs.pop(req_id, None)
+        total_ms = (time.monotonic() - t0) * 1000.0
         if resp is None:
+            record_pull_timing("PULL-CATALOG", ok=False, send_ms=send_ms, total_ms=total_ms, polls=attempt)
             return {"ok": False, "code": "PEER_OFFLINE", "error": "对方未在线或未启动润记"}
 
         enriched = enrich_catalog_notes(engine._vault, resp.get("notes") or [])
+        record_pull_timing("PULL-CATALOG", ok=True, send_ms=send_ms, total_ms=total_ms, polls=attempt, count=len(enriched))
         return {"ok": True, "deviceId": dev_id, "deviceLabel": str(resp.get("deviceLabel") or "已配对设备"), "notes": enriched}
     finally:
         with engine._pull_lock:
@@ -399,18 +376,20 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
         engine._pull_done_events[req_id] = ev
         engine._pull_done_meta.pop(req_id, None)
         engine._pull_imported[req_id] = []
+    t0 = time.monotonic()
     try:
         ok, err_obj = _send_pull_frame(engine, dev_id, {"op": "note_req", "reqId": req_id, "noteIds": clean_ids, "requestedAt": int(time.time())})
+        send_ms = (time.monotonic() - t0) * 1000.0
         if not ok:
+            record_pull_timing("PULL-NOTES", ok=False, send_ms=send_ms, total_ms=send_ms, polls=0)
             if isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
                 engine.handle_peer_token_revoked(dev_id)
                 return {"ok": False, "code": "PEER_UNPAIRED", "error": "对方已解除配对，请重新配对"}
             return {"ok": False, "error": _map_sync_error(err_obj, "获取笔记失败")}
 
-        deadline = time.monotonic() + max(5.0, float(timeout_sec))
+        deadline, attempt = time.monotonic() + max(5.0, float(timeout_sec)), 0
         while time.monotonic() < deadline:
-            wait_step = 3.0 if _bg_watcher_alive(engine) else 1.0
-            signaled = ev.wait(timeout=wait_step)
+            signaled = ev.wait(timeout=poll_wait_step(attempt, _bg_watcher_alive(engine)))
             ev.clear()
             if not getattr(engine._vault, "is_unlocked", False):
                 return {"ok": False, "error": "请先解锁润记"}
@@ -419,6 +398,7 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
                 if done is not None and len(engine._pull_imported.get(req_id) or []) >= int(done.get("sentCount") or 0):
                     break
             if not signaled:
+                attempt += 1
                 poll_inbox_controls_on_engine(engine, allow_bg=False)
                 with engine._pull_lock:
                     done = engine._pull_done_meta.get(req_id)
@@ -428,8 +408,11 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
         with engine._pull_lock:
             imported = list(engine._pull_imported.pop(req_id, []))
             done = engine._pull_done_meta.pop(req_id, None)
+        total_ms = (time.monotonic() - t0) * 1000.0
         if done is None and not imported:
+            record_pull_timing("PULL-NOTES", ok=False, send_ms=send_ms, total_ms=total_ms, polls=attempt)
             return {"ok": False, "code": "PEER_OFFLINE", "error": "获取超时，对方可能已离线"}
+        record_pull_timing("PULL-NOTES", ok=True, send_ms=send_ms, total_ms=total_ms, polls=attempt, count=len(imported))
         return {"ok": True, "imported": imported, "count": len(imported), "skippedCount": int((done or {}).get("skippedCount") or 0)}
     finally:
         with engine._pull_lock:
