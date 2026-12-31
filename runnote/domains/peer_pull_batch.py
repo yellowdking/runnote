@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..qr_codec import _EXT_TO_MIME, _MIME_TO_EXT, _secure_delete_dir, collect_note_asset_ids
+from ..qr_codec import _EXT_TO_MIME, _MIME_TO_EXT, _map_sync_error, _secure_delete_dir, collect_note_asset_ids
 from ..vault_codec import compute_note_content_hash, html_to_markdown
 
 MAX_BATCH_NOTES = 10
@@ -138,6 +138,8 @@ def send_note_batch_response(
         return
 
     sent_total = 0
+    final_delivered = False
+    last_err_msg = ""
     batch_total = len(chunks)
     for b_idx, (items, assets_map) in enumerate(chunks):
         if not is_paired_fn(engine, sender_id, allow_bg=allow_bg):
@@ -181,15 +183,34 @@ def send_note_batch_response(
             )
             if ok:
                 sent_total = next_sent
+                if is_final:
+                    final_delivered = True
             elif isinstance(err_obj, dict) and str(err_obj.get("code") or "") == "ERR_UNAUTHORIZED_TOKEN":
                 engine.handle_peer_token_revoked(sender_id, allow_bg=allow_bg)
                 return
             else:
+                last_err_msg = _map_sync_error(err_obj, "对方上传笔记失败，请重试")
+                record_pull_diag("PULL-NOTE-RESP", f"chunk={b_idx + 1}/{batch_total} err={err_obj}", ok=False)
                 skipped_count += len(items)
         finally:
             _secure_delete_dir(stage_dir)
 
-    if all_assets:
+    if not final_delivered:
+        send_frame_fn(
+            engine,
+            sender_id,
+            {
+                "op": "pull_done",
+                "reqId": req_id,
+                "sentCount": sent_total,
+                "skippedCount": skipped_count,
+                "error": last_err_msg or "对方上传笔记失败，请重试",
+                "respondedAt": int(time.time()),
+            },
+            allow_bg=allow_bg,
+        )
+
+    if all_assets and sent_total > 0:
         engine._record_peer_known_assets(sender_id, all_assets)
         engine._persist_state(allow_bg=allow_bg)
 
@@ -308,6 +329,13 @@ def enrich_catalog_notes(vault: Any, raw_notes: list[Any]) -> list[dict[str, Any
 def poll_wait_step(attempt: int, bg_alive: bool) -> float:
     ramp = (0.6, 0.8, 1.2, 2.0) if bg_alive else (0.5, 0.7, 1.0, 1.2)
     return ramp[min(max(0, int(attempt)), len(ramp) - 1)]
+
+
+def record_pull_diag(code: str, detail: str, *, ok: bool = False) -> None:
+    with contextlib.suppress(Exception):
+        from .diag import diag_logger
+
+        diag_logger.record("SYNC", code, detail[:240], ok=ok)
 
 
 def record_pull_timing(stage: str, *, ok: bool, send_ms: float, total_ms: float, polls: int, count: int = 0) -> None:

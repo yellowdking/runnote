@@ -2223,6 +2223,95 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
             self.assertEqual(captured["delete_token"], "deltok_abc123")
             self.assertEqual(list_web_shares(self.vault, n_open["id"])["shares"], [])
 
+    def test_peer_pull_error_frame_fast_abort_and_diag_visibility(self) -> None:
+        """Responder send failure emits pull_done(error=...) so requester fails fast instead of timing out."""
+        import inspect
+        from runnote.domains.diag import diag_logger
+        from runnote.domains.peer_pull import process_inbox_entries_on_engine, pull_peer_notes_on_engine
+        from runnote.domains.peer_pull_batch import send_note_batch_response
+
+        # 1. SyncEngine defaults match updated 25s / 60s timeouts
+        self.assertEqual(inspect.signature(SyncEngine.fetch_peer_catalog).parameters["timeout_sec"].default, 25.0)
+        self.assertEqual(inspect.signature(SyncEngine.pull_peer_notes).parameters["timeout_sec"].default, 60.0)
+
+        # 2. Responder chunk failure immediately sends pull_done with error field
+        n1, _ = self.vault.create_note({"type": "text", "title": "测试笔记", "content": {"html": "<p>body</p>", "embeds": []}})
+        eng = SyncEngine(self.vault, bin_path=Path(self._tmp.name) / "fake_sync.exe")
+        sent_frames: list[dict[str, object]] = []
+        try:
+            def fake_send(_e, _sid, payload, *, extra_files=None, allow_bg=False):
+                sent_frames.append(payload)
+                if payload.get("op") == "note_batch":
+                    return False, {"code": "ERR_RELAY_UNREACHABLE"}
+                return True, None
+
+            send_note_batch_response(
+                eng,
+                "b" * 32,
+                "req_fail_1",
+                [n1["id"]],
+                allow_bg=False,
+                send_frame_fn=fake_send,
+                is_paired_fn=lambda *_a, **_kw: True,
+            )
+            self.assertEqual([f.get("op") for f in sent_frames], ["note_batch", "pull_done"])
+            self.assertTrue(str(sent_frames[-1].get("error") or "").strip())
+
+            # 3. Requester aborts immediately when pull_done carries an error (does NOT wait full timeout)
+            cfg_dir = eng._ensure_hydrated()
+            (cfg_dir / "keystore.json").write_text(json.dumps({
+                "version": 1,
+                "master_seed_b64u": "SEED_ERR_TEST",
+                "local_label": "桌面甲",
+                "relays": {"r1": {"relay_id": "r1", "endpoint": "https://relay.example:443", "is_default": True}},
+                "devices": {"b" * 32: {"device_id": "b" * 32, "label": "手机", "revoked": False}},
+            }), encoding="utf-8")
+
+            def fake_cli(sub_args, **_kw):
+                if sub_args and sub_args[0] == "send":
+                    return 0, [], {"msg_id": "m1"}, None
+                if sub_args[:2] == ["inbox", "list"]:
+                    req_id = next(iter(eng._active_note_pulls.keys()), "")
+                    return 0, [], [{
+                        "item_id": "itm_err_1",
+                        "manifest": {
+                            "schema": "runnote.pull.v1",
+                            "sender": {"device_id": "b" * 32, "label": "手机"},
+                            "inline_payload": {"op": "pull_done", "reqId": req_id, "sentCount": 0, "skippedCount": 1, "error": "对方上传笔记失败，请重试"},
+                        },
+                    }], None
+                if sub_args and sub_args[0] == "recv":
+                    return 0, [], {"manifest": {"sender": {"device_id": "b" * 32}}, "files": []}, None
+                return 0, [], [], None
+
+            with mock.patch.object(eng, "_run_cli", side_effect=fake_cli):
+                t0 = time.monotonic()
+                res = pull_peer_notes_on_engine(eng, "b" * 32, [n1["id"]], timeout_sec=30.0)
+                elapsed = time.monotonic() - t0
+            self.assertFalse(res["ok"])
+            self.assertEqual(res.get("code"), "PEER_SEND_FAILED")
+            self.assertIn("上传笔记失败", res.get("error", ""))
+            self.assertLess(elapsed, 5.0)
+
+            # 4. Dispatch exceptions are logged to diag_logger instead of silently swallowed
+            with (
+                mock.patch.object(eng, "_run_cli", return_value=(0, [], {"manifest": {"sender": {"device_id": "b" * 32}}, "files": []}, None)),
+                mock.patch("runnote.domains.peer_pull.import_note_batch_into_vault", side_effect=RuntimeError("boom_import")),
+            ):
+                eng._active_note_pulls["req_boom"] = "b" * 32
+                process_inbox_entries_on_engine(eng, [{
+                    "item_id": "itm_boom_1",
+                    "manifest": {
+                        "schema": "runnote.pull.v1",
+                        "sender": {"device_id": "b" * 32, "label": "手机"},
+                        "inline_payload": {"op": "note_batch", "reqId": "req_boom", "isFinal": True, "sentCount": 1},
+                    },
+                }])
+            diag_codes = [e.get("code") for e in diag_logger.export_report().get("entries", [])]
+            self.assertIn("SYNC-PULL-DISPATCH-ERR", diag_codes)
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

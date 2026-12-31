@@ -19,6 +19,7 @@ from .peer_pull_batch import (
     extract_catalog_from_recv_data,
     import_note_batch_into_vault,
     poll_wait_step,
+    record_pull_diag,
     record_pull_timing,
     send_catalog_response,
     send_note_batch_response,
@@ -38,10 +39,14 @@ def is_pull_control_schema(schema: Any) -> bool:
 def _burn_item_cli(engine: Any, item_id: str, out_dir: Path, *, allow_bg: bool = False) -> tuple[bool, dict[str, Any] | None]:
     rc, _, data, err_obj = engine._run_cli(
         ["recv", "--item", item_id, "--app", SYNCTOOL_APP_ID, "--out", str(out_dir)],
-        timeout=35.0,
+        timeout=60.0,
         allow_bg=allow_bg,
     )
-    return (True, data) if (rc == 0 and err_obj is None and isinstance(data, dict)) else (False, None)
+    if rc == 0 and err_obj is None and isinstance(data, dict):
+        return True, data
+    code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
+    record_pull_diag("PULL-BURN-ERR", f"rc={rc} code={code or 'unknown'}", ok=False)
+    return False, None
 
 
 def _send_pull_frame(
@@ -99,22 +104,12 @@ def _handle_catalog_req(engine: Any, sender_id: str, inline: dict[str, Any], *, 
 
 
 def _handle_note_req(engine: Any, sender_id: str, inline: dict[str, Any], *, allow_bg: bool) -> None:
-    req_id = str(inline.get("reqId") or "").strip()[:64]
-    raw_ids = inline.get("noteIds")
+    req_id, raw_ids = str(inline.get("reqId") or "").strip()[:64], inline.get("noteIds")
     if not req_id or not isinstance(raw_ids, list) or not _is_fresh_req(inline):
         return
     note_ids = list(dict.fromkeys(str(nid).strip() for nid in raw_ids if str(nid).strip()))[:MAX_PULL_BATCH]
-    if not note_ids:
-        return
-    send_note_batch_response(
-        engine,
-        sender_id,
-        req_id,
-        note_ids,
-        allow_bg=allow_bg,
-        send_frame_fn=_send_pull_frame,
-        is_paired_fn=is_active_paired_device_on_engine,
-    )
+    if note_ids:
+        send_note_batch_response(engine, sender_id, req_id, note_ids, allow_bg=allow_bg, send_frame_fn=_send_pull_frame, is_paired_fn=is_active_paired_device_on_engine)
 
 
 def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str, Any], inline: dict[str, Any], *, allow_bg: bool) -> None:
@@ -150,24 +145,28 @@ def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str
                             ev.set()
         elif op == "note_batch":
             req_id = str(inline.get("reqId") or "").strip()
-            if req_id and getattr(engine._vault, "is_unlocked", False):
-                with engine._pull_lock:
-                    expected_dev = engine._active_note_pulls.get(req_id, "") if isinstance(engine._active_note_pulls, dict) else ""
-                    is_active = bool(expected_dev) and expected_dev == sender_id
-                if is_active:
-                    mf = (recv_data or {}).get("manifest") or {"sender": sender}
-                    engine._observe_verified_manifest(mf, is_note_transfer=True)
-                    imp = import_note_batch_into_vault(engine, sender_id, sender, recv_data or {})
-                    with engine._pull_lock:
-                        engine._pull_imported.setdefault(req_id, []).extend(imp)
-                        if bool(inline.get("isFinal")):
-                            engine._pull_done_meta[req_id] = {
-                                "senderId": sender_id,
-                                "sentCount": int(inline.get("sentCount") or len(engine._pull_imported.get(req_id) or [])),
-                                "skippedCount": int(inline.get("skippedCount") or 0),
-                            }
-                        if (ev := engine._pull_done_events.get(req_id)) is not None:
-                            ev.set()
+            with engine._pull_lock:
+                expected_dev = engine._active_note_pulls.get(req_id, "") if isinstance(engine._active_note_pulls, dict) else ""
+                is_active = bool(req_id and getattr(engine._vault, "is_unlocked", False) and expected_dev and expected_dev == sender_id)
+            if not is_active:
+                record_pull_diag("PULL-BATCH-DROP", f"req={req_id[:8]} active={bool(expected_dev)} unlocked={bool(getattr(engine._vault, 'is_unlocked', False))}", ok=False)
+                return
+            mf = (recv_data or {}).get("manifest") or {"sender": sender}
+            engine._observe_verified_manifest(mf, is_note_transfer=True)
+            imp = import_note_batch_into_vault(engine, sender_id, sender, recv_data or {})
+            is_final = bool(inline.get("isFinal"))
+            record_pull_diag("PULL-BATCH-OK", f"req={req_id[:8]} got={len(imp)} final={is_final}", ok=True)
+            with engine._pull_lock:
+                engine._pull_imported.setdefault(req_id, []).extend(imp)
+                if is_final:
+                    engine._pull_done_meta[req_id] = {
+                        "senderId": sender_id,
+                        "sentCount": int(inline.get("sentCount") or len(engine._pull_imported.get(req_id) or [])),
+                        "skippedCount": int(inline.get("skippedCount") or 0),
+                        "isFinalBatch": True,
+                    }
+                if (ev := engine._pull_done_events.get(req_id)) is not None:
+                    ev.set()
         elif op == "pull_done":
             req_id = str(inline.get("reqId") or "").strip()
             if req_id:
@@ -178,9 +177,12 @@ def _dispatch_pull_frame(engine: Any, iid: str, sender_id: str, sender: dict[str
                             "senderId": sender_id,
                             "sentCount": int(inline.get("sentCount") or 0),
                             "skippedCount": int(inline.get("skippedCount") or 0),
+                            "error": str(inline.get("error") or "").strip(),
                         }
                         if (ev := engine._pull_done_events.get(req_id)) is not None:
                             ev.set()
+    except Exception as exc:
+        record_pull_diag("PULL-DISPATCH-ERR", f"op={str(inline.get('op') or '')} err={type(exc).__name__}:{exc}", ok=False)
     finally:
         with engine._lock:
             engine._processing_pull_items.discard(iid)
@@ -296,10 +298,13 @@ def _bg_watcher_alive(engine: Any) -> bool:
     return bool(t is not None and t.is_alive() and getattr(engine, "_bg_watch_proc", None) is not None)
 
 
-def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: float = 25.0) -> dict[str, Any]:
-    dev_id = (device_id or "").strip().lower()
-    if not dev_id:
-        return {"ok": False, "error": "请选择已配对设备"}
+def _is_pull_finished(engine: Any, req_id: str) -> bool:
+    with engine._pull_lock:
+        done = engine._pull_done_meta.get(req_id)
+        return bool(done is not None and (done.get("isFinalBatch") or done.get("error") or len(engine._pull_imported.get(req_id) or []) >= int(done.get("sentCount") or 0)))
+
+
+def _check_pull_ready(engine: Any, dev_id: str) -> dict[str, Any] | None:
     if engine.bin_path is None:
         return {"ok": False, "error": "未检测到同步组件"}
     init_res = engine._ensure_relay_initialized()
@@ -307,6 +312,15 @@ def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: fl
         return init_res
     if not is_active_paired_device_on_engine(engine, dev_id):
         return {"ok": False, "code": "DEVICE_UNTRUSTED", "error": "设备未配对或已被移除"}
+    return None
+
+
+def fetch_peer_catalog_on_engine(engine: Any, device_id: str, *, timeout_sec: float = 25.0) -> dict[str, Any]:
+    dev_id = (device_id or "").strip().lower()
+    if not dev_id:
+        return {"ok": False, "error": "请选择已配对设备"}
+    if (err := _check_pull_ready(engine, dev_id)) is not None:
+        return err
 
     req_id = uuid.uuid4().hex[:24]
     ev = threading.Event()
@@ -361,13 +375,8 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
         return {"ok": False, "error": "请选择已配对设备"}
     if not clean_ids:
         return {"ok": False, "error": "请选择要获取的笔记"}
-    if engine.bin_path is None:
-        return {"ok": False, "error": "未检测到同步组件"}
-    init_res = engine._ensure_relay_initialized()
-    if not init_res.get("ok"):
-        return init_res
-    if not is_active_paired_device_on_engine(engine, dev_id):
-        return {"ok": False, "code": "DEVICE_UNTRUSTED", "error": "设备未配对或已被移除"}
+    if (err := _check_pull_ready(engine, dev_id)) is not None:
+        return err
 
     req_id = uuid.uuid4().hex[:24]
     ev = threading.Event()
@@ -393,22 +402,21 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
             ev.clear()
             if not getattr(engine._vault, "is_unlocked", False):
                 return {"ok": False, "error": "请先解锁润记"}
-            with engine._pull_lock:
-                done = engine._pull_done_meta.get(req_id)
-                if done is not None and len(engine._pull_imported.get(req_id) or []) >= int(done.get("sentCount") or 0):
-                    break
+            if _is_pull_finished(engine, req_id):
+                break
             if not signaled:
                 attempt += 1
                 poll_inbox_controls_on_engine(engine, allow_bg=False)
-                with engine._pull_lock:
-                    done = engine._pull_done_meta.get(req_id)
-                    if done is not None and len(engine._pull_imported.get(req_id) or []) >= int(done.get("sentCount") or 0):
-                        break
+                if _is_pull_finished(engine, req_id):
+                    break
 
         with engine._pull_lock:
             imported = list(engine._pull_imported.pop(req_id, []))
             done = engine._pull_done_meta.pop(req_id, None)
         total_ms = (time.monotonic() - t0) * 1000.0
+        if done and done.get("error") and not imported:
+            record_pull_timing("PULL-NOTES", ok=False, send_ms=send_ms, total_ms=total_ms, polls=attempt)
+            return {"ok": False, "code": "PEER_SEND_FAILED", "error": str(done["error"])}
         if done is None and not imported:
             record_pull_timing("PULL-NOTES", ok=False, send_ms=send_ms, total_ms=total_ms, polls=attempt)
             return {"ok": False, "code": "PEER_OFFLINE", "error": "获取超时，对方可能已离线"}
@@ -422,6 +430,14 @@ def pull_peer_notes_on_engine(engine: Any, device_id: str, note_ids: list[str], 
             engine._pull_imported.pop(req_id, None)
 
 
+def _poll_bg_once(engine: Any, tag: str) -> None:
+    try:
+        items = poll_inbox_controls_on_engine(engine, allow_bg=True)
+        engine._notify_inbox_badge(len(items))
+    except Exception as exc:
+        record_pull_diag("PULL-BG-ERR", f"{tag} err={type(exc).__name__}:{exc}", ok=False)
+
+
 def run_bg_inbox_watcher_loop(engine: Any, stop_event: threading.Event, watch_epoch: int) -> None:
     """Background SSE `synctool inbox watch` daemon (stays active across UI lock when paired)."""
     backoff = 2.0
@@ -431,9 +447,7 @@ def run_bg_inbox_watcher_loop(engine: Any, stop_event: threading.Event, watch_ep
                 return
         if not engine._can_access_sync_state() or not engine.has_bg_sync_targets() or engine.bin_path is None:
             return
-        with contextlib.suppress(Exception):
-            items = poll_inbox_controls_on_engine(engine, allow_bg=True)
-            engine._notify_inbox_badge(len(items))
+        _poll_bg_once(engine, "poll")
 
         proc: subprocess.Popen[str] | None = None
         try:
@@ -458,13 +472,11 @@ def run_bg_inbox_watcher_loop(engine: Any, stop_event: threading.Event, watch_ep
                     with contextlib.suppress(json.JSONDecodeError):
                         msg = json.loads(raw_line.strip())
                         if isinstance(msg, dict) and msg.get("type") == "event" and msg.get("event") == "new_item":
-                            with contextlib.suppress(Exception):
-                                items = poll_inbox_controls_on_engine(engine, allow_bg=True)
-                                engine._notify_inbox_badge(len(items))
+                            _poll_bg_once(engine, "sse_poll")
             with contextlib.suppress(Exception):
                 proc.wait(timeout=2.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            record_pull_diag("PULL-BG-ERR", f"watch err={type(exc).__name__}:{exc}", ok=False)
         finally:
             if proc is not None:
                 with engine._lock:

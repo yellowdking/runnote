@@ -1050,10 +1050,10 @@ class SyncEngine:
     def push_note(self, note_id: str, device_id: str = "") -> dict[str, Any]:
         return push_note_on_engine(self, note_id, device_id=device_id)
 
-    def fetch_peer_catalog(self, device_id: str, *, timeout_sec: float = 18.0) -> dict[str, Any]:
+    def fetch_peer_catalog(self, device_id: str, *, timeout_sec: float = 25.0) -> dict[str, Any]:
         return fetch_peer_catalog_on_engine(self, device_id, timeout_sec=timeout_sec)
 
-    def pull_peer_notes(self, device_id: str, note_ids: list[str], *, timeout_sec: float = 45.0) -> dict[str, Any]:
+    def pull_peer_notes(self, device_id: str, note_ids: list[str], *, timeout_sec: float = 60.0) -> dict[str, Any]:
         return pull_peer_notes_on_engine(self, device_id, note_ids, timeout_sec=timeout_sec)
 
     def poll_inbox_controls(self, *, allow_bg: bool = False) -> list[dict[str, Any]]:
