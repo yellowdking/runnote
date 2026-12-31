@@ -280,6 +280,23 @@ class SyncLanApiMixin:
 
         return self._run_sync(_do, stage="pull_peer_notes")
 
+    # ---- Temporary Web Share ----
+
+    def web_share_create(self, note_id: str = "", ttl_sec: int = 86400, burn_after_read: bool = False) -> dict[str, Any]:
+        from .web_share import create_web_share
+
+        return self._safe_call(lambda: create_web_share(self._vault, note_id or "", ttl_sec=int(ttl_sec or 86400), burn_after_read=bool(burn_after_read)))
+
+    def web_share_list(self, note_id: str = "") -> dict[str, Any]:
+        from .web_share import list_web_shares
+
+        return self._safe_call(lambda: list_web_shares(self._vault, note_id or None))
+
+    def web_share_revoke(self, share_id: str = "") -> dict[str, Any]:
+        from .web_share import revoke_web_share
+
+        return self._safe_call(lambda: revoke_web_share(self._vault, share_id or ""))
+
     # ---- Backup, Data Dir & Diagnostics Export ----
 
     def export_backup(self) -> dict[str, Any]:

@@ -1202,6 +1202,12 @@ export const api = {
     callPy('extract_video_subtitles', assetId, diarize),
   extractVideoSubtitles: (assetId, diarize = true) =>
     callPy('extract_video_subtitles', assetId, diarize),
+
+  /* ---------- 临时网页分享 ---------- */
+  web_share_create: (noteId, ttlSec = 86400, burnAfterRead = false) =>
+    callPy('web_share_create', noteId, ttlSec, burnAfterRead),
+  web_share_list: (noteId = '') => callPy('web_share_list', noteId),
+  web_share_revoke: (shareId) => callPy('web_share_revoke', shareId),
 };
 
 export function exportDiagnostics() {

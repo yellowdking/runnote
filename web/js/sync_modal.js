@@ -23,6 +23,7 @@ import {
   showShareDock,
 } from './sync_share_dock.js';
 import { openPeerPullModal } from './sync_peer_pull.js';
+import { bindWebShareContext, openWebShareModal } from './sync_web_share.js';
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 const DEFAULT_DEVICE_LABEL = IS_MAC ? '润记 macOS' : '润记 Windows';
@@ -83,6 +84,10 @@ export function bindSyncAppContext(ctx) {
     ...ctx,
     copyToClipboard,
     refreshPairedDevicesCache,
+  });
+  bindWebShareContext({
+    ...ctx,
+    copyToClipboard,
   });
 }
 
@@ -364,7 +369,7 @@ async function openSyncModal(initialTab = '') {
       const deviceOptions = devices.length
         ? devices.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || d.id)}</option>`).join('')
         : `<option value="">暂无已配对设备</option>`;
-      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${state.activeNote?.type === 'voice' ? '语音' : MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次接收码</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
+      return `<div class="setting-group"><div class="setting-row"><span style="color:var(--text-primary);font-weight:500;">${escapeHtml(noteTitle)}</span><span class="mode-badge">${state.activeNote?.type === 'voice' ? '语音' : MODE_META[state.activeNote?.type]?.label || '笔记'}</span></div><div style="display:flex;gap:8px;align-items:center;"><select id="sync-target-dev" class="run-select" style="flex:1;" ${devices.length ? '' : 'disabled'}>${deviceOptions}</select><button id="btn-sync-send-dev" class="btn btn-primary btn-sm" type="button" ${state.activeNote && devices.length ? '' : 'disabled'}>${icons.ui('send', 14)}<span>发送</span></button></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="btn-sync-oneshot" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}>${icons.ui('qr', 14)}<span>单次二维码</span></button><button id="btn-sync-oneshot-sas" class="btn btn-soft btn-sm" type="button" ${state.activeNote && syncStatus.available ? '' : 'disabled'}><span>单次接收码</span></button><button id="btn-sync-web-share" class="btn btn-soft btn-sm" type="button" ${state.activeNote ? '' : 'disabled'}>${icons.ui('link', 14)}<span>网页链接</span></button></div></div>${activeSession?.originTab === 'send' || activeSession?.kind === 'oneshot' ? renderSessionPanel() : ''}`;
     }
 
     if (activeTab === 'recv') {
@@ -475,6 +480,11 @@ async function openSyncModal(initialTab = '') {
         }
         notify(res.error || '发送失败', 'error');
       }
+    });
+
+    $('btn-sync-web-share')?.addEventListener('click', () => {
+      if (!state.activeNote) return;
+      openWebShareModal(state.activeNote.id, state.activeNote.title || '无标题');
     });
 
     // Strict Receive tab: ONLY one-shot note receive, NEVER implicit pairing!

@@ -7,6 +7,7 @@ import {
   renderOcrSettingGroupHtml,
 } from './ocr_settings.js';
 import { VOICE_ICON_SVG } from './editors/voice-editor.js';
+import { openWebShareModal } from './sync_web_share.js';
 
 export const TRAY_HIDE_ICON_SVG =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 15.5h8"/></svg>';
@@ -259,6 +260,8 @@ export function openExportPopover() {
   openPopoverNear(
     els.btnExportMenu,
     `
+      <div class="popover-section-label">分享</div>
+      <button class="menu-item" data-exp="web-share">${icons.ui('link', 15)}<span>网页链接</span></button>
       <div class="popover-section-label">导出</div>
       <button class="menu-item" data-exp="pdf">${icons.ui('text', 15)}<span>导出 PDF</span></button>
       <button class="menu-item" data-exp="long-img">${icons.ui('image', 15)}<span>导出长图</span></button>
@@ -285,7 +288,9 @@ export function openExportPopover() {
           const safeTitle = (state.activeNote.title || '润记导出').replace(/[\\/:*?"<>|]/g, '_');
           const fmt = btn.dataset.exp;
           try {
-            if (fmt === 'pdf') {
+            if (fmt === 'web-share') {
+              await openWebShareModal(targetNoteId, state.activeNote.title || '无标题');
+            } else if (fmt === 'pdf') {
               const snap = (await targetEditor.exportLongPNG?.()) || (await targetEditor.exportPNG?.()) || '';
               const res = await api.exportNotePdf(targetNoteId, snap);
               if (res?.ok) notify('已导出 PDF', 'info');

@@ -2110,6 +2110,105 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(attempts[0], 2)
 
+    def test_web_share_encrypt_pack_lock_guard_list_and_revoke(self) -> None:
+        """Verifies zero-trust web share: AES-256-GCM roundtrip, image asset packing, noteLock hard block, encrypted store, and revoke."""
+        from runnote.domains.web_share import (
+            create_web_share,
+            decrypt_web_share_payload,
+            list_web_shares,
+            pack_note_for_web_share,
+            revoke_web_share,
+        )
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(32))
+        aid, _ = self.vault.save_asset_bytes(png_bytes, mime="image/png")
+        n_open, _ = self.vault.create_note({
+            "type": "text",
+            "title": "网页分享测试",
+            "tags": ["测试"],
+            "content": {"html": f'<p>正文内容</p><img data-asset-id="{aid}" />', "embeds": []},
+        })
+        n_secret, _ = self.vault.create_note({
+            "type": "text",
+            "title": "私密笔记",
+            "content": {"html": "<p>secret</p>", "embeds": []},
+        })
+        api = RunNoteApi(self.vault)
+        self.assertTrue(api.set_note_lock(n_secret["id"], "LockPass9!")["ok"])
+
+        # Privacy-locked note MUST be rejected unconditionally
+        with self.assertRaises(ValueError):
+            pack_note_for_web_share(self.vault, n_secret["id"])
+        api_locked_res = api.web_share_create(n_secret["id"], 3600, False)
+        self.assertFalse(api_locked_res["ok"])
+
+        # Mock HTTP server capturing raw ciphertext (no plaintext title/body sent!)
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=25):
+            method = req.get_method()
+            if method == "POST":
+                captured["wire"] = req.data
+                captured["headers"] = dict(req.header_items())
+                return _FakeResp(json.dumps({
+                    "ok": True,
+                    "id": "shr_test_1234",
+                    "expiresAt": int(time.time()) + 3600,
+                    "maxViews": 1,
+                    "deleteToken": "deltok_abc123",
+                    "url": "https://runnote.146315.xyz/s/shr_test_1234",
+                }).encode("utf-8"))
+            if method == "DELETE":
+                captured["deleted_url"] = req.full_url
+                captured["delete_token"] = req.get_header("X-delete-token")
+                return _FakeResp(b'{"ok":true}')
+            raise AssertionError(f"unexpected {method}")
+
+        with mock.patch("runnote.domains.web_share.urllib.request.urlopen", side_effect=fake_urlopen):
+            created = create_web_share(self.vault, n_open["id"], ttl_sec=3600, burn_after_read=True)
+            self.assertTrue(created["ok"])
+            url = created["share"]["url"]
+            self.assertIn("#", url)
+            self.assertNotIn("deleteToken", created["share"])
+            wire = captured["wire"]
+            self.assertIsInstance(wire, bytes)
+            self.assertNotIn("网页分享测试".encode("utf-8"), wire)
+            self.assertNotIn("正文内容".encode("utf-8"), wire)
+
+            key_frag = url.split("#", 1)[1]
+            decoded = decrypt_web_share_payload(wire, key_frag)
+            self.assertEqual(decoded["title"], "网页分享测试")
+            self.assertIn("正文内容", decoded["markdown"])
+            self.assertIn(aid, decoded["assets"])
+            self.assertEqual(base64.b64decode(decoded["assets"][aid]["data"]), png_bytes)
+
+            # Persisted store is encrypted on disk (zero plaintext URL/title!)
+            store_raw = (self.vault.data_dir / "web_shares.bin").read_bytes()
+            self.assertNotIn(b"shr_test_1234", store_raw)
+            self.assertNotIn(b"deltok_abc123", store_raw)
+
+            listed = list_web_shares(self.vault, n_open["id"])
+            self.assertEqual(len(listed["shares"]), 1)
+            self.assertEqual(listed["shares"][0]["id"], "shr_test_1234")
+
+            revoked = revoke_web_share(self.vault, "shr_test_1234")
+            self.assertTrue(revoked["ok"])
+            self.assertEqual(captured["delete_token"], "deltok_abc123")
+            self.assertEqual(list_web_shares(self.vault, n_open["id"])["shares"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
