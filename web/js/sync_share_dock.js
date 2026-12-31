@@ -44,13 +44,13 @@ export function renderShareDock(dragInfo = null) {
   const devs = state?.pairedDevices || [];
   const isLocked = Boolean(dragInfo?.noteLocked);
   const curNb = dragInfo?.notebookId || '';
+  const srcIsSpace = isSpaceId(curNb);
 
-  const spaceSection = spaces.length
-    ? `<div class="share-dock-subhead">${spaceIconSvg(12)}<span>共享空间</span></div>${spaces
+  const spaceSection = spaces.length && !srcIsSpace
+    ? `<div class="share-dock-subhead">${spaceIconSvg(12)}<span>共享到空间</span></div>${spaces
         .map((sp) => {
-          const already = curNb === sp.id;
-          const disabled = isLocked || already;
-          const subTxt = isLocked ? '已加锁' : already ? '已在空间' : '松开加入';
+          const disabled = isLocked;
+          const subTxt = isLocked ? '已加锁' : '松开共享';
           return `<div class="share-target-card is-space${disabled ? ' is-disabled' : ''}" data-share-space="${escapeHtml(sp.id)}" data-share-label="${escapeHtml(sp.name || '共享空间')}"><span class="share-target-icon">${spaceIconSvg(16)}</span><div class="share-target-text"><div class="share-target-name">${escapeHtml(sp.name || '共享空间')}</div><div class="share-target-sub" data-sub-default="${subTxt}">${subTxt}</div></div></div>`;
         })
         .join('')}<div class="share-dock-subhead">${icons.ui('send', 12)}<span>发送给设备</span></div>`
@@ -410,7 +410,7 @@ export function initSidebarDragAndShare() {
       const inside = e.clientX >= r.left - 8 && e.clientX <= r.right + 8 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4;
       tc.classList.toggle('is-hover', inside);
       const sub = tc.querySelector('.share-target-sub');
-      if (sub) sub.textContent = inside ? (tc.dataset.shareSpace ? '松开加入' : '松开发送') : sub.dataset.subDefault || '';
+      if (sub) sub.textContent = inside ? (tc.dataset.shareSpace ? '松开共享' : '松开发送') : sub.dataset.subDefault || '';
       if (inside) matchedTarget = tc;
     });
     drag.hoverTarget = matchedTarget;

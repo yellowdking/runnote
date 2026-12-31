@@ -1044,6 +1044,10 @@ export const api = {
   sync_leave_space: (spaceId = '', targetDeviceId = '') => callPy('sync_leave_space', spaceId, targetDeviceId),
   sync_push_space_note: (noteId = '') => callPy('sync_push_space_note', noteId),
   sync_reconcile_spaces: (spaceId = '') => callPy('sync_reconcile_spaces', spaceId),
+  sync_share_note_to_space: (noteId = '', spaceId = '') => callPy('sync_share_note_to_space', noteId, spaceId),
+  sync_unshare_space_note: (noteId = '') => callPy('sync_unshare_space_note', noteId),
+  sync_copy_space_note_to_local: (noteId = '', targetNotebookId = '') =>
+    callPy('sync_copy_space_note_to_local', noteId, targetNotebookId),
 
   /* ---------- v2 托盘与速记 ---------- */
   quick_capture: (text, tags = null) => callPy('quick_capture', text, tags),

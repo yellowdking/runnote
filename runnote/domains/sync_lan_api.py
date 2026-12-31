@@ -305,6 +305,15 @@ class SyncLanApiMixin:
     def sync_reconcile_spaces(self, space_id: str = "") -> dict[str, Any]:
         return self._run_sync(lambda e: e.reconcile_spaces(space_id=(space_id or "").strip() or None), stage="space_reconcile")
 
+    def sync_share_note_to_space(self, note_id: str = "", space_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.share_note_to_space(note_id or "", space_id or ""), stage="space_share")
+
+    def sync_unshare_space_note(self, note_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.unshare_space_note(note_id or ""), stage="space_unshare")
+
+    def sync_copy_space_note_to_local(self, note_id: str = "", target_notebook_id: str = "") -> dict[str, Any]:
+        return self._run_sync(lambda e: e.copy_space_note_to_local(note_id or "", target_notebook_id or ""), stage="space_copy_local")
+
     # ---- Temporary Web Share ----
 
     def web_share_create(self, note_id: str = "", ttl_sec: int = 86400, burn_after_read: bool = False) -> dict[str, Any]:

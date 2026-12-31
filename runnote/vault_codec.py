@@ -238,6 +238,9 @@ def make_index_entry(
         "autoPush": auto_push,
         "noteLocked": note_locked,
         "noteLockBiometric": note_bio,
+        "spaceOwnerId": str(note.get("spaceOwnerId") or "").strip().lower(),
+        "spaceSourceNoteId": str(note.get("spaceSourceNoteId") or "").strip(),
+        "conflictOf": str(note.get("conflictOf") or "").strip(),
         "excerpt": "已加锁" if note_locked else excerpt,
         "searchText": search_text,
         "bodyText": extract_note_pure_body_text(note),
@@ -272,6 +275,10 @@ def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
         "noteLockBiometric": bool(entry.get("noteLockBiometric", False)) if note_locked else False,
         "excerpt": "已加锁" if note_locked else entry.get("excerpt", ""),
     }
+    if entry.get("spaceOwnerId"):
+        out["spaceOwnerId"] = str(entry["spaceOwnerId"]).strip().lower()
+    if entry.get("spaceSourceNoteId"):
+        out["spaceSourceNoteId"] = str(entry["spaceSourceNoteId"]).strip()
     if is_trashed and entry.get("trashedAt"):
         out["trashedAt"] = str(entry["trashedAt"])
     return out

@@ -2660,6 +2660,31 @@ body.is-dragging-text-img * {
   opacity: 1;
 }
 
+.meta-space-pill.is-copy {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  padding: 0 11px;
+}
+
+.meta-space-pill.is-copy:hover {
+  opacity: 0.92;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.editor-mount.is-readonly-space .tiptap-toolbar,
+.editor-mount.is-readonly-space .sketch-toolbar,
+.editor-mount.is-readonly-space .canvas-toolbar,
+.editor-mount.is-readonly-space .diagram-toolbar,
+.editor-mount.is-readonly-space .voice-record-bar {
+  display: none !important;
+}
+
+.editor-mount.is-readonly-space canvas {
+  pointer-events: none;
+}
+
 .share-dock-subhead {
   display: flex;
   align-items: center;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import unicodedata
 import uuid
@@ -17,6 +18,12 @@ from .note_lock_api import normalize_note_lock
 
 
 def _nfc_normalize(obj: Any) -> Any:
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        if math.isfinite(obj) and obj.is_integer():
+            return int(obj)
+        return obj
     if isinstance(obj, str):
         return unicodedata.normalize("NFC", obj)
     if isinstance(obj, dict):
@@ -253,10 +260,58 @@ def apply_incoming_sync_note_in_vault(
         present_aids = [aid for aid in cand_aids if (vault.has_asset(aid) if hasattr(vault, "has_asset") else False)]
 
     space_id = str(meta.get("spaceId") or "").strip().lower()
+    space_owner = str(meta.get("ownerDeviceId") or meta.get("spaceOwnerId") or sender_id or "").strip().lower()
     if space_id.startswith("space_"):
         inc["notebookId"] = space_id
-    if "trashed" in meta:
+        if space_owner:
+            inc["spaceOwnerId"] = space_owner
+        inc["trashed"] = False
+    elif "trashed" in meta:
         inc["trashed"] = bool(meta["trashed"])
+
+    def _finish_peer_for(nid: str, shash: str, srev: int) -> dict[str, Any]:
+        if not record_peer:
+            return public_summary(vault._index[nid])
+        return vault.record_note_synced(
+            nid, peer_key, sender_label, sender_platform,
+            synced_hash=shash, peer_last_hash=inc_hash, synced_rev=srev, synced_asset_ids=present_aids,
+        )
+
+    # Owner-authoritative fast path for Shared Space notes: single writer -> ZERO conflict copies!
+    if space_id.startswith("space_") and vault._note_path(note_id).is_file():
+        local_note = vault.get_note(note_id)
+        local_owner = str(local_note.get("spaceOwnerId") or "").strip().lower()
+        if local_owner and space_owner and local_owner != space_owner:
+            return {"action": "unchanged", "note": local_note, "summary": public_summary(vault._index[note_id])}
+        local_sync = _normalize_sync_meta(local_note.get("syncMeta"), local_note)
+        merged_note = copy.deepcopy(local_note)
+        merged_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
+        merged_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
+        merged_note["content"] = copy.deepcopy(inc.get("content"))
+        merged_note["updatedAt"] = inc.get("updatedAt") or utc_now_iso()
+        merged_note["notebookId"] = space_id
+        merged_note["trashed"] = False
+        merged_note.pop("trashedAt", None)
+        if space_owner:
+            merged_note["spaceOwnerId"] = space_owner
+        saved_hash = compute_note_content_hash(merged_note)
+        prev_ocr = str((vault._index.get(note_id) or {}).get("ocrText") or local_sync.get("ocrText") or "")
+        eff_ocr = (inc_ocr_text or prev_ocr)[:4000]
+        merged_note["syncMeta"] = {
+            **copy.deepcopy(local_sync),
+            "rev": max(local_sync["rev"], inc_rev),
+            "contentHash": saved_hash,
+            "baseHash": saved_hash,
+            "lastModifiedBy": peer_key,
+            "ocrAssetIds": list(dict.fromkeys([*local_sync["ocrAssetIds"], *inc_ocr_aids])),
+            "ocrText": eff_ocr,
+        }
+        atomic_write_bytes(vault._note_path(note_id), encrypt_json(merged_note, dek, kind=KIND_NOTE, file_id=note_id))
+        vault._index[note_id] = make_index_entry(merged_note, prev_ocr_text=eff_ocr)
+        if hasattr(vault, "_fts"):
+            vault._fts.upsert_note(vault._index[note_id], note=merged_note, vault=vault)
+        vault._persist_index()
+        return {"action": "updated", "note": vault.get_note(note_id), "summary": _finish_peer_for(note_id, saved_hash, merged_note["syncMeta"]["rev"])}
 
     if not vault._note_path(note_id).is_file():
         inc.pop("sortOrder", None)
@@ -354,23 +409,42 @@ def apply_incoming_sync_note_in_vault(
         vault._persist_index()
         return {"action": "updated", "note": vault.get_note(note_id), "summary": _finish_peer(saved_hash, merged_sync["rev"])}
 
+    def _local_conflict_nb() -> str | None:
+        raw_nb = str(local_note.get("notebookId") or "").strip()
+        if raw_nb and not raw_nb.lower().startswith("space_"):
+            return raw_nb
+        for nb in (vault.get_public_config().get("notebooks") or []) if hasattr(vault, "get_public_config") else []:
+            if isinstance(nb, dict) and not str(nb.get("id") or "").lower().startswith("space_"):
+                return str(nb.get("id"))
+        return None
+
+    def _has_dup_conflict(target_hash: str) -> bool:
+        if not target_hash:
+            return False
+        for e in vault._index.values():
+            if isinstance(e, dict) and not e.get("trashed") and str(e.get("conflictOf") or "") == note_id and str(e.get("contentHash") or "") == target_hash:
+                return True
+        return False
+
     snapshot_cb(note_id, label="冲突前") if snapshot_cb is not None else vault._write_history_snapshot(local_note, label="冲突前", auto=True)
     local_ts, inc_ts = str(local_note.get("updatedAt") or ""), str(inc.get("updatedAt") or "")
     inc_ep, loc_ep = _parse_iso_float(inc_ts), _parse_iso_float(local_ts)
     inc_wins = (inc_ep >= loc_ep) if (inc_ep is not None and loc_ep is not None) else (inc_ts >= local_ts)
     prev_ocr = str((vault._index.get(note_id) or {}).get("ocrText") or local_sync.get("ocrText") or "")
     if inc_wins:
-        _, conflict_summary = vault.create_note({
-            "type": local_note["type"],
-            "title": f"{local_note.get('title', '未命名笔记')}（冲突副本）",
-            "notebookId": local_note.get("notebookId"),
-            "tags": list(local_note.get("tags") or []),
-            "pinned": False,
-            "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
-            "content": copy.deepcopy(local_note.get("content")),
-            "conflictOf": note_id,
-            "ocrText": prev_ocr,
-        })
+        conflict_summary = None
+        if not _has_dup_conflict(local_hash):
+            _, conflict_summary = vault.create_note({
+                "type": local_note["type"],
+                "title": f"{local_note.get('title', '未命名笔记')}（冲突副本）",
+                "notebookId": _local_conflict_nb(),
+                "tags": list(local_note.get("tags") or []),
+                "pinned": False,
+                "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
+                "content": copy.deepcopy(local_note.get("content")),
+                "conflictOf": note_id,
+                "ocrText": prev_ocr,
+            })
         main_note = copy.deepcopy(local_note)
         main_note["title"] = (inc.get("title") or "").strip() or local_note.get("title", "未命名笔记")
         main_note["tags"] = [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()]
@@ -395,15 +469,17 @@ def apply_incoming_sync_note_in_vault(
         vault._persist_index()
         return {"action": "conflict", "note": vault.get_note(note_id), "summary": _finish_peer(saved_hash, main_sync["rev"]), "conflictCopy": conflict_summary}
 
-    _, conflict_summary = vault.create_note({
-        "type": inc["type"],
-        "title": f"{(inc.get('title') or local_note.get('title', '未命名笔记')).strip()}（冲突副本）",
-        "notebookId": local_note.get("notebookId"),
-        "tags": [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()],
-        "pinned": False,
-        "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
-        "content": copy.deepcopy(inc.get("content")),
-        "conflictOf": note_id,
-        "ocrText": inc_ocr_text,
-    })
-    return {"action": "conflict", "note": vault.get_note(note_id), "summary": _finish_peer(inc_hash, max(local_sync["rev"], inc_rev)), "conflictCopy": conflict_summary}
+    conflict_summary = None
+    if not _has_dup_conflict(inc_norm_hash):
+        _, conflict_summary = vault.create_note({
+            "type": inc["type"],
+            "title": f"{(inc.get('title') or local_note.get('title', '未命名笔记')).strip()}（冲突副本）",
+            "notebookId": _local_conflict_nb(),
+            "tags": [str(t).strip() for t in (inc.get("tags") or []) if str(t).strip()],
+            "pinned": False,
+            "sortOrder": float(local_note.get("sortOrder", 0.0)) + 1.0,
+            "content": copy.deepcopy(inc.get("content")),
+            "conflictOf": note_id,
+            "ocrText": inc_ocr_text,
+        })
+    return {"action": "conflict", "note": vault.get_note(note_id), "summary": _finish_peer(local_hash, max(local_sync["rev"], inc_rev)), "conflictCopy": conflict_summary}

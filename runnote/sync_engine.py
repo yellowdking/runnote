@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from .crypto import replace_with_win_retry
+from .domains.space_notes import (
+    copy_space_note_to_local_on_engine,
+    share_note_to_space_on_engine,
+    unshare_space_note_on_engine,
+)
 from .domains.shared_spaces import (
     create_space_on_engine,
     invite_to_space_on_engine,
@@ -1077,6 +1082,15 @@ class SyncEngine:
 
     def reconcile_spaces(self, *, space_id: str | None = None) -> dict[str, Any]:
         return reconcile_spaces_on_engine(self, space_id=space_id)
+
+    def share_note_to_space(self, note_id: str, space_id: str) -> dict[str, Any]:
+        return share_note_to_space_on_engine(self, note_id, space_id)
+
+    def unshare_space_note(self, note_id: str) -> dict[str, Any]:
+        return unshare_space_note_on_engine(self, note_id)
+
+    def copy_space_note_to_local(self, note_id: str, target_notebook_id: str = "") -> dict[str, Any]:
+        return copy_space_note_to_local_on_engine(self, note_id, target_notebook_id)
 
     def poll_inbox_controls(self, *, allow_bg: bool = False) -> list[dict[str, Any]]:
         return poll_inbox_controls_on_engine(self, allow_bg=allow_bg)

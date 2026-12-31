@@ -191,7 +191,15 @@ class NotesApiMixin:
 
     def create_note(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         def _run():
-            note, summary = self._vault.create_note(payload or {})
+            pl = dict(payload or {})
+            if str(pl.get("notebookId") or "").strip().lower().startswith("space_") and not pl.get("spaceOwnerId"):
+                with contextlib.suppress(Exception):
+                    from .sync_devices import get_local_device_id_on_engine
+
+                    local_id = get_local_device_id_on_engine(self._get_sync_engine())
+                    if local_id:
+                        pl["spaceOwnerId"] = local_id
+            note, summary = self._vault.create_note(pl)
             self._schedule_autopush_if_needed(summary["id"], summary)
             diag_logger.record("NOTE", "NOTE-CREATE", "create_note", ok=True, detail=f"type={summary.get('type')}")
             return {"ok": True, "note": note, "summary": summary}
@@ -235,6 +243,17 @@ class NotesApiMixin:
             nid = str((note or {}).get("id") or "").strip() if isinstance(note, dict) else ""
             if nid and self._vault.is_note_locked_effective(nid):
                 return _err("请先解锁该笔记", code="NOTE_LOCKED")
+            if nid:
+                existing = (getattr(self._vault, "_index", None) or {}).get(nid)
+                if isinstance(existing, dict) and str(existing.get("notebookId") or "").strip().lower().startswith("space_"):
+                    owner = str(existing.get("spaceOwnerId") or "").strip().lower()
+                    if owner:
+                        with contextlib.suppress(Exception):
+                            from .sync_devices import get_local_device_id_on_engine
+
+                            local_id = get_local_device_id_on_engine(self._get_sync_engine())
+                            if local_id and owner != local_id:
+                                return _err("只读共享笔记不可直接编辑，请复制到笔记本", code="READ_ONLY")
             updated_at, summary, sync_meta = self._vault.save_note_full(note)
             self._schedule_autopush_if_needed(summary["id"], summary)
             return {"ok": True, "updatedAt": updated_at, "summary": summary, "syncMeta": sync_meta}

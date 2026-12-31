@@ -1631,24 +1631,33 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
                 self.assertTrue(sid.startswith("space_"))
                 self.assertEqual(c_res["space"]["members"][0]["status"], "pending")
 
-                # Add a note with PNG image into the space BEFORE B accepts
+                # A creates a local note with PNG image + todo, then copy-publishes it to the space
                 png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(24))
                 aid, _ = vault_a.save_asset_bytes(png_bytes, mime="image/png")
-                n1, _ = vault_a.create_note({
+                src_n1, _ = vault_a.create_note({
                     "type": "text",
-                    "title": "共享初始笔记",
-                    "notebookId": sid,
-                    "content": {"html": f'<p>正文<img data-asset-id="{aid}"></p>', "markdown": f"正文 ![img](asset://{aid})", "embeds": []},
+                    "title": "本地原稿笔记",
+                    "notebookId": "nb-default",
+                    "content": {"html": f'<p>正文<img data-asset-id="{aid}"></p>', "markdown": f"- [ ] 空间待办\n正文 ![img](asset://{aid})", "embeds": []},
                 })
+                sh_res = eng_a.share_note_to_space(src_n1["id"], sid)
+                self.assertTrue(sh_res["ok"])
+                self.assertFalse(sh_res["updated"])
+                sp_n1_id = sh_res["noteId"]
+                self.assertNotEqual(sp_n1_id, src_n1["id"])
 
-                # Privacy-locked note MUST be rejected when saving into a shared space!
+                # Isolation check: main list_notes & search_notes strictly exclude space notes; only space filter sees it!
+                a_main_ids = [x["id"] for x in vault_a.list_notes({"trashed": False})]
+                self.assertIn(src_n1["id"], a_main_ids)
+                self.assertNotIn(sp_n1_id, a_main_ids)
+                self.assertEqual([x["id"] for x in vault_a.list_notes({"notebookId": sid})], [sp_n1_id])
+                self.assertEqual([r["id"] for r in vault_a.search_notes("本地原稿笔记")], [src_n1["id"]])
+
+                # Privacy-locked note MUST be rejected when sharing into a shared space!
                 n_lock, _ = vault_a.create_note({"type": "text", "title": "私密笔记", "content": {"html": "<p>secret</p>", "embeds": []}})
                 api_a = RunNoteApi(vault_a)
                 self.assertTrue(api_a.set_note_lock(n_lock["id"], "LockPass9!")["ok"])
-                locked_doc = vault_a.get_note(n_lock["id"])
-                locked_doc["notebookId"] = sid
-                with self.assertRaises(PermissionError):
-                    vault_a.save_note(locked_doc)
+                self.assertFalse(eng_a.share_note_to_space(n_lock["id"], sid)["ok"])
 
                 # 2. B polls inbox -> receives invite cleanly (ZERO items leaked to user inbox!)
                 user_b = poll_inbox_controls_on_engine(eng_b)
@@ -1661,46 +1670,67 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
                 acc = eng_b.respond_space_invite(sid, True)
                 self.assertTrue(acc["ok"])
                 self.assertTrue(acc["accepted"])
-                self.assertTrue(any(nb["id"] == sid for nb in vault_b.get_public_config()["notebooks"]))
 
-                # A processes space_accept -> marks B active and auto-pushes existing space note n1 + PNG asset!
+                # A processes space_accept -> marks B active and auto-pushes A's published space note + PNG asset!
                 self.assertEqual(poll_inbox_controls_on_engine(eng_a), [])
                 a_sp = eng_a.list_spaces()["spaces"][0]
                 self.assertEqual(a_sp["members"][0]["status"], "active")
 
-                # B polls inbox -> silently receives n1 + PNG asset in space notebook, ZERO user inbox items!
+                # B polls inbox -> receives space copy with owner=dev_a; NOT visible in B's main list/search!
                 self.assertEqual(poll_inbox_controls_on_engine(eng_b), [])
-                b_n1 = vault_b.get_note(n1["id"])
-                self.assertEqual(b_n1["title"], "共享初始笔记")
+                b_n1 = vault_b.get_note(sp_n1_id)
+                self.assertEqual(b_n1["title"], "本地原稿笔记")
                 self.assertEqual(b_n1["notebookId"], sid)
+                self.assertEqual(b_n1["spaceOwnerId"], dev_a)
                 self.assertEqual(vault_b.get_asset_bytes(aid)[0], png_bytes)
+                self.assertNotIn(sp_n1_id, [x["id"] for x in vault_b.list_notes({"trashed": False})])
+                self.assertEqual([x["id"] for x in vault_b.list_notes({"notebookId": sid})], [sp_n1_id])
+                self.assertEqual(vault_b.search_notes("本地原稿笔记"), [])
 
-                # 3. B edits n1 & pushes -> A receives silently and converges
-                b_n1["title"] = "手机改后的标题"
-                vault_b.save_note(b_n1)
-                push_res = eng_b.push_space_note(n1["id"])
-                self.assertTrue(push_res["ok"])
-                self.assertEqual(push_res["pushedCount"], 1)
-                self.assertEqual(poll_inbox_controls_on_engine(eng_a), [])
-                self.assertEqual(vault_a.get_note(n1["id"])["title"], "手机改后的标题")
+                # 3. B (non-owner) CANNOT unshare A's note, but CAN copy it to B's local notebook!
+                self.assertFalse(eng_b.unshare_space_note(sp_n1_id)["ok"])
+                cp_res = eng_b.copy_space_note_to_local(sp_n1_id)
+                self.assertTrue(cp_res["ok"])
+                b_local_copy_id = cp_res["note"]["id"]
+                self.assertNotEqual(b_local_copy_id, sp_n1_id)
+                self.assertIn(b_local_copy_id, [x["id"] for x in vault_b.list_notes({"trashed": False})])
 
-                # 4. A soft-deletes n1 -> pushes -> B moves n1 to trash cleanly
-                vault_a.delete_note(n1["id"], permanent=False)
-                self.assertEqual(eng_a.push_space_note(n1["id"])["pushedCount"], 1)
+                # 4. A updates local source and re-shares -> updates existing space copy in-place (ZERO conflict copies!)
+                src_doc = vault_a.get_note(src_n1["id"])
+                src_doc["title"] = "更新后的共享标题"
+                vault_a.save_note(src_doc)
+                sh_upd = eng_a.share_note_to_space(src_n1["id"], sid)
+                self.assertTrue(sh_upd["ok"])
+                self.assertTrue(sh_upd["updated"])
+                self.assertEqual(sh_upd["noteId"], sp_n1_id)
                 self.assertEqual(poll_inbox_controls_on_engine(eng_b), [])
-                self.assertTrue(vault_b.get_note(n1["id"])["trashed"])
+                self.assertEqual(vault_b.get_note(sp_n1_id)["title"], "更新后的共享标题")
+                self.assertEqual(len(vault_b.list_notes({"notebookId": sid})), 1)
 
-                # 5. Offline manifest catch-up: A creates n2 without pushing, then B reconciles -> A auto-pushes n2!
-                n2, _ = vault_a.create_note({"type": "text", "title": "离线补齐笔记", "notebookId": sid, "content": {"html": "<p>catchup</p>", "embeds": []}})
+                # 5. A (owner) unshares sp_n1_id -> removed from A & B spaces, A's original & B's local copy BOTH survive, and reconcile NEVER resurrects it!
+                un_res = eng_a.unshare_space_note(sp_n1_id)
+                self.assertTrue(un_res["ok"])
+                self.assertEqual(vault_a.list_notes({"notebookId": sid}), [])
+                self.assertEqual(vault_a.get_note(src_n1["id"])["title"], "更新后的共享标题")
+                self.assertEqual(poll_inbox_controls_on_engine(eng_b), [])
+                self.assertEqual(vault_b.list_notes({"notebookId": sid}), [])
+                self.assertEqual(vault_b.get_note(b_local_copy_id)["title"], "本地原稿笔记")
                 self.assertTrue(eng_b.reconcile_spaces(space_id=sid)["ok"])
                 self.assertEqual(poll_inbox_controls_on_engine(eng_a), [])
                 self.assertEqual(poll_inbox_controls_on_engine(eng_b), [])
-                self.assertEqual(vault_b.get_note(n2["id"])["title"], "离线补齐笔记")
+                self.assertEqual(vault_a.list_notes({"notebookId": sid}), [])
+                self.assertEqual(vault_b.list_notes({"notebookId": sid}), [])
 
-                # 6. B leaves space -> A removes B from members; B keeps its local notebook & notes untouched!
+                # 6. Canonical numeric hash equivalence (`1.0 == 1`, `0.0 == 0`) prevents Sketch cross-platform conflict storms!
+                from runnote.domains.sync_merge import compute_note_content_hash
+
+                sk_int = {"type": "sketch", "title": "画板", "tags": [], "content": {"strokes": [{"opacity": 1, "points": [[0, 1, 0.5]]}]}}
+                sk_flt = {"type": "sketch", "title": "画板", "tags": [], "content": {"strokes": [{"opacity": 1.0, "points": [[0.0, 1.0, 0.5]]}]}}
+                self.assertEqual(compute_note_content_hash(sk_int), compute_note_content_hash(sk_flt))
+
+                # 7. B leaves space -> A removes B from members & B removes space notebook cleanly
                 self.assertTrue(eng_b.leave_space(sid)["ok"])
                 self.assertEqual(eng_b.list_spaces()["spaces"], [])
-                self.assertEqual(vault_b.get_note(n2["id"])["title"], "离线补齐笔记")
                 self.assertEqual(poll_inbox_controls_on_engine(eng_a), [])
                 self.assertEqual(eng_a.list_spaces()["spaces"][0]["members"], [])
         finally:

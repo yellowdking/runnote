@@ -25,7 +25,8 @@ from .shared_spaces import (
     save_spaces_state,
     send_space_frame,
 )
-from .sync_devices import is_active_paired_device_on_engine
+from .space_notes import cleanup_space_notes_on_leave, handle_space_unshare_on_engine, prune_space_tombstones
+from .sync_devices import get_local_device_id_on_engine, is_active_paired_device_on_engine
 from .sync_relay import SYNCTOOL_APP_ID, SYNCTOOL_SPACE_SCHEMA, _CREATE_NO_WINDOW
 
 _LEGACY_PULL_SCHEMA = "runnote.pull.v1"
@@ -116,8 +117,10 @@ def _handle_space_accept(engine: Any, sender_id: str, sender: dict[str, Any], in
 
     # Initial sync: push all existing non-locked, non-trashed notes in this space to newly accepted peer
     if getattr(engine._vault, "is_unlocked", False):
-        for entry in build_space_manifest_entries(engine._vault, sid):
-            if not entry.get("trashed"):
+        local_id = get_local_device_id_on_engine(engine)
+        for entry in build_space_manifest_entries(engine._vault, sid, default_owner_id=local_id):
+            owner = str(entry.get("ownerDeviceId") or "").strip().lower()
+            if not owner or not local_id or owner == local_id:
                 push_space_note_on_engine(engine, entry["id"], target_peer_ids=[sender_id])
         reconcile_spaces_on_engine(engine, space_id=sid, target_peer_ids=[sender_id], reply=True)
 
@@ -149,15 +152,19 @@ def _handle_space_leave(engine: Any, sender_id: str, inline: dict[str, Any]) -> 
         if removed_by_owner:
             spaces.pop(sid, None)
             dirty = True
+            cleanup_space_notes_on_leave(engine, sid)
         elif isinstance(rec.get("members"), dict) and sender_id in rec["members"]:
             rec["members"].pop(sender_id, None)
             dirty = True
+            cleanup_space_notes_on_leave(engine, sid, only_owner_id=sender_id)
     if dirty:
         save_spaces_state(engine, spaces, invites)
         engine._notify_space_event("member_left", sid)
 
 
 def _handle_space_note(engine: Any, sender_id: str, recv_data: dict[str, Any], inline: dict[str, Any]) -> None:
+    from ..vault_codec import parse_iso_to_epoch
+
     sid = str(inline.get("spaceId") or "").strip().lower()
     if not is_valid_space_id(sid) or not getattr(engine._vault, "is_unlocked", False):
         return
@@ -167,8 +174,20 @@ def _handle_space_note(engine: Any, sender_id: str, recv_data: dict[str, Any], i
     if not isinstance(members.get(sender_id), dict) or members[sender_id].get("status") != "active":
         record_space_diag("SPACE-NOTE-DROP", f"space={sid[:12]} peer={sender_id[:8]} not_active", ok=False)
         return
+    owner_id = str(inline.get("ownerDeviceId") or sender_id).strip().lower()
+    if owner_id != sender_id:
+        record_space_diag("SPACE-NOTE-DROP", f"space={sid[:12]} owner_mismatch", ok=False)
+        return
+    nid = str(inline.get("noteId") or "").strip()
+    tombstones = prune_space_tombstones(rec.get("tombstones"))
+    if nid and nid in tombstones:
+        upd_ep = parse_iso_to_epoch(inline.get("updatedAt")) or 0
+        if upd_ep <= tombstones[nid]:
+            return
     ensure_space_notebook(engine._vault, sid, str(rec.get("name") or "共享空间"), str(rec.get("color") or "jade"))
-    mf = recv_data.get("manifest") if isinstance(recv_data.get("manifest"), dict) else {"inline_payload": inline}
+    mf = recv_data.get("manifest") if isinstance(recv_data.get("manifest"), dict) else {"inline_payload": dict(inline)}
+    if isinstance(mf.get("inline_payload"), dict):
+        mf["inline_payload"] = {**mf["inline_payload"], "ownerDeviceId": owner_id}
     engine._observe_verified_manifest(mf, is_note_transfer=True)
     imported = import_pulled_parcel_into_vault(
         engine._vault,
@@ -192,41 +211,73 @@ def _handle_space_manifest(engine: Any, sender_id: str, inline: dict[str, Any]) 
     sid = str(inline.get("spaceId") or "").strip().lower()
     if not is_valid_space_id(sid) or not getattr(engine._vault, "is_unlocked", False):
         return
-    spaces, _ = load_spaces_state(engine)
+    spaces, invites = load_spaces_state(engine)
     rec = spaces.get(sid)
     members = rec.get("members") if isinstance(rec, dict) and isinstance(rec.get("members"), dict) else {}
     if not isinstance(members.get(sender_id), dict) or members[sender_id].get("status") != "active":
         return
 
+    now = int(time.time())
+    tombstones = prune_space_tombstones(rec.get("tombstones"), now_sec=now)
+    rem_tombs = prune_space_tombstones(inline.get("tombstones"), now_sec=now)
+    tomb_dirty, deleted_any = False, False
+    idx = getattr(engine._vault, "_index", None) or {}
+    for tid, tts in rem_tombs.items():
+        if tts > tombstones.get(tid, 0):
+            tombstones[tid] = tts
+            tomb_dirty = True
+        entry = idx.get(tid)
+        if isinstance(entry, dict) and str(entry.get("notebookId") or "").strip().lower() == sid:
+            note_owner = str(entry.get("spaceOwnerId") or "").strip().lower()
+            if not note_owner or note_owner == sender_id:
+                with contextlib.suppress(Exception):
+                    engine._vault.delete_note(tid, permanent=True)
+                    deleted_any = True
+    if tomb_dirty:
+        rec["tombstones"] = tombstones
+        spaces[sid] = rec
+        save_spaces_state(engine, spaces, invites)
+    if deleted_any:
+        engine._notify_space_event("note_unshared", sid)
+
+    local_id = get_local_device_id_on_engine(engine)
     raw_entries = inline.get("entries") if isinstance(inline.get("entries"), list) else []
     remote_by_id = {str(e.get("id") or ""): e for e in raw_entries if isinstance(e, dict) and e.get("id")}
-    local_entries = build_space_manifest_entries(engine._vault, sid)
+    local_entries = build_space_manifest_entries(engine._vault, sid, default_owner_id=local_id)
     local_by_id = {e["id"]: e for e in local_entries}
 
-    need_remote_reply = False
+    # Owner-authoritative: ONLY push my own published notes!
     for loc in local_entries:
         nid = loc["id"]
+        if nid in tombstones:
+            continue
+        loc_owner = str(loc.get("ownerDeviceId") or "").strip().lower()
+        if loc_owner and local_id and loc_owner != local_id:
+            continue
         rem = remote_by_id.get(nid)
         if rem is None:
-            if not loc.get("trashed"):
-                push_space_note_on_engine(engine, nid, target_peer_ids=[sender_id])
+            push_space_note_on_engine(engine, nid, target_peer_ids=[sender_id])
             continue
         same_hash = bool(loc["contentHash"] and loc["contentHash"] == str(rem.get("contentHash") or ""))
-        same_trash = bool(loc.get("trashed")) == bool(rem.get("trashed"))
-        if same_hash and same_trash:
-            continue
-        loc_upd = str(loc.get("updatedAt") or "")
-        rem_upd = str(rem.get("updatedAt") or "")
-        if loc_upd >= rem_upd:
+        if not same_hash and str(loc.get("updatedAt") or "") > str(rem.get("updatedAt") or ""):
             push_space_note_on_engine(engine, nid, target_peer_ids=[sender_id])
-        else:
-            need_remote_reply = True
 
-    if not need_remote_reply:
-        for rem_id, rem in remote_by_id.items():
-            if rem_id not in local_by_id and not rem.get("trashed"):
-                need_remote_reply = True
-                break
+    # Ask peer to push their own notes if missing or newer locally
+    need_remote_reply = False
+    for rem_id, rem in remote_by_id.items():
+        if rem_id in tombstones:
+            continue
+        rem_owner = str(rem.get("ownerDeviceId") or sender_id).strip().lower()
+        if rem_owner != sender_id:
+            continue
+        loc = local_by_id.get(rem_id)
+        if loc is None:
+            need_remote_reply = True
+            break
+        same_hash = bool(loc["contentHash"] and loc["contentHash"] == str(rem.get("contentHash") or ""))
+        if not same_hash and str(rem.get("updatedAt") or "") > str(loc.get("updatedAt") or ""):
+            need_remote_reply = True
+            break
 
     if need_remote_reply and not bool(inline.get("reply")):
         reconcile_spaces_on_engine(engine, space_id=sid, target_peer_ids=[sender_id], reply=True)
@@ -265,6 +316,8 @@ def _dispatch_space_frame(
             _handle_space_leave(engine, sender_id, inline)
         elif op == "space_note":
             _handle_space_note(engine, sender_id, recv_data or {}, inline)
+        elif op == "space_unshare":
+            handle_space_unshare_on_engine(engine, sender_id, inline)
         elif op == "space_manifest":
             _handle_space_manifest(engine, sender_id, inline)
     except Exception as exc:

@@ -240,7 +240,7 @@ class FtsSearchIndex:
         if not (nid := str(entry.get("id") or "")):
             return False
         with self._lock:
-            if entry.get("trashed"):
+            if entry.get("trashed") or str(entry.get("notebookId") or "").strip().lower().startswith("space_"):
                 self.remove_note(nid)
                 return False
             title, tags_str = str(entry.get("title") or ""), " ".join(str(t).strip() for t in (entry.get("tags") or []) if str(t).strip())

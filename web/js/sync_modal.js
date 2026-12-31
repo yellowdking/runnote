@@ -24,7 +24,9 @@ import {
 } from './sync_share_dock.js';
 import {
   bindNoteSpaceMetaControls,
+  copySpaceNoteToLocal,
   getLocalNotebooks,
+  isReadOnlySpaceNote,
   isSpaceId,
   moveNoteToNotebook,
   openNoteSpacePopover,
@@ -32,8 +34,10 @@ import {
   renderSendTabSpacesHtml,
   renderSpaceNavChipsHtml,
   renderSpacesTabHtml,
+  shareNoteToSpace,
   spaceIconSvg,
   syncNoteSpaceMetaBar,
+  unshareSpaceNote,
   wireSendTabSpaces,
   wireSpacesTab,
 } from './sync_spaces.js';
@@ -69,6 +73,7 @@ let formatTime = (iso) => String(iso || '');
 let notify = () => {};
 let closePopovers = () => {};
 let closeModals = () => {};
+let closeActiveNoteFn = async () => {};
 let flushPendingSave = async () => {};
 let refreshNoteList = async () => {};
 let renderNavSection = () => {};
@@ -86,6 +91,7 @@ export function bindSyncAppContext(ctx) {
   notify = ctx.notify;
   closePopovers = ctx.closePopovers;
   closeModals = ctx.closeModals;
+  if (ctx.closeActiveNote) closeActiveNoteFn = ctx.closeActiveNote;
   flushPendingSave = ctx.flushPendingSave;
   refreshNoteList = ctx.refreshNoteList;
   renderNavSection = ctx.renderNavSection;
@@ -860,14 +866,17 @@ window.__runnoteOnSpaceEvent = async (kind) => {
       renderNavSection();
     }
     if (spRes?.ok) {
+      if (spRes.localDeviceId) state.localDeviceId = spRes.localDeviceId;
       state.spaceInviteCount = Array.isArray(spRes.invites) ? spRes.invites.length : 0;
       updateInboxBadge(state.inboxCount || 0);
     }
-    if (kind === 'note_synced') {
+    if (kind === 'note_synced' || kind === 'note_unshared') {
       await refreshNoteList();
       if (state.activeNote && !state.pendingSave && !state.saveInFlight) {
         const fresh = await api.get_note(state.activeNote.id);
-        if (fresh?.ok && fresh.note && fresh.note.syncMeta?.contentHash !== state.activeNote.syncMeta?.contentHash) {
+        if (!fresh?.ok || !fresh.note) {
+          if (typeof closeActiveNoteFn === 'function') await closeActiveNoteFn({ skipFlush: true });
+        } else if (fresh.note.syncMeta?.contentHash !== state.activeNote.syncMeta?.contentHash) {
           await openNoteById(state.activeNote.id);
         }
       }
@@ -882,6 +891,7 @@ async function checkSyncInboxQuietly() {
   try {
     const [res, spRes] = await Promise.all([api.sync_check_inbox(), api.sync_list_spaces()]);
     if (spRes?.ok) {
+      if (spRes.localDeviceId) state.localDeviceId = spRes.localDeviceId;
       state.spaceInviteCount = Array.isArray(spRes.invites) ? spRes.invites.length : 0;
     }
     if (res?.ok) {
@@ -929,6 +939,7 @@ export {
   RELAY_DEPLOY_CMD,
   bindNoteSpaceMetaControls,
   checkSyncInboxQuietly,
+  copySpaceNoteToLocal,
   copyToClipboard,
   detectSyncUriPurpose,
   getLocalNotebooks,
@@ -938,6 +949,7 @@ export {
   hideShareDock,
   initSidebarDragAndShare,
   isQrSyncSession,
+  isReadOnlySpaceNote,
   isSpaceId,
   moveNoteToNotebook,
   openMatchAndShareModal,
@@ -952,9 +964,11 @@ export {
   renderRelayDeployGuideHtml,
   renderShareDock,
   renderSpaceNavChipsHtml,
+  shareNoteToSpace,
   showShareDock,
   startInboxMonitor,
   syncNoteSpaceMetaBar,
   toggleHistoryDrawer,
+  unshareSpaceNote,
   updateInboxBadge,
 };

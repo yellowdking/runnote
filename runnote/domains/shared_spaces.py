@@ -189,7 +189,7 @@ def list_spaces_on_engine(engine: Any) -> dict[str, Any]:
                 "receivedAt": int(inv.get("receivedAt") or 0),
             })
         pub_invites.sort(key=lambda x: x["receivedAt"], reverse=True)
-        return {"ok": True, "spaces": pub_spaces, "invites": pub_invites}
+        return {"ok": True, "spaces": pub_spaces, "invites": pub_invites, "localDeviceId": local_id}
     except Exception as exc:
         record_space_diag("SPACE-LIST-ERR", str(exc), ok=False)
         return {"ok": False, "error": "读取共享空间失败"}
@@ -301,12 +301,15 @@ def leave_space_on_engine(engine: Any, space_id: str, *, target_device_id: str =
     rec = spaces.get(sid)
     if rec is None:
         return {"ok": True, "spaceId": sid}
+    from .space_notes import cleanup_space_notes_on_leave
+
     now, members, target = int(time.time()), dict(rec.get("members") or {}), (target_device_id or "").strip().lower()
     if target:
         members.pop(target, None)
         rec["members"] = members
         spaces[sid] = rec
         save_spaces_state(engine, spaces, invites)
+        cleanup_space_notes_on_leave(engine, sid, only_owner_id=target)
         if engine.bin_path is not None and is_active_paired_device_on_engine(engine, target):
             send_space_frame(engine, target, {"op": "space_leave", "spaceId": sid, "removed": True, "sentAt": now})
         return {"ok": True, "spaceId": sid, "space": _format_space_public(engine, rec, get_local_device_id_on_engine(engine))}
@@ -315,7 +318,8 @@ def leave_space_on_engine(engine: Any, space_id: str, *, target_device_id: str =
             send_space_frame(engine, pid, {"op": "space_leave", "spaceId": sid, "removed": False, "sentAt": now})
     spaces.pop(sid, None)
     save_spaces_state(engine, spaces, invites)
-    return {"ok": True, "spaceId": sid, "left": True}
+    cleanup_space_notes_on_leave(engine, sid)
+    return {"ok": True, "spaceId": sid, "left": True, "config": engine._vault.get_public_config()}
 
 
 def remove_peer_from_all_spaces_on_engine(engine: Any, peer_id: str, *, allow_bg: bool = False) -> None:
@@ -354,10 +358,14 @@ def push_space_note_on_engine(
     except FileNotFoundError:
         return {"ok": True, "pushedCount": 0}
     sid = str(note.get("notebookId") or "").strip().lower()
-    if not is_valid_space_id(sid):
+    if not is_valid_space_id(sid) or note.get("trashed"):
         return {"ok": True, "pushedCount": 0}
     if normalize_note_lock(note.get("noteLock")) is not None:
         return {"ok": False, "code": "NOTE_LOCKED", "error": "隐私锁笔记不可同步到共享空间"}
+    local_id = get_local_device_id_on_engine(engine, allow_bg=allow_bg)
+    note_owner = str(note.get("spaceOwnerId") or "").strip().lower()
+    if note_owner and local_id and note_owner != local_id:
+        return {"ok": True, "pushedCount": 0}
     spaces, _ = load_spaces_state(engine, allow_bg=allow_bg)
     rec = spaces.get(sid)
     if rec is None:
@@ -372,7 +380,6 @@ def push_space_note_on_engine(
         active_peers = [p for p in active_peers if p in want]
     if not active_peers:
         return {"ok": True, "pushedCount": 0}
-    local_id = get_local_device_id_on_engine(engine, allow_bg=allow_bg)
     origin_platform = "macos" if sys.platform == "darwin" else "windows"
     pushed = 0
     for pid in active_peers:
@@ -382,7 +389,7 @@ def push_space_note_on_engine(
                 engine._vault, nid, mime_to_ext=_MIME_TO_EXT, origin_device_id=local_id,
                 origin_platform=origin_platform, known_asset_ids=engine._get_peer_known_assets(pid),
             )
-            payload = {**inline_meta, "op": "space_note", "spaceId": sid, "trashed": bool(note.get("trashed", False))}
+            payload = {**inline_meta, "op": "space_note", "spaceId": sid, "ownerDeviceId": local_id or note_owner}
             ok, err_obj = send_space_frame(engine, pid, payload, extra_files=file_specs, allow_bg=allow_bg)
             if ok:
                 pushed += 1
@@ -406,24 +413,35 @@ def push_space_note_on_engine(
     return {"ok": True, "pushedCount": pushed, "spaceId": sid}
 
 
-def build_space_manifest_entries(vault: Any, space_id: str) -> list[dict[str, Any]]:
+def build_space_manifest_entries(vault: Any, space_id: str, *, default_owner_id: str = "") -> list[dict[str, Any]]:
     idx = getattr(vault, "_index", None)
     if not isinstance(idx, dict):
         return []
     entries = [
-        {"id": str(e.get("id") or nid), "contentHash": str(e.get("contentHash") or ""), "updatedAt": str(e.get("updatedAt") or ""), "trashed": bool(e.get("trashed", False))}
+        {
+            "id": str(e.get("id") or nid),
+            "contentHash": str(e.get("contentHash") or ""),
+            "updatedAt": str(e.get("updatedAt") or ""),
+            "ownerDeviceId": str(e.get("spaceOwnerId") or default_owner_id).strip().lower(),
+        }
         for nid, e in idx.items()
-        if isinstance(e, dict) and str(e.get("notebookId") or "").strip().lower() == space_id and not e.get("noteLocked")
+        if isinstance(e, dict)
+        and str(e.get("notebookId") or "").strip().lower() == space_id
+        and not e.get("noteLocked")
+        and not e.get("trashed")
     ]
     entries.sort(key=lambda x: x["updatedAt"], reverse=True)
     return entries[:MAX_SPACE_MANIFEST_ENTRIES]
 
 
 def reconcile_spaces_on_engine(engine: Any, *, space_id: str | None = None, target_peer_ids: list[str] | None = None, reply: bool = False) -> dict[str, Any]:
+    from .space_notes import prune_space_tombstones
+
     if not getattr(engine._vault, "is_unlocked", False) or engine.bin_path is None:
         return {"ok": True, "sentCount": 0}
     if not (init_res := engine._ensure_relay_initialized()).get("ok"):
         return init_res
+    local_id = get_local_device_id_on_engine(engine)
     spaces, _ = load_spaces_state(engine)
     target_sids = [space_id.strip().lower()] if space_id else list(spaces.keys())
     sent = 0
@@ -441,7 +459,14 @@ def reconcile_spaces_on_engine(engine: Any, *, space_id: str | None = None, targ
             peers = [p for p in peers if p in want]
         if not peers:
             continue
-        payload = {"op": "space_manifest", "spaceId": sid, "entries": build_space_manifest_entries(engine._vault, sid), "reply": bool(reply), "sentAt": int(time.time())}
+        payload = {
+            "op": "space_manifest",
+            "spaceId": sid,
+            "entries": build_space_manifest_entries(engine._vault, sid, default_owner_id=local_id),
+            "tombstones": prune_space_tombstones(rec.get("tombstones")),
+            "reply": bool(reply),
+            "sentAt": int(time.time()),
+        }
         for pid in peers:
             ok, _ = send_space_frame(engine, pid, payload)
             if ok:

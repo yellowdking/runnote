@@ -44,10 +44,12 @@ import {
   bindNoteSpaceMetaControls,
   bindSyncAppContext,
   checkSyncInboxQuietly,
+  copySpaceNoteToLocal,
   copyToClipboard,
   getLocalNotebooks,
   hideShareDock,
   initSidebarDragAndShare,
+  isReadOnlySpaceNote,
   isSpaceId,
   openNewNotebookModal,
   openNoteSpacePopover,
@@ -60,6 +62,7 @@ import {
   startInboxMonitor,
   syncNoteSpaceMetaBar,
   toggleHistoryDrawer,
+  unshareSpaceNote,
   updateInboxBadge,
 } from './sync_modal.js';
 
@@ -477,6 +480,7 @@ async function flushPendingSave() {
 
 function scheduleSave() {
   if (state.restoringBackup || !state.status?.unlocked) return;
+  if (isReadOnlySpaceNote(state.activeNote, state)) return;
   state.pendingSave = true;
   setSaveStatus('saving');
   if (state.saveTimer) {
@@ -709,6 +713,9 @@ async function mountNoteEditorInstance(noteObj, mySeq) {
       return false;
     }
     state.activeEditor = inst;
+    if (isReadOnlySpaceNote(noteObj, state)) {
+      els.editorMount.querySelectorAll('[contenteditable="true"]').forEach((el) => el.setAttribute('contenteditable', 'false'));
+    }
     if (els.editorStage) {
       state.linksCompanionCtrl = mountNodeLinksCompanion(els.editorStage, {
         api,
@@ -905,9 +912,13 @@ function renderNoteMetaBar() {
     .join('');
 
   const isTrashed = Boolean(n.trashed);
-  els.btnNotePin.classList.toggle('hidden', isTrashed);
-  els.btnNoteFav.classList.toggle('hidden', isTrashed);
-  els.btnNoteDup.classList.toggle('hidden', isTrashed);
+  const inSpace = isSpaceId(n.notebookId);
+  const readOnly = isReadOnlySpaceNote(n, state);
+  els.btnNotePin.classList.toggle('hidden', isTrashed || inSpace);
+  els.btnNoteFav.classList.toggle('hidden', isTrashed || inSpace);
+  els.btnNoteDup.classList.toggle('hidden', isTrashed || readOnly);
+  els.btnNoteLock.classList.toggle('hidden', isTrashed || inSpace);
+  els.btnNoteTrash.classList.toggle('hidden', inSpace);
   els.btnNotePin.classList.toggle('active', Boolean(n.pinned));
   els.btnNoteFav.classList.toggle('active', Boolean(n.favorite));
   els.btnNoteFav.innerHTML = icons.ui(n.favorite ? 'starFilled' : 'star', 15);
@@ -915,7 +926,7 @@ function renderNoteMetaBar() {
   els.btnNoteTrash.title = isTrashed ? '还原' : '移入回收站';
 
   const summary = state.notes.find((x) => x.id === n.id);
-  syncNoteLockButtonUI(els.btnNoteLock, n, summary, icons);
+  if (!inSpace) syncNoteLockButtonUI(els.btnNoteLock, n, summary, icons);
   const peersMap = n.syncMeta?.peers || {};
   const peerList = Object.values(peersMap);
   const inSpace = isSpaceId(n.notebookId);
@@ -1514,20 +1525,30 @@ function initStaticUI() {
       if (actBtn) {
         e.stopPropagation();
         const act = actBtn.dataset.cardAct;
+        const spaceCtx = {
+          api,
+          state,
+          els,
+          icons,
+          escapeHtml,
+          notify,
+          closePopovers,
+          closeActiveNote,
+          flushPendingSave,
+          refreshNoteList,
+          renderNoteMetaBar,
+          openSyncModal,
+        };
         if (act === 'space') {
-          await openNoteSpacePopover(actBtn, noteId, {
-            api,
-            state,
-            els,
-            icons,
-            escapeHtml,
-            notify,
-            closePopovers,
-            flushPendingSave,
-            refreshNoteList,
-            renderNoteMetaBar,
-            openSyncModal,
-          });
+          await openNoteSpacePopover(actBtn, noteId, spaceCtx);
+          return;
+        }
+        if (act === 'unshare') {
+          await unshareSpaceNote(noteId, spaceCtx);
+          return;
+        }
+        if (act === 'copy-local') {
+          await copySpaceNoteToLocal(noteId, '', spaceCtx);
           return;
         }
         if (act === 'trash') {
@@ -1613,6 +1634,7 @@ function initStaticUI() {
     escapeHtml,
     notify,
     closePopovers,
+    closeActiveNote,
     flushPendingSave,
     refreshNoteList,
     renderNoteMetaBar,
@@ -1855,6 +1877,7 @@ async function bootstrap() {
     notify,
     closePopovers,
     closeModals,
+    closeActiveNote,
     flushPendingSave,
     refreshNoteList,
     renderNavSection,

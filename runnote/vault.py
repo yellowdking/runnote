@@ -770,16 +770,25 @@ class VaultManager:
             self.purge_expired_trash(30)
         want_type = flt.get("type")
         want_notebook = flt.get("notebookId")
+        want_space = str(want_notebook or "").strip().lower().startswith("space_")
         want_tag = flt.get("tag")
         want_favorite = flt.get("favorite")
 
         items = []
         for entry in self._index.values():
-            if bool(entry.get("trashed", False)) != want_trashed:
-                continue
+            entry_nb = str(entry.get("notebookId") or "").strip().lower()
+            entry_is_space = entry_nb.startswith("space_")
+            if want_space:
+                if entry_nb != str(want_notebook).strip().lower() or bool(entry.get("trashed", False)):
+                    continue
+            else:
+                if entry_is_space:
+                    continue
+                if bool(entry.get("trashed", False)) != want_trashed:
+                    continue
+                if want_notebook and entry.get("notebookId") != want_notebook:
+                    continue
             if want_type and entry.get("type") != want_type:
-                continue
-            if want_notebook and entry.get("notebookId") != want_notebook:
                 continue
             if want_tag and want_tag not in (entry.get("tags") or []):
                 continue
@@ -838,6 +847,10 @@ class VaultManager:
         }
         if is_trashed:
             note["trashedAt"] = str(payload.get("trashedAt") or now)
+        if payload.get("spaceOwnerId"):
+            note["spaceOwnerId"] = str(payload["spaceOwnerId"]).strip().lower()
+        if payload.get("spaceSourceNoteId"):
+            note["spaceSourceNoteId"] = str(payload["spaceSourceNoteId"]).strip()
         if payload.get("conflictOf"):
             note["conflictOf"] = str(payload["conflictOf"])
         if (norm_lock := normalize_note_lock(payload.get("noteLock"))) is not None:
@@ -1161,6 +1174,12 @@ class VaultManager:
             )
         if note.get("conflictOf") or (existing_disk and existing_disk.get("conflictOf")):
             clean_note["conflictOf"] = str(note.get("conflictOf") or existing_disk.get("conflictOf"))
+        eff_owner = str(note["spaceOwnerId"] if "spaceOwnerId" in note else (existing_disk or {}).get("spaceOwnerId") or "").strip().lower()
+        if eff_owner:
+            clean_note["spaceOwnerId"] = eff_owner
+        eff_src = str(note["spaceSourceNoteId"] if "spaceSourceNoteId" in note else (existing_disk or {}).get("spaceSourceNoteId") or "").strip()
+        if eff_src:
+            clean_note["spaceSourceNoteId"] = eff_src
         raw_nl = note["noteLock"] if "noteLock" in note else (existing_disk or {}).get("noteLock")
         if (norm_nl := normalize_note_lock(raw_nl)) is not None:
             if str(clean_note.get("notebookId") or "").strip().lower().startswith("space_"):
@@ -1482,7 +1501,10 @@ class VaultManager:
         return self._fts.search(query, scope=scope, sorted_active=self._sorted_active_entries())
 
     def _sorted_active_entries(self) -> list[dict[str, Any]]:
-        active = [e for e in self._index.values() if not e.get("trashed")]
+        active = [
+            e for e in self._index.values()
+            if not e.get("trashed") and not str(e.get("notebookId") or "").strip().lower().startswith("space_")
+        ]
         active.sort(key=lambda e: e.get("updatedAt") or "", reverse=True)
         active.sort(key=self._sort_key)
         return active
