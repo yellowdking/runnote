@@ -18,59 +18,16 @@ export function getDefaultLocalNotebookId(state) {
   return getLocalNotebooks(state)[0]?.id || 'nb-default';
 }
 
-export function renderNavSectionHtml({
-  state,
-  icons,
-  escapeHtml,
-  todoPendingCount,
-  typeLabels,
-  voiceIconSvg,
-}) {
-  const localNbs = getLocalNotebooks(state);
+export function renderSpaceNavChipsHtml({ state, escapeHtml }) {
   const spaces = getSpaces(state);
-  const todoBadge =
-    todoPendingCount > 0
-      ? `<span class="nav-chip-badge">${todoPendingCount > 99 ? '99+' : todoPendingCount}</span>`
-      : '';
-  const isTypeFiltered = state.filterType !== 'all';
-  const typeChipIcon = !isTypeFiltered
-    ? ''
-    : state.filterType === 'voice'
-      ? voiceIconSvg
-      : icons.modeIcon(state.filterType, 12);
-  const typeChipLabel = typeLabels[state.filterType] || '类型';
+  if (!spaces.length) return '';
   const inNav = !state.todoBoardOpen && !state.graphViewOpen;
-  const chip = (cls, attr, body) => `<button class="nav-chip${cls}" ${attr}>${body}</button>`;
-
-  const chips = [
-    chip(inNav && state.filterView === 'all' ? ' active' : '', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
-    chip(inNav && state.filterView === 'favorite' ? ' active' : '', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
-    chip(state.todoBoardOpen ? ' active' : '', 'data-action="open-todos"', `${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}`),
-    chip(state.graphViewOpen ? ' active' : '', 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
-    chip(isTypeFiltered ? ' active' : '', 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
-    ...localNbs.map((nb) =>
-      chip(
-        inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id ? ' active' : '',
-        `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`,
-        `<span>${escapeHtml(nb.name)}</span>`
-      )
-    ),
-    ...(spaces.length
-      ? [
-          '<span class="nav-chip-divider" aria-hidden="true"></span>',
-          ...spaces.map((sp) =>
-            chip(
-              ` is-space${inNav && state.filterView === 'notebook' && state.filterNotebookId === sp.id ? ' active' : ''}`,
-              `data-view="notebook" data-nb="${escapeHtml(sp.id)}"`,
-              `${spaceIconSvg(12)}<span>${escapeHtml(sp.name)}</span>`
-            )
-          ),
-        ]
-      : []),
-    chip(inNav && state.filterView === 'trash' ? ' active' : '', 'data-view="trash"', `${icons.ui('trash', 12)}<span>回收站</span>`),
-    chip('', 'data-action="add-notebook" title="新建笔记本"', icons.ui('plus', 12)),
-  ];
-  return chips.join('');
+  return `<span class="nav-chip-divider" aria-hidden="true"></span>${spaces
+    .map(
+      (sp) =>
+        `<button class="nav-chip is-space${inNav && state.filterView === 'notebook' && state.filterNotebookId === sp.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(sp.id)}">${spaceIconSvg(12)}<span>${escapeHtml(sp.name)}</span></button>`
+    )
+    .join('')}`;
 }
 
 export function renderNoteCardHtml(n, { state, icons, escapeHtml, formatTime, modeMeta, voiceIconSvg }) {

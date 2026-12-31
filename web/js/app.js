@@ -45,6 +45,7 @@ import {
   bindSyncAppContext,
   checkSyncInboxQuietly,
   copyToClipboard,
+  getLocalNotebooks,
   hideShareDock,
   initSidebarDragAndShare,
   isSpaceId,
@@ -53,9 +54,9 @@ import {
   openSyncModal,
   refreshPairedDevicesCache,
   renderHistoryDrawer,
-  renderNavSectionHtml,
   renderNoteCardHtml,
   renderRelayDeployGuideHtml,
+  renderSpaceNavChipsHtml,
   startInboxMonitor,
   syncNoteSpaceMetaBar,
   toggleHistoryDrawer,
@@ -350,17 +351,26 @@ async function refreshNoteList() {
 }
 
 function renderNavSection() {
-  els.navSection.innerHTML = renderNavSectionHtml({
-    state,
-    icons,
-    escapeHtml,
-    todoPendingCount: state.todoPendingCount,
-    typeLabels: TYPE_FILTER_LABELS,
-    voiceIconSvg: VOICE_ICON_SVG,
-  });
-  if (state.activeNote) {
-    syncNoteSpaceMetaBar(els, state, icons, escapeHtml);
-  }
+  const localNbs = getLocalNotebooks(state);
+  const todoBadge = state.todoPendingCount > 0 ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>` : '';
+  const isTypeFiltered = state.filterType !== 'all';
+  const typeChipIcon = !isTypeFiltered ? '' : state.filterType === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(state.filterType, 12);
+  const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
+  const inNav = !state.todoBoardOpen && !state.graphViewOpen;
+  const chip = (act, attr, body) => `<button class="nav-chip${act ? ' active' : ''}" ${attr}>${body}</button>`;
+  const chips = [
+    chip(inNav && state.filterView === 'all', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
+    chip(inNav && state.filterView === 'favorite', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
+    chip(state.todoBoardOpen, 'data-action="open-todos"', `${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}`),
+    chip(state.graphViewOpen, 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
+    chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
+    ...localNbs.map((nb) => chip(inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id, `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`, `<span>${escapeHtml(nb.name)}</span>`)),
+    renderSpaceNavChipsHtml({ state, escapeHtml }),
+    chip(inNav && state.filterView === 'trash', 'data-view="trash"', `${icons.ui('trash', 12)}<span>回收站</span>`),
+    chip(false, 'data-action="add-notebook" title="新建笔记本"', icons.ui('plus', 12)),
+  ];
+  els.navSection.innerHTML = chips.join('');
+  if (state.activeNote) syncNoteSpaceMetaBar(els, state, icons, escapeHtml);
 }
 
 function renderNoteList() {
