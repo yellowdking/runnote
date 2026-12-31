@@ -1208,6 +1208,7 @@ export const api = {
     callPy('web_share_create', noteId, ttlSec, burnAfterRead),
   web_share_list: (noteId = '') => callPy('web_share_list', noteId),
   web_share_revoke: (shareId) => callPy('web_share_revoke', shareId),
+  web_share_revoke_all: (noteId = '') => callPy('web_share_revoke_all', noteId),
 };
 
 export function exportDiagnostics() {

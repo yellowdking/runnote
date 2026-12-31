@@ -7,7 +7,7 @@ import {
   renderOcrSettingGroupHtml,
 } from './ocr_settings.js';
 import { VOICE_ICON_SVG } from './editors/voice-editor.js';
-import { openWebShareModal } from './sync_web_share.js';
+import { openAllWebSharesModal, openWebShareModal } from './sync_web_share.js';
 
 export const TRAY_HIDE_ICON_SVG =
   '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 15.5h8"/></svg>';
@@ -616,6 +616,7 @@ export function openSettingsModal(focusPassword = false) {
           <div id="set-sync-relay-box" class="set-relay-box"></div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button id="btn-set-sync" class="btn btn-soft btn-sm" type="button">多端同步</button>
+            <button id="btn-set-web-shares" class="btn btn-soft btn-sm" type="button">分享链接</button>
             <button id="btn-export-bak" class="btn btn-soft btn-sm" type="button">导出备份</button>
             <button id="btn-restore-bak" class="btn btn-soft btn-sm" type="button">恢复备份</button>
             <button id="btn-open-datadir" class="btn btn-soft btn-sm" type="button">打开数据目录</button>
@@ -662,6 +663,7 @@ export function openSettingsModal(focusPassword = false) {
     saveTrayCfg();
   });
   $('btn-set-sync').addEventListener('click', () => openSyncModal());
+  $('btn-set-web-shares').addEventListener('click', () => openAllWebSharesModal());
   bindEyeToggles(backdrop);
 
   bindSettingsSyncRelayControls({

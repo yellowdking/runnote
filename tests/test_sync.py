@@ -2160,6 +2160,11 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
 
         def fake_urlopen(req, timeout=25):
             method = req.get_method()
+            if method == "POST" and req.full_url.endswith("/api/v1/shares/status"):
+                req_ids = json.loads(req.data.decode("utf-8"))["ids"]
+                alive_set = captured.get("alive_ids")
+                active = [x for x in req_ids if alive_set is None or x in alive_set]
+                return _FakeResp(json.dumps({"ok": True, "active": active}).encode("utf-8"))
             if method == "POST":
                 captured["wire"] = req.data
                 captured["headers"] = dict(req.header_items())
@@ -2200,10 +2205,19 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
             self.assertNotIn(b"shr_test_1234", store_raw)
             self.assertNotIn(b"deltok_abc123", store_raw)
 
+            # While still alive on server, list_web_shares keeps it
+            captured["alive_ids"] = {"shr_test_1234"}
             listed = list_web_shares(self.vault, n_open["id"])
             self.assertEqual(len(listed["shares"]), 1)
             self.assertEqual(listed["shares"][0]["id"], "shr_test_1234")
 
+            # Once burned on server, list_web_shares auto-prunes it immediately!
+            captured["alive_ids"] = set()
+            self.assertEqual(list_web_shares(self.vault, n_open["id"])["shares"], [])
+
+            # Re-create and test explicit revoke
+            captured["alive_ids"] = {"shr_test_1234"}
+            create_web_share(self.vault, n_open["id"], ttl_sec=3600, burn_after_read=False)
             revoked = revoke_web_share(self.vault, "shr_test_1234")
             self.assertTrue(revoked["ok"])
             self.assertEqual(captured["delete_token"], "deltok_abc123")

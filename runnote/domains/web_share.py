@@ -252,10 +252,56 @@ def create_web_share(
     return {"ok": True, "share": {k: v for k, v in record.items() if k != "deleteToken"}}
 
 
-def list_web_shares(vault: Any, note_id: str | None = None) -> dict[str, Any]:
+def _fetch_remote_active_ids(
+    share_ids: list[str],
+    *,
+    base_url: str | None = None,
+    upload_token: str | None = None,
+) -> set[str] | None:
+    if not share_ids:
+        return set()
+    svc_base, svc_tok = _unseal_share_service()
+    eff_base = (base_url or svc_base).rstrip("/")
+    eff_tok = upload_token if upload_token is not None else svc_tok
+    body = json.dumps({"ids": share_ids[:200]}, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        f"{eff_base}/api/v1/shares/status",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {eff_tok}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("ok") and isinstance(data.get("active"), list):
+            return {str(x).strip() for x in data["active"] if str(x).strip()}
+    except Exception:
+        return None
+    return None
+
+
+def list_web_shares(
+    vault: Any,
+    note_id: str | None = None,
+    *,
+    sync_remote: bool = True,
+    base_url: str | None = None,
+    upload_token: str | None = None,
+) -> dict[str, Any]:
     now = int(time.time())
     raw = _load_records(vault)
     alive = [r for r in raw if int(r.get("expiresAt") or 0) > now]
+    if sync_remote and alive:
+        remote_active = _fetch_remote_active_ids(
+            [str(r.get("id") or "") for r in alive],
+            base_url=base_url,
+            upload_token=upload_token,
+        )
+        if remote_active is not None:
+            alive = [r for r in alive if str(r.get("id") or "") in remote_active]
     if len(alive) != len(raw):
         _save_records(vault, alive)
     nid = str(note_id or "").strip()
@@ -294,3 +340,16 @@ def revoke_web_share(vault: Any, share_id: str, *, base_url: str | None = None) 
     remaining = [r for r in records if str(r.get("id") or "") != sid]
     _save_records(vault, remaining)
     return {"ok": True}
+
+
+def revoke_all_web_shares(vault: Any, note_id: str | None = None, *, base_url: str | None = None) -> dict[str, Any]:
+    nid = str(note_id or "").strip()
+    records = _load_records(vault)
+    targets = [r for r in records if (not nid or str(r.get("noteId") or "") == nid)]
+    revoked = 0
+    for rec in targets:
+        sid = str(rec.get("id") or "")
+        if sid:
+            revoke_web_share(vault, sid, base_url=base_url)
+            revoked += 1
+    return {"ok": True, "revoked": revoked}

@@ -31,11 +31,29 @@ export function bindWebShareContext(ctx) {
 
 function fmtExpireHint(expSec, burn) {
   const diff = Math.max(0, Number(expSec || 0) - Math.floor(Date.now() / 1000));
-  let timeTxt = '即将过期';
+  let timeTxt = '即将失效';
   if (diff >= 86400) timeTxt = `${Math.ceil(diff / 86400)} 天后失效`;
   else if (diff >= 3600) timeTxt = `${Math.ceil(diff / 3600)} 小时后失效`;
   else if (diff > 0) timeTxt = `${Math.max(1, Math.ceil(diff / 60))} 分钟后失效`;
   return burn ? `${timeTxt} · 阅后即焚` : timeTxt;
+}
+
+function renderShareCardHtml(s, showTitle) {
+  const head = showTitle
+    ? `<div class="sync-item-title">${escapeHtml(s.title || '无标题')}</div>`
+    : `<div class="sync-item-title" style="font-size:12px;font-family:var(--font-mono,monospace);">${escapeHtml(s.url)}</div>`;
+  return `
+    <div class="sync-item-card">
+      <div class="sync-item-info" style="min-width:0;flex:1;">
+        ${head}
+        <div class="sync-item-meta">${escapeHtml(fmtExpireHint(s.expiresAt, s.burnAfterRead))}</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn btn-soft btn-sm" data-ws-copy="${escapeHtml(s.url)}" type="button">复制</button>
+        <button class="btn btn-danger btn-sm" data-ws-revoke="${escapeHtml(s.id)}" type="button">撤销</button>
+      </div>
+    </div>
+  `;
 }
 
 export async function openWebShareModal(noteId, noteTitle) {
@@ -51,11 +69,12 @@ export async function openWebShareModal(noteId, noteTitle) {
   let busy = false;
   let latestShare = null;
   let shares = [];
+  let historyOpen = false;
 
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
   backdrop.innerHTML = `
-    <div class="modal-card" style="max-width:460px;">
+    <div class="modal-card" style="max-width:450px;">
       <div class="modal-header">
         <div style="display:flex;align-items:center;gap:8px;">
           ${icons.ui('link', 17)}
@@ -99,26 +118,18 @@ export async function openWebShareModal(noteId, noteTitle) {
          </div>`
       : '';
 
-    const listHtml = shares.length
+    const historyHtml = shares.length
       ? `<div style="display:flex;flex-direction:column;gap:8px;">
-           <div style="font-size:12px;color:var(--text-muted);">已生成的链接</div>
-           <div class="sync-list">
-             ${shares
-               .map(
-                 (s) =>
-                   `<div class="sync-item-card">
-                      <div class="sync-item-info" style="min-width:0;flex:1;">
-                        <div class="sync-item-title" style="font-size:12px;font-family:var(--font-mono,monospace);">${escapeHtml(s.url)}</div>
-                        <div class="sync-item-meta">${escapeHtml(fmtExpireHint(s.expiresAt, s.burnAfterRead))}</div>
-                      </div>
-                      <div style="display:flex;gap:6px;">
-                        <button class="btn btn-soft btn-sm" data-ws-copy="${escapeHtml(s.url)}" type="button">复制</button>
-                        <button class="btn btn-danger btn-sm" data-ws-revoke="${escapeHtml(s.id)}" type="button">撤销</button>
-                      </div>
-                    </div>`
-               )
-               .join('')}
-           </div>
+           <button id="ws-toggle-history" class="btn btn-ghost btn-sm" type="button" style="justify-content:flex-start;padding:4px 6px;color:var(--text-secondary);">
+             <span>${historyOpen ? '▾' : '▸'} 已生成 ${shares.length} 条链接</span>
+           </button>
+           ${
+             historyOpen
+               ? `<div class="sync-list" style="max-height:190px;overflow-y:auto;padding-right:2px;">
+                    ${shares.map((s) => renderShareCardHtml(s, false)).join('')}
+                  </div>`
+               : ''
+           }
          </div>`
       : '';
 
@@ -140,7 +151,7 @@ export async function openWebShareModal(noteId, noteTitle) {
         </div>
       </div>
       ${latestHtml}
-      ${listHtml}
+      ${historyHtml}
     `;
 
     bodyEl.querySelectorAll('[data-ws-ttl]').forEach((btn) => {
@@ -152,6 +163,11 @@ export async function openWebShareModal(noteId, noteTitle) {
 
     $('ws-burn')?.addEventListener('change', (e) => {
       burnAfterRead = Boolean(e.target.checked);
+    });
+
+    $('ws-toggle-history')?.addEventListener('click', () => {
+      historyOpen = !historyOpen;
+      renderBody();
     });
 
     $('ws-create')?.addEventListener('click', async () => {
@@ -205,4 +221,112 @@ export async function openWebShareModal(noteId, noteTitle) {
   renderBody();
   await refreshShares();
   renderBody();
+}
+
+export async function openAllWebSharesModal() {
+  closePopovers();
+  closeModals();
+
+  let loading = true;
+  let busy = false;
+  let shares = [];
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal-card" style="max-width:480px;">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${icons.ui('link', 17)}
+          <h2 class="modal-title">分享链接</h2>
+        </div>
+        <button class="icon-btn" id="ws-all-close">${icons.ui('close', 16)}</button>
+      </div>
+      <div class="modal-body" id="ws-all-body" style="gap:10px;"></div>
+    </div>
+  `;
+  els.modalRoot.appendChild(backdrop);
+
+  $('ws-all-close').addEventListener('click', closeModals);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeModals();
+  });
+
+  const bodyEl = $('ws-all-body');
+
+  const refreshAll = async () => {
+    loading = true;
+    renderBody();
+    const res = await api.web_share_list('');
+    if (!backdrop.isConnected) return;
+    loading = false;
+    shares = res?.ok && Array.isArray(res.shares) ? res.shares : [];
+    renderBody();
+  };
+
+  const renderBody = () => {
+    if (!backdrop.isConnected) return;
+    if (loading) {
+      bodyEl.innerHTML = `<div style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">正在检查…</div>`;
+      return;
+    }
+    if (!shares.length) {
+      bodyEl.innerHTML = `<div style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">暂无有效链接</div>`;
+      return;
+    }
+    const barHtml =
+      shares.length >= 2
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;">
+             <span style="font-size:12px;color:var(--text-muted);">共 ${shares.length} 条有效链接</span>
+             <button id="ws-all-revoke" class="btn btn-danger btn-sm" type="button" ${busy ? 'disabled' : ''}>全部撤销</button>
+           </div>`
+        : '';
+
+    bodyEl.innerHTML = `
+      ${barHtml}
+      <div class="sync-list" style="max-height:360px;overflow-y:auto;padding-right:2px;">
+        ${shares.map((s) => renderShareCardHtml(s, true)).join('')}
+      </div>
+    `;
+
+    $('ws-all-revoke')?.addEventListener('click', async () => {
+      if (busy) return;
+      busy = true;
+      renderBody();
+      const res = await api.web_share_revoke_all('');
+      busy = false;
+      if (!backdrop.isConnected) return;
+      if (res?.ok) {
+        shares = [];
+        notify('已全部撤销', 'info');
+      } else {
+        notify(res?.error || '撤销失败', 'error');
+      }
+      renderBody();
+    });
+
+    bodyEl.querySelectorAll('[data-ws-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => copyToClipboardFn(btn.dataset.wsCopy || '', '已复制链接'));
+    });
+
+    bodyEl.querySelectorAll('[data-ws-revoke]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const sid = btn.dataset.wsRevoke || '';
+        if (!sid || busy) return;
+        btn.disabled = true;
+        const res = await api.web_share_revoke(sid);
+        if (!backdrop.isConnected) return;
+        if (res?.ok) {
+          shares = shares.filter((s) => s.id !== sid);
+          notify('已撤销', 'info');
+          renderBody();
+        } else {
+          btn.disabled = false;
+          notify(res?.error || '撤销失败', 'error');
+        }
+      });
+    });
+  };
+
+  await refreshAll();
 }

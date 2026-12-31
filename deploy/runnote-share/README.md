@@ -58,6 +58,7 @@ systemctl status runnote-share.service
 |---|---|
 | `GET /healthz` | 健康检查，返回 `{"ok":true}` |
 | `POST /api/v1/shares` | 上传密文（需 `Authorization: Bearer <SHARE_UPLOAD_TOKEN>`，请求头支持 `X-Share-TTL`、`X-Share-Max-Views`） |
+| `POST /api/v1/shares/status` | 批量查询分享存活状态（需 `Authorization: Bearer <SHARE_UPLOAD_TOKEN>`，不消耗查看次数） |
 | `GET /api/v1/shares/<id>` | 拉取密文二进制（若启用阅后即焚则在返回前删除磁盘文件） |
 | `DELETE /api/v1/shares/<id>` | 立即撤销分享（需 `X-Delete-Token`） |
 | `GET /s/<id>` | 返回自包含静态只读阅读页，前端通过 Web Crypto API 本地解密渲染 |

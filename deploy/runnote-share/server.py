@@ -216,6 +216,9 @@ class ShareHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/shares":
             self._handle_create_share()
             return
+        if path == "/api/v1/shares/status":
+            self._handle_status_batch()
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "NOT_FOUND"})
 
     def do_DELETE(self) -> None:
@@ -314,6 +317,54 @@ class ShareHandler(BaseHTTPRequestHandler):
                 "url": f"{PUBLIC_BASE}/s/{sid}",
             },
         )
+
+    def _handle_status_batch(self) -> None:
+        if not UPLOAD_TOKEN:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "SERVER_UNCONFIGURED"})
+            return
+        auth = (self.headers.get("Authorization") or "").strip()
+        if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:].strip(), UPLOAD_TOKEN):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "UNAUTHORIZED"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "INVALID_LENGTH"})
+            return
+        if length <= 0 or length > 65536:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "INVALID_LENGTH"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "INVALID_JSON"})
+            return
+        raw_ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(raw_ids, list):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "INVALID_IDS"})
+            return
+
+        now = int(time.time())
+        active: list[str] = []
+        seen: set[str] = set()
+        with STORE_LOCK:
+            for item in raw_ids[:200]:
+                sid = str(item or "").strip()
+                if not sid or sid in seen or not SHARE_ID_RE.match(sid):
+                    continue
+                seen.add(sid)
+                mp, bp = _meta_path(sid), _bin_path(sid)
+                if not mp.is_file() or not bp.is_file():
+                    continue
+                try:
+                    meta = json.loads(mp.read_text(encoding="utf-8"))
+                    if int(meta.get("expiresAt") or 0) <= now:
+                        _delete_share_files(sid)
+                        continue
+                    active.append(sid)
+                except Exception:
+                    _delete_share_files(sid)
+        self._send_json(HTTPStatus.OK, {"ok": True, "active": active})
 
     def _handle_get_share(self, sid: str) -> None:
         now = int(time.time())

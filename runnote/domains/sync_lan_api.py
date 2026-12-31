@@ -297,6 +297,11 @@ class SyncLanApiMixin:
 
         return self._safe_call(lambda: revoke_web_share(self._vault, share_id or ""))
 
+    def web_share_revoke_all(self, note_id: str = "") -> dict[str, Any]:
+        from .web_share import revoke_all_web_shares
+
+        return self._safe_call(lambda: revoke_all_web_shares(self._vault, note_id or None))
+
     # ---- Backup, Data Dir & Diagnostics Export ----
 
     def export_backup(self) -> dict[str, Any]:
