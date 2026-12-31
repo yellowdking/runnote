@@ -32,6 +32,20 @@ from .crypto import (
     encrypt_json,
     replace_with_win_retry,
 )
+KIND_HISTORY = 5
+KIND_SYNC_STATE = 6
+
+DEFAULT_OCR_PORT = 0
+SORT_STEP = 1000.0
+SORT_REBALANCE_EPS = 1e-4
+
+VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology", "voice"}
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"\s+")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
+_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96}|video://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
+
 from .domains.markdown_codec import (
     _html_table_to_md,
     _inline_html_to_md,
@@ -61,20 +75,7 @@ from .domains.sync_merge import (
 from .sync_room_bridge import sanitize_text_note_embeds_and_body
 from .templates import DEFAULT_NOTEBOOKS
 
-KIND_HISTORY = 5
-KIND_SYNC_STATE = 6
-
-DEFAULT_OCR_PORT = 0
-SORT_STEP = 1000.0
-SORT_REBALANCE_EPS = 1e-4
-
-VALID_NOTE_TYPES = {"text", "sketch", "mindmap", "topology", "voice"}
 note_type_registry.bind_valid_types_set(VALID_NOTE_TYPES)
-TAG_RE = re.compile(r"<[^>]+>")
-WS_RE = re.compile(r"\s+")
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
-ASSET_HEX_RE = re.compile(r"[a-f0-9]{64}")
-_MD_INLINE_ASSET_RE = re.compile(r"!\[[^\]]*\]\((?:asset://[a-f0-9]{64}|voice://[A-Za-z0-9_-]{1,96}|doc://[A-Za-z0-9_-]{1,96}|video://[A-Za-z0-9_-]{1,96})\)", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:

@@ -1495,7 +1495,7 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
                 meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
                 cat_blob = None
                 for i, tok in enumerate(cmd):
-                    if tok == "--file" and i + 1 < len(cmd) and cmd[i + 1].endswith(":catalog"):
+                    if tok == "--file" and i + 1 < len(cmd) and (cmd[i + 1].endswith(":catalog") or cmd[i + 1].endswith(":batch")):
                         cat_blob = json.loads(Path(cmd[i + 1].rsplit(":", 1)[0]).read_text(encoding="utf-8"))
                 sent_frames.append((list(cmd), meta_obj, cat_blob))
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "1" * 32, "item_id": "itm_resp", "total_bytes": 128}}) + "\n", stderr="")
@@ -1534,14 +1534,14 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
         self.assertNotIn(n_secret["id"], resp_ids)
         self.assertNotIn(n_trash["id"], resp_ids)
 
-        # Verify note_req sent ONLY n_open (with pullReqId) and skipped n_secret!
-        note_sends = [m for _, m, _ in sent_frames if m.get("pullReqId") == "req_note_1"]
-        self.assertEqual(len(note_sends), 1)
-        self.assertEqual(note_sends[0]["noteId"], n_open["id"])
-        done_frames = [m for _, m, _ in sent_frames if m.get("op") == "pull_done"]
-        self.assertEqual(len(done_frames), 1)
-        self.assertEqual(done_frames[0]["sentCount"], 1)
-        self.assertEqual(done_frames[0]["skippedCount"], 1)
+        # Verify note_req sent ONLY n_open in a single `note_batch` frame (isFinal=True) and skipped n_secret!
+        batch_frames = [(m, b) for _, m, b in sent_frames if m.get("op") == "note_batch" and m.get("reqId") == "req_note_1"]
+        self.assertEqual(len(batch_frames), 1)
+        self.assertTrue(batch_frames[0][0]["isFinal"])
+        self.assertEqual(batch_frames[0][0]["sentCount"], 1)
+        self.assertEqual(batch_frames[0][0]["skippedCount"], 1)
+        batch_note_ids = [it["note"]["id"] for it in batch_frames[0][1]["items"]]
+        self.assertEqual(batch_note_ids, [n_open["id"]])
 
         # Full shutdown clears bg key immediately
         api.shutdown()
@@ -1988,6 +1988,127 @@ class TestPeerPullMutualUnpairAndLockedSync(unittest.TestCase):
         finally:
             engine_b.close()
             vault_b.force_clear_memory()
+
+    def test_note_batch_deduplicates_assets_burns_stale_pull_and_retries_transient_send(self) -> None:
+        """Verifies P1 fixes: multi-note single-parcel batch with deduped asset, zero inbox leak for stale pullReqId, and transient retry."""
+        from runnote.domains.peer_pull import _send_pull_frame, process_inbox_entries_on_engine
+
+        self._seed_paired("b" * 32, "润记 Android")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(64))
+        aid, _ = self.vault.save_asset_bytes(png_bytes, mime="image/png")
+        ids: list[str] = []
+        for idx in range(3):
+            n, _ = self.vault.create_note({
+                "type": "text",
+                "title": f"批量共享图笔记 {idx + 1}",
+                "content": {"html": f'<p>第{idx + 1}篇</p><img data-asset-id="{aid}" />', "embeds": []},
+            })
+            ids.append(n["id"])
+
+        sent_sends: list[tuple[dict, list[str], dict | None]] = []
+
+        def fake_batch_cli(cmd, **kwargs):
+            if "recv" in cmd and "--item" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": []}}) + "\n", stderr="")
+            if "send" in cmd:
+                meta = json.loads(Path(cmd[cmd.index("--inline-json") + 1]).read_text(encoding="utf-8"))
+                file_specs: list[str] = []
+                batch_doc = None
+                for i, tok in enumerate(cmd):
+                    if tok == "--file" and i + 1 < len(cmd):
+                        file_specs.append(cmd[i + 1])
+                        if cmd[i + 1].endswith(":batch"):
+                            batch_doc = json.loads(Path(cmd[i + 1].rsplit(":", 1)[0]).read_text(encoding="utf-8"))
+                sent_sends.append((meta, file_specs, batch_doc))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool", "msg_id": "3" * 32, "item_id": "itm_b1", "total_bytes": 512}}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_batch_cli):
+            process_inbox_entries_on_engine(
+                self.engine,
+                [{
+                    "item_id": "itm_req_3notes",
+                    "manifest": {
+                        "schema": "runnote.pull.v1",
+                        "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                        "inline_payload": {"op": "note_req", "reqId": "req_3notes", "noteIds": ids, "requestedAt": int(time.time())},
+                    },
+                }],
+                allow_bg=False,
+            )
+
+        # All 3 notes MUST arrive in ONE `note_batch` parcel with ONLY ONE deduplicated asset file!
+        self.assertEqual(len(sent_sends), 1)
+        meta, fspecs, bdoc = sent_sends[0]
+        self.assertEqual(meta["op"], "note_batch")
+        self.assertTrue(meta["isFinal"])
+        self.assertEqual(meta["noteCount"], 3)
+        self.assertEqual(meta["sentCount"], 3)
+        self.assertEqual(len([s for s in fspecs if s.endswith(":asset")]), 1)
+        self.assertEqual(len(bdoc["items"]), 3)
+
+        # Stale/timed-out pullReqId parcel & stale note_batch MUST be burned silently and NEVER enter user inbox!
+        burned_iids: list[str] = []
+
+        def fake_burn_cli(cmd, **kwargs):
+            if "recv" in cmd and "--item" in cmd:
+                burned_iids.append(cmd[cmd.index("--item") + 1])
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"manifest": {}, "files": []}}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": []}) + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_burn_cli):
+            user_items, _ = process_inbox_entries_on_engine(
+                self.engine,
+                [
+                    {
+                        "item_id": "itm_stale_legacy_pull",
+                        "manifest": {
+                            "schema": SYNCTOOL_SCHEMA,
+                            "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                            "inline_payload": {"title": "迟到的拉取笔记", "pullReqId": "expired_req_999"},
+                        },
+                    },
+                    {
+                        "item_id": "itm_stale_batch_pull",
+                        "manifest": {
+                            "schema": "runnote.pull.v1",
+                            "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                            "inline_payload": {"op": "note_batch", "reqId": "expired_req_999", "isFinal": True},
+                        },
+                    },
+                    {
+                        "item_id": "itm_real_user_send",
+                        "manifest": {
+                            "schema": SYNCTOOL_SCHEMA,
+                            "sender": {"device_id": "b" * 32, "label": "润记 Android"},
+                            "inline_payload": {"title": "手动发送的笔记", "noteType": "text"},
+                        },
+                    },
+                ],
+                allow_bg=False,
+            )
+        self.assertEqual([u["itemId"] for u in user_items], ["itm_real_user_send"])
+        self.assertIn("itm_stale_legacy_pull", burned_iids)
+        self.assertIn("itm_stale_batch_pull", burned_iids)
+
+        # Transient ERR_RELAY_UNREACHABLE on 1st send retries once transparently and succeeds!
+        attempts = [0]
+
+        def fake_flaky_send(cmd, **kwargs):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 1,
+                    stdout=json.dumps({"type": "error", "error": {"code": "ERR_RELAY_UNREACHABLE", "message": "eof"}}) + "\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"type": "result", "data": {"mode": "spool"}}) + "\n", stderr="")
+
+        with mock.patch("runnote.sync_engine.subprocess.run", side_effect=fake_flaky_send), mock.patch("runnote.domains.peer_pull.time.sleep"):
+            ok, err = _send_pull_frame(self.engine, "b" * 32, {"op": "catalog_req", "reqId": "req_retry_1"})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(attempts[0], 2)
 
 
 if __name__ == "__main__":

@@ -230,7 +230,7 @@ def apply_incoming_sync_note_in_vault(
         inc["content"] = content
 
     inc_norm_hash = compute_note_content_hash(inc)
-    inc_hash = str(meta.get("contentHash") or "") or inc_norm_hash
+    inc_hash = str(meta.get("localContentHash") or meta.get("contentHash") or "") or inc_norm_hash
     inc_base = str(meta.get("baseHash") or "")
     inc_rev = max(1, int(meta.get("rev") or (inc.get("syncMeta") or {}).get("rev") or 1))
     inc_ocr_text = str(meta.get("ocrText") or inc.get("ocrText") or "").strip()
