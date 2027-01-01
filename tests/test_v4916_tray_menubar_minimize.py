@@ -1,9 +1,8 @@
-"""Regression suite for RunNote Desktop v5.0.4:
+"""Regression suite for RunNote Desktop v5.0.5:
 - `minimizeToTray` defaults to `True` with one-time upgrade migration (`trayDefaultMigrated`), while explicit `False` persists.
-- `RunNoteApi.minimize_to_tray()` invokes registered hide callback and falls back to `window.minimize()`.
 - `RunNoteTray` supports `on_hide`, `MENU_HIDE`, `WM_APP_ENSURE_ICON`, `ensure_visible()`, and Windows single-instance wakeup.
 - `call_on_winforms_ui(..., always_defer=True)` queues `BeginInvoke` even when `InvokeRequired` is `False`, and `_bring_window_to_front` preserves `Maximized` (`2`) while restoring `Minimized` (`1`) -> `0`.
-- Minimalist topbar `#btn-hide-tray` button, pure LF line endings, file size/line caps, and untouched iOS-vendored files.
+- Redundant topbar `#btn-hide-tray` removed (native close button handles close-to-tray), pure LF line endings, file size/line caps, and untouched iOS-vendored files.
 """
 
 from __future__ import annotations
@@ -60,7 +59,7 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
             init_res = vm.init_vault("password", "TrayPass4916")
             self.assertTrue(init_res["config"]["minimizeToTray"])
 
-            # Simulate legacy pre-v5.0.4 config.enc with minimizeToTray=False and no migration marker
+            # Simulate legacy pre-v5.0.5 config.enc with minimizeToTray=False and no migration marker
             dek = vm._require_unlocked()
             legacy_cfg = {
                 "theme": "light",
@@ -83,36 +82,6 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
             unl2 = vm.unlock("TrayPass4916")
             self.assertFalse(unl2["config"]["minimizeToTray"])
             self.assertTrue(unl2["config"].get("trayDefaultMigrated"))
-
-    def test_02_api_minimize_to_tray_callback_and_window_fallback(self) -> None:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            vm = VaultManager(Path(td) / "RunNoteConfig", kdf_params=FAST_KDF)
-            vm.init_vault("local", "")
-
-            calls: list[str] = []
-            api = RunNoteApi(vm)
-            try:
-                fake_win = SimpleNamespace(minimize=lambda: calls.append("win_minimize"))
-                api.attach_window(fake_win)
-
-                # Without tray callback: falls back to window.minimize()
-                r_fb = api.minimize_to_tray()
-                self.assertEqual(r_fb, {"ok": True, "hidden": False, "minimized": True})
-                self.assertEqual(calls, ["win_minimize"])
-
-                # With tray hide callback returning True: hides to tray without calling window.minimize()
-                api.set_hide_to_tray_callback(lambda: (calls.append("tray_hide") or True))
-                r_ok = api.minimize_to_tray()
-                self.assertEqual(r_ok, {"ok": True, "hidden": True})
-                self.assertEqual(calls, ["win_minimize", "tray_hide"])
-
-                # When tray hide callback returns False: gracefully falls back to window.minimize()
-                api.set_hide_to_tray_callback(lambda: False)
-                r_fb2 = api.minimize_to_tray()
-                self.assertEqual(r_fb2, {"ok": True, "hidden": False, "minimized": True})
-                self.assertEqual(calls, ["win_minimize", "tray_hide", "win_minimize"])
-            finally:
-                api.shutdown()
 
     def test_03_tray_on_hide_ensure_visible_and_single_instance_wakeup(self) -> None:
         self.assertEqual(MENU_HIDE, 1005)
@@ -196,27 +165,27 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
                 self.assertEqual(min_form.WindowState, 0)
 
     def test_05_frontend_topbar_caps_lf_and_version_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.4")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.4")
-        self.assertEqual(build_portable.read_app_version(), "5.0.4")
+        self.assertEqual(runnote.__version__, "5.0.5")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.5")
+        self.assertEqual(build_portable.read_app_version(), "5.0.5")
 
         html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="btn-hide-tray"', html)
+        self.assertNotIn('id="btn-hide-tray"', html)
 
         bridge_js = (REPO_ROOT / "web" / "js" / "bridge.js").read_text(encoding="utf-8")
-        self.assertIn("minimize_to_tray:", bridge_js)
+        self.assertNotIn("minimize_to_tray:", bridge_js)
         self.assertIn("minimizeToTray: true", bridge_js)
 
         modals_js = (REPO_ROOT / "web" / "js" / "modals.js").read_text(encoding="utf-8")
-        self.assertIn("export const TRAY_HIDE_ICON_SVG", modals_js)
+        self.assertNotIn("TRAY_HIDE_ICON_SVG", modals_js)
         self.assertIn("关闭时最小化到菜单栏", modals_js)
         self.assertIn("关闭时最小化到托盘", modals_js)
 
         app_js_raw = (REPO_ROOT / "web" / "js" / "app.js").read_bytes()
         self.assertLess(len(app_js_raw), 66_500)
         app_js = app_js_raw.decode("utf-8")
-        self.assertIn("btnHideTray", app_js)
-        self.assertIn("api.minimize_to_tray()", app_js)
+        self.assertNotIn("btnHideTray", app_js)
+        self.assertNotIn("api.minimize_to_tray()", app_js)
 
         for js_file in (REPO_ROOT / "web" / "js").glob("*.js"):
             self.assertLess(js_file.stat().st_size, 66_500, f"{js_file.name} exceeds 66,500B cap")

@@ -27,7 +27,6 @@ class NotesApiMixin:
     _lock: threading.RLock
     _window: Any
     _on_tray_settings: Any
-    _on_hide_to_tray: Any
     _window_size_restored: bool
     _sync_engine: Any
     _pdf_sessions: Any
@@ -438,23 +437,6 @@ class NotesApiMixin:
             }
 
         return self._safe_call(_run)
-
-    def minimize_to_tray(self) -> dict[str, Any]:
-        cb = getattr(self, "_on_hide_to_tray", None)
-        if callable(cb):
-            try:
-                if bool(cb()):
-                    return {"ok": True, "hidden": True}
-            except Exception:
-                pass
-        win = self._window
-        if win is not None and hasattr(win, "minimize"):
-            try:
-                win.minimize()
-                return {"ok": True, "hidden": False, "minimized": True}
-            except Exception:
-                pass
-        return {"ok": False, "hidden": False}
 
     def export_file(
         self,

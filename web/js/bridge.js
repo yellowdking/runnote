@@ -580,8 +580,6 @@ function browserFallback(method, ...args) {
       _fb.config.minimizeToTray = Boolean(args[0]);
       _fb.config.quickCaptureHotkey = args[1] || 'Ctrl+Alt+N';
       return { ok: true, minimizeToTray: _fb.config.minimizeToTray, quickCaptureHotkey: _fb.config.quickCaptureHotkey };
-    case 'minimize_to_tray':
-      return { ok: true, hidden: true };
     case 'touch_activity':
       return { ok: true };
     case 'ocr_get_config': {
@@ -971,7 +969,6 @@ export const api = {
   quick_capture_hide: (reset = false) => callPy('quick_capture_hide', reset),
   update_tray_settings: (minimizeToTray, hotkey = 'Ctrl+Alt+N') =>
     callPy('update_tray_settings', minimizeToTray, hotkey),
-  minimize_to_tray: () => callPy('minimize_to_tray'),
   touch_activity: () => callPy('touch_activity'),
 
   /* ---------- v1.2 排序、导入与指定笔记双向同步 ---------- */

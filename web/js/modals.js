@@ -9,9 +9,6 @@ import {
 import { VOICE_ICON_SVG } from './editors/voice-editor.js';
 import { openAllWebSharesModal, openWebShareModal } from './sync_web_share.js';
 
-export const TRAY_HIDE_ICON_SVG =
-  '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M8 15.5h8"/></svg>';
-
 let $ = (id) => document.getElementById(id);
 let state = null;
 let els = null;

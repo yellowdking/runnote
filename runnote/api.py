@@ -77,14 +77,12 @@ class RunNoteApi(
         vault: VaultManager,
         *,
         on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
-        on_hide_to_tray: Callable[[], bool] | None = None,
         clipboard_provider_override: Callable[[], dict[str, Any]] | None = None,
     ):
         self._vault = vault
         self._lock = threading.RLock()
         self._window: Any = None
         self._on_tray_settings = on_tray_settings
-        self._on_hide_to_tray = on_hide_to_tray
         self._qc_controller: QuickCaptureWindowController | None = None
         self._clipboard_provider_override = clipboard_provider_override
         self._sync_engine: Any = None
@@ -110,9 +108,6 @@ class RunNoteApi(
 
     def set_tray_callback(self, cb: Callable[[bool, str], dict[str, Any] | None] | None) -> None:
         self._on_tray_settings = cb
-
-    def set_hide_to_tray_callback(self, cb: Callable[[], bool] | None) -> None:
-        self._on_hide_to_tray = cb
 
     @property
     def last_activity_mono(self) -> float:

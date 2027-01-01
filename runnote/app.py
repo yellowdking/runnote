@@ -790,7 +790,6 @@ def main(argv: list[str] | None = None) -> int:
         return {"ok": True, "hotkey": hotkey}
 
     api.set_tray_callback(_handle_tray_settings)
-    api.set_hide_to_tray_callback(_hide_window_to_tray)
 
     def _on_resized(width, height):
         try:
