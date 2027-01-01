@@ -57,12 +57,18 @@ def _handle_space_invite(engine: Any, sender_id: str, sender: dict[str, Any], in
     sid = str(inline.get("spaceId") or "").strip().lower()
     if not is_valid_space_id(sid):
         return
+    local_id = get_local_device_id_on_engine(engine)
+    claimed_owner = str(inline.get("ownerDeviceId") or sender_id).strip().lower()
+    if claimed_owner != sender_id or (local_id and claimed_owner == local_id):
+        return
     name = str(inline.get("name") or "共享空间").strip()[:48] or "共享空间"
     color = normalize_space_color(inline.get("color"))
     now = int(time.time())
     spaces, invites = load_spaces_state(engine)
     if sid in spaces:
         rec = spaces[sid]
+        if str(rec.get("ownerDeviceId") or "").strip().lower() != sender_id:
+            return
         members = dict(rec.get("members") or {})
         members[sender_id] = {
             "deviceId": sender_id,
@@ -148,7 +154,8 @@ def _handle_space_leave(engine: Any, sender_id: str, inline: dict[str, Any]) -> 
         dirty = True
     rec = spaces.get(sid)
     if rec is not None:
-        removed_by_owner = bool(inline.get("removed")) and str(rec.get("ownerDeviceId") or "").strip().lower() == sender_id
+        owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+        removed_by_owner = owner == sender_id and (bool(inline.get("removed")) or bool(inline.get("dissolved")))
         if removed_by_owner:
             spaces.pop(sid, None)
             dirty = True
@@ -172,6 +179,9 @@ def _handle_space_note(engine: Any, sender_id: str, recv_data: dict[str, Any], i
     rec = spaces.get(sid)
     members = rec.get("members") if isinstance(rec, dict) and isinstance(rec.get("members"), dict) else {}
     if not isinstance(members.get(sender_id), dict) or members[sender_id].get("status") != "active":
+        local_id = get_local_device_id_on_engine(engine)
+        is_owner = bool(rec and (not rec.get("ownerDeviceId") or str(rec.get("ownerDeviceId")).lower() == local_id))
+        send_space_frame(engine, sender_id, {"op": "space_leave", "spaceId": sid, "removed": is_owner, "dissolved": rec is None, "sentAt": int(time.time())})
         record_space_diag("SPACE-NOTE-DROP", f"space={sid[:12]} peer={sender_id[:8]} not_active", ok=False)
         return
     owner_id = str(inline.get("ownerDeviceId") or sender_id).strip().lower()
@@ -215,6 +225,9 @@ def _handle_space_manifest(engine: Any, sender_id: str, inline: dict[str, Any]) 
     rec = spaces.get(sid)
     members = rec.get("members") if isinstance(rec, dict) and isinstance(rec.get("members"), dict) else {}
     if not isinstance(members.get(sender_id), dict) or members[sender_id].get("status") != "active":
+        local_id = get_local_device_id_on_engine(engine)
+        is_owner = bool(rec and (not rec.get("ownerDeviceId") or str(rec.get("ownerDeviceId")).lower() == local_id))
+        send_space_frame(engine, sender_id, {"op": "space_leave", "spaceId": sid, "removed": is_owner, "dissolved": rec is None, "sentAt": int(time.time())})
         return
 
     now = int(time.time())

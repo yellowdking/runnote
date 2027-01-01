@@ -360,20 +360,23 @@ export function renderSpacesTabHtml({
   const spaceCards = spaces.length
     ? spaces
         .map((sp) => {
+          const isOwner = sp.isOwner !== false;
           const members = Array.isArray(sp.members) ? sp.members : [];
           const memberIds = new Set(members.map((m) => String(m.deviceId || '').toLowerCase()));
-          const availDevs = devices.filter((d) => !memberIds.has(String(d.id || '').toLowerCase()));
-          const memberHtml = members.length
-            ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${members
-                .map((m) => {
-                  const st = m.status === 'active' ? '已加入' : '待同意';
-                  return `<span style="display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;background:var(--bg-elevated);border:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-secondary);"><span>${escapeHtml(m.label || '设备')} · ${st}</span><button type="button" data-space-rm-member="${escapeHtml(sp.id)}" data-member-id="${escapeHtml(m.deviceId)}" style="border:none;background:none;color:var(--text-muted);cursor:pointer;padding:0 2px;font-size:12px;" title="移除">×</button></span>`;
-                })
-                .join('')}</div>`
-            : `<div class="sync-item-meta" style="margin-top:4px;">暂未添加设备</div>`;
+          const availDevs = isOwner ? devices.filter((d) => !memberIds.has(String(d.id || '').toLowerCase())) : [];
+          const memberHtml = isOwner
+            ? members.length
+              ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${members
+                  .map((m) => {
+                    const st = m.status === 'active' ? '已加入' : '待同意';
+                    return `<span style="display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;background:var(--bg-elevated);border:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-secondary);"><span>${escapeHtml(m.label || '设备')} · ${st}</span><button type="button" data-space-rm-member="${escapeHtml(sp.id)}" data-member-id="${escapeHtml(m.deviceId)}" style="border:none;background:none;color:var(--text-muted);cursor:pointer;padding:0 2px;font-size:12px;" title="移除">×</button></span>`;
+                  })
+                  .join('')}</div>`
+              : `<div class="sync-item-meta" style="margin-top:4px;">仅本机</div>`
+            : `<div class="sync-item-meta" style="margin-top:4px;">由 ${escapeHtml(sp.ownerLabel || '已配对设备')} 创建</div>`;
 
           const inviteRow =
-            inviteTargetId === sp.id && availDevs.length
+            isOwner && inviteTargetId === sp.id && availDevs.length
               ? `<div style="display:flex;gap:6px;align-items:center;margin-top:8px;width:100%;"><select id="space-invite-select" class="run-select" style="flex:1;">${availDevs
                   .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label || d.id)}</option>`)
                   .join('')}</select><button class="btn btn-primary btn-sm" data-space-invite-go="${escapeHtml(sp.id)}" type="button">邀请</button><button class="btn btn-ghost btn-sm" id="btn-space-invite-cancel" type="button">取消</button></div>`
@@ -383,7 +386,7 @@ export function renderSpacesTabHtml({
             availDevs.length
               ? `<button class="btn btn-soft btn-sm" data-space-invite-open="${escapeHtml(sp.id)}" type="button">邀请</button>`
               : ''
-          }<button class="btn btn-soft btn-sm" data-space-reconcile="${escapeHtml(sp.id)}" type="button">同步</button><button class="btn btn-danger btn-sm" data-space-leave="${escapeHtml(sp.id)}" type="button">退出</button></div></div>${memberHtml}${inviteRow}</div>`;
+          }<button class="btn btn-soft btn-sm" data-space-reconcile="${escapeHtml(sp.id)}" type="button">同步</button><button class="btn btn-danger btn-sm" data-space-leave="${escapeHtml(sp.id)}" type="button">${isOwner ? '解散' : '退出'}</button></div></div>${memberHtml}${inviteRow}</div>`;
         })
         .join('')
     : `<div style="padding:18px;text-align:center;color:var(--text-muted);font-size:13px;">暂无共享空间</div>`;

@@ -239,8 +239,10 @@ def cleanup_space_notes_on_leave(engine: Any, space_id: str, *, only_owner_id: s
                 removed += 1
             continue
         is_mine = not owner or (local_id and owner == local_id)
-        has_local_source = bool(str(entry.get("spaceSourceNoteId") or "").strip())
-        if is_mine and not has_local_source:
+        src_id = str(entry.get("spaceSourceNoteId") or "").strip()
+        src_entry = (getattr(engine._vault, "_index", None) or {}).get(src_id) if src_id else None
+        has_live_local_source = bool(isinstance(src_entry, dict) and not src_entry.get("trashed"))
+        if is_mine and not has_live_local_source:
             with contextlib.suppress(Exception):
                 n = engine._vault.get_note(nid)
                 n["notebookId"] = default_nb
@@ -255,6 +257,90 @@ def cleanup_space_notes_on_leave(engine: Any, space_id: str, *, only_owner_id: s
     if not target_owner:
         _remove_space_notebook_from_config(engine._vault, sid)
     return removed
+
+
+def handle_peer_unpaired_spaces_on_engine(engine: Any, peer_id: str, *, allow_bg: bool = False) -> None:
+    """Owner-authoritative unpair cleanup: evict spaces owned by `peer_id`; drop `peer_id` from owned spaces."""
+    clean_pid = (peer_id or "").strip().lower()
+    if not clean_pid:
+        return
+    try:
+        spaces, invites = load_spaces_state(engine, allow_bg=allow_bg)
+        local_id = get_local_device_id_on_engine(engine, allow_bg=allow_bg)
+        dirty = False
+        evicted_sids: list[str] = []
+        pruned_member_sids: list[str] = []
+        for sid, rec in list(spaces.items()):
+            owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+            if owner and owner == clean_pid and (not local_id or owner != local_id):
+                spaces.pop(sid, None)
+                evicted_sids.append(sid)
+                dirty = True
+                continue
+            members = rec.get("members") if isinstance(rec.get("members"), dict) else {}
+            if clean_pid in members:
+                members.pop(clean_pid, None)
+                rec["members"] = members
+                spaces[sid] = rec
+                pruned_member_sids.append(sid)
+                dirty = True
+        for sid in [k for k, v in invites.items() if str(v.get("fromDeviceId") or "").strip().lower() == clean_pid]:
+            invites.pop(sid, None)
+            dirty = True
+        if dirty:
+            save_spaces_state(engine, spaces, invites, allow_bg=allow_bg)
+        for sid in evicted_sids:
+            cleanup_space_notes_on_leave(engine, sid)
+        for sid in pruned_member_sids:
+            cleanup_space_notes_on_leave(engine, sid, only_owner_id=clean_pid)
+        if evicted_sids or pruned_member_sids:
+            engine._notify_space_event("member_left", (evicted_sids or pruned_member_sids)[0])
+    except Exception:
+        pass
+
+
+def sweep_orphan_spaces_on_engine(engine: Any, *, allow_bg: bool = False) -> int:
+    """Self-healing sweep: evict member spaces whose owner is no longer paired and prune unpaired members."""
+    if engine.bin_path is None:
+        return 0
+    try:
+        spaces, invites = load_spaces_state(engine, allow_bg=allow_bg)
+        local_id = get_local_device_id_on_engine(engine, allow_bg=allow_bg)
+        dirty = False
+        evicted_sids: list[str] = []
+        pruned_pairs: list[tuple[str, str]] = []
+        for sid, rec in list(spaces.items()):
+            owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+            if owner and local_id and owner != local_id and not is_active_paired_device_on_engine(engine, owner, allow_bg=allow_bg):
+                spaces.pop(sid, None)
+                evicted_sids.append(sid)
+                dirty = True
+                continue
+            members = rec.get("members") if isinstance(rec.get("members"), dict) else {}
+            for pid in list(members.keys()):
+                clean_pid = str(pid).strip().lower()
+                if not clean_pid or not is_active_paired_device_on_engine(engine, clean_pid, allow_bg=allow_bg):
+                    members.pop(pid, None)
+                    if clean_pid:
+                        pruned_pairs.append((sid, clean_pid))
+                    dirty = True
+            rec["members"] = members
+        for sid in [
+            k for k, v in invites.items()
+            if str(v.get("fromDeviceId") or "").strip().lower()
+            and not is_active_paired_device_on_engine(engine, str(v.get("fromDeviceId") or "").strip().lower(), allow_bg=allow_bg)
+        ]:
+            invites.pop(sid, None)
+            dirty = True
+        if dirty:
+            save_spaces_state(engine, spaces, invites, allow_bg=allow_bg)
+        for sid in evicted_sids:
+            cleanup_space_notes_on_leave(engine, sid)
+        for sid, pid in pruned_pairs:
+            cleanup_space_notes_on_leave(engine, sid, only_owner_id=pid)
+        return len(evicted_sids) + len(pruned_pairs)
+    except Exception:
+        return 0
 
 
 def handle_space_unshare_on_engine(engine: Any, sender_id: str, inline: dict[str, Any]) -> None:

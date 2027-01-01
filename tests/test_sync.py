@@ -1728,11 +1728,16 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
                 sk_flt = {"type": "sketch", "title": "画板", "tags": [], "content": {"strokes": [{"opacity": 1.0, "points": [[0.0, 1.0, 0.5]]}]}}
                 self.assertEqual(compute_note_content_hash(sk_int), compute_note_content_hash(sk_flt))
 
-                # 7. B leaves space -> A removes B from members & B removes space notebook cleanly
-                self.assertTrue(eng_b.leave_space(sid)["ok"])
-                self.assertEqual(eng_b.list_spaces()["spaces"], [])
-                self.assertEqual(poll_inbox_controls_on_engine(eng_a), [])
+                # 7. Member (B) CANNOT invite or kick in Owner (A)'s space
+                self.assertFalse(eng_b.invite_to_space(sid, [dev_a])["ok"])
+                self.assertFalse(eng_b.leave_space(sid, target_device_id=dev_a)["ok"])
+
+                # 8. Owner (A) unpairs Member (B) -> B auto-evicts A's space (ZERO zombie space!), A keeps space with empty members
+                self.assertTrue(eng_a.revoke_device(dev_b)["ok"])
                 self.assertEqual(eng_a.list_spaces()["spaces"][0]["members"], [])
+                self.assertEqual(poll_inbox_controls_on_engine(eng_b), [])
+                self.assertEqual(eng_b.list_spaces()["spaces"], [])
+                self.assertFalse(any(nb["id"] == sid for nb in vault_b.get_public_config()["notebooks"]))
         finally:
             eng_b.close()
             vault_b.force_clear_memory()

@@ -149,12 +149,18 @@ def _format_space_public(engine: Any, rec: dict[str, Any], local_id: str) -> dic
         })
     members.sort(key=lambda x: (0 if x["status"] == "active" else 1, x["label"]))
     owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+    is_owner = bool(not owner or not local_id or owner == local_id)
+    owner_lbl = ""
+    if not is_owner and owner:
+        ks_ol, _ = engine._lookup_device_meta(owner)
+        owner_lbl = ks_ol or next((m["label"] for m in members if m["deviceId"] == owner), "已配对设备")
     return {
         "id": str(rec.get("id") or ""),
         "name": str(rec.get("name") or "共享空间"),
         "color": normalize_space_color(rec.get("color")),
         "ownerDeviceId": owner,
-        "isOwner": bool(not owner or not local_id or owner == local_id),
+        "ownerLabel": owner_lbl,
+        "isOwner": is_owner,
         "createdAt": int(rec.get("createdAt") or 0),
         "members": members,
     }
@@ -166,6 +172,9 @@ def list_spaces_on_engine(engine: Any) -> dict[str, Any]:
     if engine.bin_path is None:
         return {"ok": True, "spaces": [], "invites": []}
     try:
+        from .space_notes import sweep_orphan_spaces_on_engine
+
+        sweep_orphan_spaces_on_engine(engine)
         spaces, invites = load_spaces_state(engine)
         local_id = get_local_device_id_on_engine(engine)
         pub_spaces: list[dict[str, Any]] = []
@@ -230,6 +239,10 @@ def invite_to_space_on_engine(engine: Any, space_id: str, device_ids: list[str])
     rec = spaces.get(sid)
     if rec is None:
         return {"ok": False, "error": "找不到该共享空间"}
+    local_id = get_local_device_id_on_engine(engine)
+    owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+    if owner and local_id and owner != local_id:
+        return {"ok": False, "error": "仅空间创建方可邀请设备"}
     members, now, invited_count, last_err = dict(rec.get("members") or {}), int(time.time()), 0, ""
     for raw_did in list(dict.fromkeys(str(d).strip().lower() for d in (device_ids or []) if str(d).strip())):
         if not is_active_paired_device_on_engine(engine, raw_did):
@@ -238,7 +251,7 @@ def invite_to_space_on_engine(engine: Any, space_id: str, device_ids: list[str])
             continue
         ok, err_obj = send_space_frame(
             engine, raw_did,
-            {"op": "space_invite", "spaceId": sid, "name": str(rec.get("name") or "共享空间"), "color": normalize_space_color(rec.get("color")), "sentAt": now},
+            {"op": "space_invite", "spaceId": sid, "ownerDeviceId": local_id or owner, "name": str(rec.get("name") or "共享空间"), "color": normalize_space_color(rec.get("color")), "sentAt": now},
         )
         if ok:
             ks_lbl, ks_plat = engine._lookup_device_meta(raw_did)
@@ -304,7 +317,12 @@ def leave_space_on_engine(engine: Any, space_id: str, *, target_device_id: str =
     from .space_notes import cleanup_space_notes_on_leave
 
     now, members, target = int(time.time()), dict(rec.get("members") or {}), (target_device_id or "").strip().lower()
+    local_id = get_local_device_id_on_engine(engine)
+    owner = str(rec.get("ownerDeviceId") or "").strip().lower()
+    is_owner = bool(not owner or not local_id or owner == local_id)
     if target:
+        if not is_owner:
+            return {"ok": False, "error": "仅空间创建方可移除成员"}
         members.pop(target, None)
         rec["members"] = members
         spaces[sid] = rec
@@ -312,34 +330,22 @@ def leave_space_on_engine(engine: Any, space_id: str, *, target_device_id: str =
         cleanup_space_notes_on_leave(engine, sid, only_owner_id=target)
         if engine.bin_path is not None and is_active_paired_device_on_engine(engine, target):
             send_space_frame(engine, target, {"op": "space_leave", "spaceId": sid, "removed": True, "sentAt": now})
-        return {"ok": True, "spaceId": sid, "space": _format_space_public(engine, rec, get_local_device_id_on_engine(engine))}
-    for pid in list(members.keys()):
-        if engine.bin_path is not None and is_active_paired_device_on_engine(engine, pid):
-            send_space_frame(engine, pid, {"op": "space_leave", "spaceId": sid, "removed": False, "sentAt": now})
+        return {"ok": True, "spaceId": sid, "space": _format_space_public(engine, rec, local_id)}
+    leave_payload = {"op": "space_leave", "spaceId": sid, "removed": is_owner, "dissolved": is_owner, "sentAt": now}
+    notify_targets = list(members.keys()) if is_owner else ([owner] if owner else list(members.keys()))
+    for pid in list(dict.fromkeys(notify_targets)):
+        if pid and engine.bin_path is not None and is_active_paired_device_on_engine(engine, pid):
+            send_space_frame(engine, pid, leave_payload)
     spaces.pop(sid, None)
     save_spaces_state(engine, spaces, invites)
     cleanup_space_notes_on_leave(engine, sid)
-    return {"ok": True, "spaceId": sid, "left": True, "config": engine._vault.get_public_config()}
+    return {"ok": True, "spaceId": sid, "left": True, "dissolved": is_owner, "config": engine._vault.get_public_config()}
 
 
 def remove_peer_from_all_spaces_on_engine(engine: Any, peer_id: str, *, allow_bg: bool = False) -> None:
-    clean_pid = (peer_id or "").strip().lower()
-    if not clean_pid:
-        return
-    try:
-        spaces, invites = load_spaces_state(engine, allow_bg=allow_bg)
-        dirty = False
-        for rec in spaces.values():
-            if isinstance(rec.get("members"), dict) and clean_pid in rec["members"]:
-                rec["members"].pop(clean_pid, None)
-                dirty = True
-        for sid in [k for k, v in invites.items() if str(v.get("fromDeviceId") or "").strip().lower() == clean_pid]:
-            invites.pop(sid, None)
-            dirty = True
-        if dirty:
-            save_spaces_state(engine, spaces, invites, allow_bg=allow_bg)
-    except Exception:
-        pass
+    from .space_notes import handle_peer_unpaired_spaces_on_engine
+
+    handle_peer_unpaired_spaces_on_engine(engine, peer_id, allow_bg=allow_bg)
 
 
 def push_space_note_on_engine(
