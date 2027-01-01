@@ -72,14 +72,6 @@ from .registry import (
 )
 from .relay_gate import RELAY_MODES, RELAY_SERVICES, RelayGate
 from .sync_lan_api import AUTOPUSH_DEBOUNCE_SEC, DEFAULT_SYNC_LABEL, SYNC_STATE_MAP, SyncLanApiMixin
-from .todo_api import (
-    DEFAULT_TODO_NOTE_TITLE,
-    TodoApiMixin,
-    TodoReminderScheduler,
-    extract_note_todos,
-    mutate_note_todo_content,
-    normalize_due_at,
-)
 
 PDFExportApiMixin = PdfExportApiMixin
 
@@ -92,7 +84,6 @@ __all__ = [
     "AttachmentBlockRegistry",
     "BlockExtractorDescriptor",
     "DEFAULT_SYNC_LABEL",
-    "DEFAULT_TODO_NOTE_TITLE",
     "DiagLogger",
     "FtsSearchIndex",
     "LinksApiMixin",
@@ -117,8 +108,6 @@ __all__ = [
     "SemanticVisionApiMixin",
     "SketchSmartApiMixin",
     "SyncLanApiMixin",
-    "TodoApiMixin",
-    "TodoReminderScheduler",
     "VALID_DIAG_DOMAINS",
     "VALID_SEARCH_SCOPES",
     "VideoNotesApiMixin",
@@ -141,13 +130,10 @@ __all__ = [
     "ensure_offline_models",
     "extract_diagram_nodes_map",
     "extract_inline_tags",
-    "extract_note_todos",
     "extract_note_wikilinks",
     "formula_to_latex",
     "is_math_formula_text",
     "is_note_lock_enabled",
-    "mutate_note_todo_content",
-    "normalize_due_at",
     "normalize_node_links",
     "normalize_note_lock",
     "normalize_pdf_page_annotations",

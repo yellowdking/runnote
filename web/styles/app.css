@@ -2674,6 +2674,11 @@ body.is-dragging-text-img * {
   color: var(--on-accent);
 }
 
+.note-card-actions .icon-btn.is-shared-act {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .editor-mount.is-readonly-space .tiptap-toolbar,
 .editor-mount.is-readonly-space .sketch-toolbar,
 .editor-mount.is-readonly-space .canvas-toolbar,

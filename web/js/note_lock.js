@@ -32,7 +32,7 @@ export function applyLockedNoteChrome(els, locked) {
 }
 
 export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
-  const { api, state, els, icons, notify, closePopovers, closeModals, refreshNoteList, renderNoteMetaBar, refreshTodoPendingCount } = ctx;
+  const { api, state, els, icons, notify, closePopovers, closeModals, refreshNoteList, renderNoteMetaBar } = ctx;
   const note = state.activeNote;
   if (!note) return;
   const targetId = note.id;
@@ -90,7 +90,6 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
       renderNoteMetaBar();
     }
     await refreshNoteList();
-    refreshTodoPendingCount?.();
     closeModals();
     notify(isChange ? '口令已更新' : '已加锁', 'info');
   });
@@ -98,7 +97,7 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
 }
 
 export async function openRemoveNoteLockModal(ctx) {
-  const { api, state, els, icons, notify, closePopovers, closeModals, refreshNoteList, renderNoteMetaBar, refreshTodoPendingCount } = ctx;
+  const { api, state, els, icons, notify, closePopovers, closeModals, refreshNoteList, renderNoteMetaBar } = ctx;
   const note = state.activeNote;
   if (!note) return;
   const targetId = note.id;
@@ -143,7 +142,6 @@ export async function openRemoveNoteLockModal(ctx) {
       renderNoteMetaBar();
     }
     await refreshNoteList();
-    refreshTodoPendingCount?.();
     closeModals();
     notify('已移除锁', 'info');
   };
@@ -162,7 +160,7 @@ export async function openRemoveNoteLockModal(ctx) {
 }
 
 export async function handleNoteLockButtonClick(anchorEl, ctx) {
-  const { api, state, icons, notify, closePopovers, openPopoverNear, flushPendingSave, refreshNoteList, refreshTodoPendingCount, lockActiveNoteInStage } = ctx;
+  const { api, state, icons, notify, closePopovers, openPopoverNear, flushPendingSave, refreshNoteList, lockActiveNoteInStage } = ctx;
   if (!state.activeNote || state.activeNote.trashed) return;
   if (state.activeNoteLocked) { document.getElementById('nl-gate-pwd')?.focus(); return; }
   if (!(await flushPendingSave())) return;
@@ -186,7 +184,6 @@ export async function handleNoteLockButtonClick(anchorEl, ctx) {
         const res = await api.relock_note(nid);
         if (!res?.ok) { notify(res?.error || '操作失败', 'error'); return; }
         await refreshNoteList();
-        refreshTodoPendingCount?.();
         if (state.activeNote?.id === nid) await lockActiveNoteInStage(nid, res.summary);
       });
       pop.querySelector('[data-nl-act="change"]')?.addEventListener('click', () => { closePopovers(); openSetNoteLockModal(ctx, { isChange: true }); });

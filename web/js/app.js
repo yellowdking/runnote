@@ -35,7 +35,6 @@ import {
   syncNoteLockButtonUI,
 } from './note_lock.js';
 import { mountGraphView } from './graph_view.js';
-import { mountTodoBoard } from './todo_board.js';
 import { mountNodeLinksCompanion } from './editors/node-links-companion.js';
 import { VOICE_ICON_SVG, normalizeVoiceConfig } from './editors/voice-editor.js';
 import {
@@ -127,10 +126,6 @@ const state = {
   restoringBackup: false,
   confirmEmptyTrash: false,
   confirmEmptyTimer: null,
-  todoBoardOpen: false,
-  todoBoardCtrl: null,
-  todoPendingCount: 0,
-  todoAlertInterval: null,
   graphViewOpen: false,
   graphViewCtrl: null,
   linksCompanionCtrl: null,
@@ -305,8 +300,6 @@ async function enterWorkspace(bundle) {
 
   await refreshNoteList();
   renderNavSection();
-  refreshTodoPendingCount();
-  startTodoReminderMonitor();
   startIdleMonitor();
   startInboxMonitor();
   refreshPairedDevicesCache();
@@ -353,16 +346,14 @@ async function refreshNoteList() {
 
 function renderNavSection() {
   const localNbs = getLocalNotebooks(state);
-  const todoBadge = state.todoPendingCount > 0 ? `<span class="nav-chip-badge">${state.todoPendingCount > 99 ? '99+' : state.todoPendingCount}</span>` : '';
   const isTypeFiltered = state.filterType !== 'all';
   const typeChipIcon = !isTypeFiltered ? '' : state.filterType === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(state.filterType, 12);
   const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
-  const inNav = !state.todoBoardOpen && !state.graphViewOpen;
+  const inNav = !state.graphViewOpen;
   const chip = (act, attr, body) => `<button class="nav-chip${act ? ' active' : ''}" ${attr}>${body}</button>`;
   const chips = [
     chip(inNav && state.filterView === 'all', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
     chip(inNav && state.filterView === 'favorite', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
-    chip(state.todoBoardOpen, 'data-action="open-todos"', `${icons.ui('checklist', 12)}<span>待办</span>${todoBadge}`),
     chip(state.graphViewOpen, 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
     chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
     ...localNbs.map((nb) => chip(inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id, `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`, `<span>${escapeHtml(nb.name)}</span>`)),
@@ -454,7 +445,6 @@ async function flushPendingSave() {
       if (state.historyOpen && state.activeNote?.id === targetId) {
         renderHistoryDrawer();
       }
-      refreshTodoPendingCount();
       return true;
     }
     if (state.activeNote?.id === targetId) {
@@ -590,7 +580,6 @@ async function openNoteById(noteId, jumpMeta = null) {
 
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
   unmountLinksCompanion();
-  unmountTodoBoard();
   unmountGraphView();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
@@ -636,7 +625,6 @@ async function openNoteById(noteId, jumpMeta = null) {
         if (state.activeNote?.id !== res.note.id) return;
         const idx = state.notes.findIndex((x) => x.id === res.note.id);
         if (idx >= 0 && summary) state.notes[idx] = { ...state.notes[idx], ...summary };
-        refreshTodoPendingCount();
         await mountNoteEditorInstance(unlockedNote, ++state.openSeq);
       },
     });
@@ -677,7 +665,6 @@ async function lockActiveNoteInStage(noteId, summary = null) {
       if (state.activeNote?.id !== noteId) return;
       const idx = state.notes.findIndex((x) => x.id === noteId);
       if (idx >= 0 && (nextSummary || summary)) state.notes[idx] = { ...state.notes[idx], ...(nextSummary || summary) };
-      refreshTodoPendingCount();
       await mountNoteEditorInstance(unlockedNote, ++state.openSeq);
     },
   });
@@ -993,7 +980,6 @@ async function openGraphView() {
       prevEditor.destroy();
     } catch {}
   }
-  unmountTodoBoard();
   unmountGraphView();
   state.graphViewOpen = true;
   state.activeNoteLocked = false;
@@ -1011,96 +997,6 @@ async function openGraphView() {
   return true;
 }
 
-function unmountTodoBoard() {
-  if (state.todoBoardCtrl) {
-    try {
-      state.todoBoardCtrl.destroy();
-    } catch {}
-    state.todoBoardCtrl = null;
-  }
-  if (state.todoBoardOpen) {
-    state.todoBoardOpen = false;
-    renderNavSection();
-  }
-}
-
-async function refreshTodoPendingCount() {
-  if (!state.status?.unlocked) return;
-  const res = await api.listGlobalTodos('all');
-  if (res?.ok && res.counts && state.status?.unlocked) {
-    state.todoPendingCount = Number(res.counts.pending || 0);
-    renderNavSection();
-  }
-}
-
-async function openTodoBoardView() {
-  const mySeq = ++state.openSeq;
-  if (!(await flushPendingSave()) || mySeq !== state.openSeq) return false;
-  if (state.historyOpen) {
-    state.historyOpen = false;
-    els.btnToggleHistory.classList.remove('active');
-    els.historyDrawer.classList.add('hidden');
-  }
-  closePopovers();
-  window.dispatchEvent(new CustomEvent('runnote:note-switched'));
-  unmountLinksCompanion();
-  const prevEditor = state.activeEditor;
-  state.activeEditor = null;
-  state.activeNote = null;
-  if (prevEditor?.destroy) {
-    try {
-      prevEditor.destroy();
-    } catch {}
-  }
-  unmountTodoBoard();
-  unmountGraphView();
-  state.todoBoardOpen = true;
-  state.activeNoteLocked = false;
-  syncNoteChromeVisibility(false);
-  renderNavSection();
-  renderNoteList();
-  state.todoBoardCtrl = mountTodoBoard(els.editorMount, {
-    api,
-    icons,
-    escapeHtml,
-    notify,
-    onOpenNote: (nid) => openNoteById(nid),
-    onTodoMutated: async ({ counts, refreshNotes }) => {
-      if (counts) {
-        state.todoPendingCount = Number(counts.pending || 0);
-        renderNavSection();
-      }
-      if (refreshNotes) {
-        await refreshNoteList();
-      }
-    },
-  });
-  return true;
-}
-
-const _seenTodoAlerts = new Set();
-
-function handleDueTodoAlert(alert) {
-  if (!alert || !state.status?.unlocked) return;
-  const key = `${alert.id || ''}|${alert.dueAt || ''}`;
-  if (_seenTodoAlerts.has(key)) return;
-  _seenTodoAlerts.add(key);
-  notify(`待办：${alert.text || ''}`, 'warn');
-  refreshTodoPendingCount();
-  state.todoBoardCtrl?.refresh?.();
-}
-
-function startTodoReminderMonitor() {
-  if (state.todoAlertInterval) clearInterval(state.todoAlertInterval);
-  state.todoAlertInterval = setInterval(async () => {
-    if (!state.status?.unlocked || state.lockingInProgress) return;
-    const res = await api.todoPollDueAlerts();
-    if (res?.ok && Array.isArray(res.alerts)) {
-      for (const al of res.alerts) handleDueTodoAlert(al);
-    }
-  }, 15000);
-}
-
 function renderEmptyStage() {
   if (state.historyOpen) {
     state.historyOpen = false;
@@ -1109,7 +1005,6 @@ function renderEmptyStage() {
   }
   window.dispatchEvent(new CustomEvent('runnote:note-switched'));
   unmountLinksCompanion();
-  unmountTodoBoard();
   unmountGraphView();
   const prevEditor = state.activeEditor;
   state.activeEditor = null;
@@ -1240,13 +1135,7 @@ async function triggerLock() {
     clearInterval(state.inboxInterval);
     state.inboxInterval = null;
   }
-  if (state.todoAlertInterval) {
-    clearInterval(state.todoAlertInterval);
-    state.todoAlertInterval = null;
-  }
-  state.todoPendingCount = 0;
   unmountLinksCompanion();
-  unmountTodoBoard();
   unmountGraphView();
   updateInboxBadge(0);
   state.pairedDevices = [];
@@ -1437,8 +1326,7 @@ function initStaticUI() {
     if (chip.dataset.action === 'pick-type') {
       e.stopPropagation();
       openTypeFilterPopover(chip, (nextType) => {
-        if (state.todoBoardOpen || state.graphViewOpen) {
-          unmountTodoBoard();
+        if (state.graphViewOpen) {
           unmountGraphView();
           renderEmptyStage();
         }
@@ -1452,16 +1340,11 @@ function initStaticUI() {
       openNewNotebookModal();
       return;
     }
-    if (chip.dataset.action === 'open-todos') {
-      openTodoBoardView();
-      return;
-    }
     if (chip.dataset.action === 'open-graph') {
       openGraphView();
       return;
     }
-    if (state.todoBoardOpen || state.graphViewOpen) {
-      unmountTodoBoard();
+    if (state.graphViewOpen) {
       unmountGraphView();
       renderEmptyStage();
     }
@@ -1525,7 +1408,6 @@ function initStaticUI() {
         const res = await api.empty_trash();
         if (!res?.ok) return notify(res?.error || '清空失败', 'error');
         await refreshNoteList();
-        refreshTodoPendingCount();
         notify('已清空回收站', 'info');
         return;
       }
@@ -1576,8 +1458,6 @@ function initStaticUI() {
             await closeActiveNote({ skipFlush: true });
           }
           await refreshNoteList();
-          refreshTodoPendingCount();
-          state.todoBoardCtrl?.refresh?.();
           notify('已移入回收站', 'info');
         } else if (act === 'purge') {
           const isCurrent = state.activeNote?.id === noteId;
@@ -1598,8 +1478,6 @@ function initStaticUI() {
             await closeActiveNote({ skipFlush: true });
           }
           await refreshNoteList();
-          refreshTodoPendingCount();
-          state.todoBoardCtrl?.refresh?.();
           notify('已从回收站还原', 'info');
         } else if (act === 'pin' || act === 'fav') {
           if (state.activeNote?.id === noteId && !state.activeNoteLocked) {
@@ -1699,7 +1577,6 @@ function initStaticUI() {
       flushPendingSave,
       refreshNoteList,
       renderNoteMetaBar,
-      refreshTodoPendingCount,
       lockActiveNoteInStage,
     });
   });
@@ -1926,15 +1803,9 @@ async function bootstrap() {
   renderUnlockScreen();
 }
 
-window.__runnoteOnTodoReminder = (alert) => {
-  handleDueTodoAlert(alert);
-};
-
 window.__runnoteOnExternalVaultChange = async (changedNoteId = '') => {
   if (!state.status?.unlocked || state.restoringBackup || state.lockingInProgress) return;
   await refreshNoteList();
-  refreshTodoPendingCount();
-  state.todoBoardCtrl?.refresh?.();
   if (changedNoteId && state.activeNote?.id === changedNoteId && !state.pendingSave) {
     await openNoteById(changedNoteId);
   }

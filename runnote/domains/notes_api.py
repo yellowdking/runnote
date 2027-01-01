@@ -119,9 +119,6 @@ class NotesApiMixin:
     def lock_vault(self) -> dict[str, Any]:
         def _run():
             self.quick_capture_hide(reset=True)
-            sched = getattr(self, "_todo_scheduler", None)
-            if sched is not None:
-                sched.clear_alerts()
             self._cancel_all_autopush_timers()
             self._clear_auto_ocr_queue()
             self._pdf_sessions.close_all()
@@ -176,8 +173,17 @@ class NotesApiMixin:
 
     # ---- Notes, Reordering, Markdown Import & Search ----
 
+    def _resolve_local_device_id(self) -> str:
+        if self._sync_engine is None:
+            return ""
+        with contextlib.suppress(Exception):
+            from .sync_devices import get_local_device_id_on_engine
+            return get_local_device_id_on_engine(self._sync_engine)
+        return ""
+
     def list_notes(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._safe_call(lambda: {"ok": True, "notes": self._vault.list_notes(filters)})
+        from .space_notes import attach_shared_spaces
+        return self._safe_call(lambda: {"ok": True, "notes": attach_shared_spaces(self._vault, self._vault.list_notes(filters), self._resolve_local_device_id())})
 
     def get_note(self, note_id: str) -> dict[str, Any]:
         def _run() -> dict[str, Any]:
@@ -185,8 +191,10 @@ class NotesApiMixin:
             if self._vault.is_note_locked_effective(nid):
                 summary = self._vault.get_note_summary(nid)
                 return {"ok": True, "locked": True, "note": build_locked_note_payload(nid, summary), "summary": summary}
-            return {"ok": True, "locked": False, "note": self._vault.get_note(nid)}
-
+            from .space_notes import attach_shared_spaces
+            note = self._vault.get_note(nid)
+            attach_shared_spaces(self._vault, [note], self._resolve_local_device_id())
+            return {"ok": True, "locked": False, "note": note}
         return self._safe_call(_run)
 
     def create_note(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -256,6 +264,11 @@ class NotesApiMixin:
                                 return _err("只读共享笔记不可直接编辑，请复制到笔记本", code="READ_ONLY")
             updated_at, summary, sync_meta = self._vault.save_note_full(note)
             self._schedule_autopush_if_needed(summary["id"], summary)
+            from .space_notes import attach_shared_spaces, sync_linked_space_copies_on_vault
+            lid = self._resolve_local_device_id()
+            for copy_sum in sync_linked_space_copies_on_vault(self._vault, summary["id"], local_device_id=lid):
+                self._schedule_autopush_if_needed(copy_sum["id"], copy_sum)
+            attach_shared_spaces(self._vault, [summary], lid)
             return {"ok": True, "updatedAt": updated_at, "summary": summary, "syncMeta": sync_meta}
 
         return self._safe_call(_run)

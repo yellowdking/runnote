@@ -233,7 +233,6 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertEqual(len(self.api.search_notes("OMEGA_DOCX_SECRET_555", "attachment")["results"]), 1)
         self.assertEqual(len(self.api.search_notes("OMEGA_OCR_SECRET_333", "ocr")["results"]), 1)
         self.assertEqual(len(self.api.search_notes("OMEGA_VOICE_SECRET_111", "voice")["results"]), 1)
-        self.assertTrue(any("OMEGA_TODO_777" in it["text"] for it in self.api.todo_list_all()["items"]))
 
         # Lock & relock note
         self.assertTrue(self.api.set_note_lock(nid, "Secret420!")["ok"])
@@ -271,15 +270,7 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertEqual(tag_hits[0]["id"], nid)
         self.assertEqual(tag_hits[0]["snippet"], "已加锁")
 
-        # 3. Todos & due reminders hidden while locked
-        todos_locked = self.api.todo_list_all("all")
-        self.assertTrue(todos_locked["ok"])
-        self.assertFalse(any(it["noteId"] == nid for it in todos_locked["items"]))
-        self.assertEqual(self.api.todo_toggle_item(nid, 0, True)["code"], "NOTE_LOCKED")
-        self.api._todo_scheduler._now_fn = lambda: datetime(2026, 1, 1, 9, 5)
-        self.assertEqual(self.api._todo_scheduler.check_once(), [])
-
-        # 4. Backlink snippet from locked note is masked "已加锁"
+        # 3. Backlink snippet from locked note is masked "已加锁"
         rel_pub = self.api.links_get_note_relations(pub_target["id"])
         self.assertTrue(rel_pub["ok"])
         bl = next(x for x in rel_pub["backlinks"] if x["sourceNoteId"] == nid)
@@ -318,7 +309,6 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertTrue(pwd_ok["ok"], pwd_ok)
         self.assertIn("ALPHA_UNLOCK_TOKEN_888", pwd_ok["note"]["content"]["markdown"])
         self.assertEqual(len(self.api.search_notes("ALPHA_UNLOCK_TOKEN_888")["results"]), 1)
-        self.assertTrue(any(it["noteId"] == nid for it in self.api.todo_list_all()["items"]))
         md_exp = self.api.export_note_markdown(nid)
         self.assertTrue(md_exp["ok"])
         self.assertIn("ALPHA_UNLOCK_TOKEN_888", md_exp["markdown"])
@@ -430,8 +420,8 @@ class V420NotePrivacyLockTests(unittest.TestCase):
                     shutil.rmtree(sd, ignore_errors=True)
 
     def test_06_invariants_vendored_hashes_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.2")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.2")
+        self.assertEqual(runnote.__version__, "5.0.3")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.3")
         self.assertTrue(issubclass(RunNoteApi, NoteLockApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched
@@ -470,7 +460,6 @@ class V420NotePrivacyLockTests(unittest.TestCase):
             "runnote/domains/note_lock_api.py",
             "runnote/domains/notes_api.py",
             "runnote/domains/pdf_export_api.py",
-            "runnote/domains/todo_api.py",
             "web/index.html",
             "web/js/app.js",
             "web/js/bridge.js",

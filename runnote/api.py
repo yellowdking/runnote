@@ -28,7 +28,6 @@ from .domains.sync_lan_api import (
     SyncLanApiMixin,
     _normalize_sync_state,
 )
-from .domains.todo_api import TodoApiMixin, TodoReminderScheduler
 from .domains.video_notes_api import VideoNotesApiMixin
 from .domains.voice_plus_api import VoicePlusApiMixin
 from .pdf_tools import PdfSessionManager
@@ -48,8 +47,6 @@ __all__ = [
     "SYNC_STATE_MAP",
     "SemanticVisionApiMixin",
     "SketchSmartApiMixin",
-    "TodoApiMixin",
-    "TodoReminderScheduler",
     "VideoNotesApiMixin",
     "VoicePlusApiMixin",
     "_decode_data_url",
@@ -62,7 +59,6 @@ class RunNoteApi(
     NotesApiMixin,
     NoteLockApiMixin,
     LinksApiMixin,
-    TodoApiMixin,
     QuickCaptureApiMixin,
     MediaOfficeApiMixin,
     PdfExportApiMixin,
@@ -102,8 +98,6 @@ class RunNoteApi(
         self._staged_doc_dirs: set[Path] = set()
         self._tray: Any = None
         self._last_activity_mono: float = time.monotonic()
-        self._reminder_notify_cb: Callable[[str, str], Any] | None = None
-        self._todo_scheduler = TodoReminderScheduler(self, auto_start=True)
         from .domains.offline_ai import warmup_offline_voice_async
 
         warmup_offline_voice_async()
@@ -113,9 +107,6 @@ class RunNoteApi(
 
     def attach_tray(self, tray: Any) -> None:
         self._tray = tray
-
-    def set_reminder_notify_callback(self, cb: Callable[[str, str], Any] | None) -> None:
-        self._reminder_notify_cb = cb
 
     def set_tray_callback(self, cb: Callable[[bool, str], dict[str, Any] | None] | None) -> None:
         self._on_tray_settings = cb
@@ -131,7 +122,6 @@ class RunNoteApi(
         self._last_activity_mono = time.monotonic()
 
     def shutdown(self) -> None:
-        self._todo_scheduler.stop()
         self.quick_capture_destroy()
         self._cancel_all_autopush_timers()
         self._clear_auto_ocr_queue(stop_worker=True)

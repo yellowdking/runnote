@@ -373,3 +373,91 @@ def handle_space_unshare_on_engine(engine: Any, sender_id: str, inline: dict[str
                 record_space_diag("SPACE-UNSHARE-RECV", f"space={sid[:12]}", ok=True)
                 engine._notify_space_event("note_unshared", sid)
 
+
+def build_source_shared_spaces_map(vault: Any, local_device_id: str = "") -> dict[str, list[dict[str, str]]]:
+    """Map local sourceNoteId -> [{spaceId, spaceNoteId}] for live owned space copies."""
+    me = (local_device_id or "").strip().lower()
+    out: dict[str, list[dict[str, str]]] = {}
+    for eid, entry in list((getattr(vault, "_index", None) or {}).items()):
+        if not isinstance(entry, dict) or entry.get("trashed"):
+            continue
+        sid = str(entry.get("notebookId") or "").strip().lower()
+        src_id = str(entry.get("spaceSourceNoteId") or "").strip()
+        if not src_id or not is_valid_space_id(sid):
+            continue
+        owner = str(entry.get("spaceOwnerId") or "").strip().lower()
+        if owner and me and owner != me:
+            continue
+        out.setdefault(src_id, []).append({"spaceId": sid, "spaceNoteId": str(entry.get("id") or eid)})
+    return out
+
+
+def attach_shared_spaces(vault: Any, items: list[dict[str, Any]], local_device_id: str = "") -> list[dict[str, Any]]:
+    """Attach `sharedSpaces` metadata to non-space note summaries/notes in-place."""
+    smap = build_source_shared_spaces_map(vault, local_device_id=local_device_id)
+    for item in items:
+        if not isinstance(item, dict) or str(item.get("notebookId") or "").lower().startswith("space_"):
+            continue
+        linked = smap.get(str(item.get("id") or ""))
+        if linked:
+            item["sharedSpaces"] = linked
+    return items
+
+
+def sync_linked_space_copies_on_vault(vault: Any, saved_note_id: str, local_device_id: str = "") -> list[dict[str, Any]]:
+    """Keep local source note and its owned space copies content-synced after either side is edited."""
+    nid = (saved_note_id or "").strip()
+    if not nid or not getattr(vault, "is_unlocked", False):
+        return []
+    try:
+        saved = vault.get_note(nid)
+    except FileNotFoundError:
+        return []
+    if saved.get("trashed") or normalize_note_lock(saved.get("noteLock")) is not None:
+        return []
+    me = (local_device_id or "").strip().lower()
+    saved_sid = str(saved.get("notebookId") or "").strip().lower()
+    saved_ocr = str(((getattr(vault, "_index", None) or {}).get(nid) or {}).get("ocrText") or "")
+    saved_hash = str((saved.get("syncMeta") or {}).get("contentHash") or "")
+    pushed_summaries: list[dict[str, Any]] = []
+
+    if is_valid_space_id(saved_sid):
+        owner = str(saved.get("spaceOwnerId") or "").strip().lower()
+        src_id = str(saved.get("spaceSourceNoteId") or "").strip()
+        if not src_id or (owner and me and owner != me):
+            return []
+        src_entry = (getattr(vault, "_index", None) or {}).get(src_id)
+        if not isinstance(src_entry, dict) or src_entry.get("trashed") or src_entry.get("noteLocked"):
+            return []
+        with contextlib.suppress(Exception):
+            src_note = vault.get_note(src_id)
+            if str((src_note.get("syncMeta") or {}).get("contentHash") or "") != saved_hash:
+                src_note["title"] = saved.get("title") or "未命名笔记"
+                src_note["tags"] = list(saved.get("tags") or [])
+                src_note["content"] = copy.deepcopy(saved.get("content"))
+                vault.save_note(src_note, skip_auto_history=True)
+                if saved_ocr:
+                    with contextlib.suppress(Exception):
+                        vault.update_note_ocr_text(src_id, saved_ocr, append=False)
+        return []
+
+    linked = build_source_shared_spaces_map(vault, local_device_id=me).get(nid, [])
+    for item in linked:
+        copy_id = item["spaceNoteId"]
+        with contextlib.suppress(Exception):
+            copy_note = vault.get_note(copy_id)
+            if copy_note.get("trashed"):
+                continue
+            if str((copy_note.get("syncMeta") or {}).get("contentHash") or "") == saved_hash:
+                continue
+            copy_note["title"] = saved.get("title") or "未命名笔记"
+            copy_note["tags"] = list(saved.get("tags") or [])
+            copy_note["content"] = copy.deepcopy(saved.get("content"))
+            _, copy_summary = vault.save_note(copy_note, skip_auto_history=True)
+            if saved_ocr:
+                with contextlib.suppress(Exception):
+                    vault.update_note_ocr_text(copy_id, saved_ocr, append=False)
+            pushed_summaries.append(copy_summary)
+    return pushed_summaries
+
+

@@ -38,13 +38,24 @@ export function resolveSpaceOwnerLabel(note, state) {
 export function renderSpaceNavChipsHtml({ state, escapeHtml }) {
   const spaces = getSpaces(state);
   if (!spaces.length) return '';
-  const inNav = !state.todoBoardOpen && !state.graphViewOpen;
+  const inNav = !state.graphViewOpen;
   return `<span class="nav-chip-divider" aria-hidden="true"></span>${spaces
     .map(
       (sp) =>
         `<button class="nav-chip is-space${inNav && state.filterView === 'notebook' && state.filterNotebookId === sp.id ? ' active' : ''}" data-view="notebook" data-nb="${escapeHtml(sp.id)}">${spaceIconSvg(12)}<span>${escapeHtml(sp.name)}</span></button>`
     )
     .join('')}`;
+}
+
+function resolveSharedSpacesForNote(note, state) {
+  if (!note || isSpaceId(note.notebookId)) return [];
+  const validIds = new Set(getSpaces(state).map((sp) => String(sp.id || '').toLowerCase()));
+  const raw = Array.isArray(note.sharedSpaces)
+    ? note.sharedSpaces
+    : Array.isArray((state?.notes || []).find((x) => x.id === note.id)?.sharedSpaces)
+      ? state.notes.find((x) => x.id === note.id).sharedSpaces
+      : [];
+  return raw.filter((item) => item?.spaceId && item?.spaceNoteId && validIds.has(String(item.spaceId).toLowerCase()));
 }
 
 export function renderNoteCardHtml(n, { state, icons, escapeHtml, formatTime, modeMeta, voiceIconSvg }) {
@@ -77,8 +88,10 @@ export function renderNoteCardHtml(n, { state, icons, escapeHtml, formatTime, mo
       isMine ? `<button class="icon-btn" data-card-act="unshare" title="取消共享">${icons.ui('close', 13)}</button>` : ''
     }`;
   } else {
+    const sharedList = resolveSharedSpacesForNote(n, state);
+    const isShared = sharedList.length > 0;
     const shareSpaceBtn = !n.noteLocked
-      ? `<button class="icon-btn" data-card-act="space" title="共享到空间">${spaceIconSvg(13)}</button>`
+      ? `<button class="icon-btn${isShared ? ' is-shared-act' : ''}" data-card-act="space" title="${isShared ? '已共享（点击取消或管理）' : '共享到空间'}">${spaceIconSvg(13)}</button>`
       : '';
     quickActions = `${shareSpaceBtn}<button class="icon-btn" data-card-act="pin" title="${n.pinned ? '取消置顶' : '置顶'}">${icons.ui('pin', 13)}</button>
        <button class="icon-btn" data-card-act="fav" title="${n.favorite ? '取消星标' : '星标'}">${icons.ui(n.favorite ? 'starFilled' : 'star', 13)}</button>
@@ -147,14 +160,22 @@ export function syncNoteSpaceMetaBar(els, state, icons, escapeHtml) {
       els.btnNoteSpace.classList.add('hidden');
     } else {
       els.btnNoteSpace.classList.remove('hidden');
-      els.btnNoteSpace.title = '共享到空间';
-      els.btnNoteSpace.innerHTML = `${spaceIconSvg(13)}<span>共享</span>`;
+      const sharedList = resolveSharedSpacesForNote(n, state);
+      if (sharedList.length > 0) {
+        els.btnNoteSpace.classList.add('active');
+        els.btnNoteSpace.title = '已共享，点击取消共享';
+        const lbl = sharedList.length === 1 ? '已共享' : `已共享 (${sharedList.length})`;
+        els.btnNoteSpace.innerHTML = `${spaceIconSvg(13)}<span class="meta-space-label">${lbl}</span><span class="meta-space-rm" title="取消共享">×</span>`;
+      } else {
+        els.btnNoteSpace.title = '共享到空间';
+        els.btnNoteSpace.innerHTML = `${spaceIconSvg(13)}<span>共享</span>`;
+      }
     }
   }
 }
 
 export async function shareNoteToSpace(noteId, spaceId, ctx) {
-  const { api, state, notify, flushPendingSave, refreshNoteList } = ctx;
+  const { api, state, notify, flushPendingSave, refreshNoteList, renderNoteMetaBar } = ctx;
   const summary = (state.notes || []).find((x) => x.id === noteId);
   if (summary?.noteLocked || (state.activeNote?.id === noteId && (state.activeNote.noteLock?.enabled || state.activeNoteLocked))) {
     notify('已加锁', 'warn');
@@ -168,13 +189,22 @@ export async function shareNoteToSpace(noteId, spaceId, ctx) {
     notify(res?.error || '共享失败', 'error');
     return false;
   }
+  if (state.activeNote?.id === noteId && res.noteId) {
+    const cur = Array.isArray(state.activeNote.sharedSpaces) ? state.activeNote.sharedSpaces : [];
+    const sid = String(res.spaceId || spaceId).toLowerCase();
+    state.activeNote.sharedSpaces = [
+      ...cur.filter((x) => String(x.spaceId || '').toLowerCase() !== sid),
+      { spaceId: sid, spaceNoteId: res.noteId },
+    ];
+    renderNoteMetaBar?.();
+  }
   await refreshNoteList();
   notify(res.updated ? '已更新空间' : '已共享到空间', 'info');
   return true;
 }
 
 export async function unshareSpaceNote(noteId, ctx) {
-  const { api, state, notify, closeActiveNote, refreshNoteList } = ctx;
+  const { api, state, notify, closeActiveNote, refreshNoteList, renderNoteMetaBar } = ctx;
   const res = await api.sync_unshare_space_note(noteId);
   if (!res?.ok) {
     notify(res?.error || '取消共享失败', 'error');
@@ -182,6 +212,9 @@ export async function unshareSpaceNote(noteId, ctx) {
   }
   if (state.activeNote?.id === noteId && closeActiveNote) {
     await closeActiveNote({ skipFlush: true });
+  } else if (state.activeNote && Array.isArray(state.activeNote.sharedSpaces)) {
+    state.activeNote.sharedSpaces = state.activeNote.sharedSpaces.filter((x) => x.spaceNoteId !== noteId);
+    renderNoteMetaBar?.();
   }
   await refreshNoteList();
   notify('已取消共享', 'info');
@@ -237,23 +270,36 @@ export async function openNoteSpacePopover(anchorEl, noteId, ctx) {
     openSyncModal('spaces', { autoCreateSpace: true });
     return;
   }
+  const targetNote = state.activeNote?.id === noteId ? state.activeNote : (state.notes || []).find((x) => x.id === noteId);
+  const sharedList = resolveSharedSpacesForNote(targetNote, state);
+  const sharedBySpaceId = new Map(sharedList.map((x) => [String(x.spaceId).toLowerCase(), x.spaceNoteId]));
+
   if (spaces.length === 1) {
-    await shareNoteToSpace(noteId, spaces[0].id, ctx);
+    const onlySid = String(spaces[0].id).toLowerCase();
+    const existingCopyId = sharedBySpaceId.get(onlySid);
+    if (existingCopyId) {
+      await unshareSpaceNote(existingCopyId, ctx);
+    } else {
+      await shareNoteToSpace(noteId, spaces[0].id, ctx);
+    }
     return;
   }
   const pop = document.createElement('div');
   pop.className = 'popover-menu';
-  pop.style.minWidth = '168px';
+  pop.style.minWidth = '178px';
   pop.innerHTML = `${spaces
-    .map(
-      (sp) =>
-        `<button class="space-pop-item" type="button" data-pick-space="${escapeHtml(sp.id)}"><span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">${spaceIconSvg(13)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(sp.name)}</span></span></button>`
-    )
+    .map((sp) => {
+      const sid = String(sp.id).toLowerCase();
+      const copyId = sharedBySpaceId.get(sid) || '';
+      const activeCls = copyId ? ' is-shared' : '';
+      const tail = copyId ? `<span style="font-size:11px;color:var(--accent);flex-shrink:0;">已共享 ×</span>` : '';
+      return `<button class="space-pop-item${activeCls}" type="button" data-pick-space="${escapeHtml(sp.id)}" data-unshare-copy="${escapeHtml(copyId)}"><span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">${spaceIconSvg(13)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(sp.name)}</span></span>${tail}</button>`;
+    })
     .join('')}<div style="height:1px;background:var(--border-soft);margin:4px 0;"></div><button class="space-pop-item" type="button" data-pick-space="__create__"><span style="display:inline-flex;align-items:center;gap:6px;">${icons.ui('plus', 13)}<span>新建空间</span></span></button>`;
 
   els.popoverRoot.appendChild(pop);
   const rect = anchorEl.getBoundingClientRect();
-  const pw = pop.offsetWidth || 172;
+  const pw = pop.offsetWidth || 182;
   const ph = pop.offsetHeight || 120;
   pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pw - 8, rect.left))}px`;
   pop.style.top = `${rect.bottom + ph + 10 > window.innerHeight ? Math.max(8, rect.top - ph - 6) : rect.bottom + 6}px`;
@@ -262,12 +308,17 @@ export async function openNoteSpacePopover(anchorEl, noteId, ctx) {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const val = btn.dataset.pickSpace;
+      const copyId = btn.dataset.unshareCopy;
       closePopovers();
       if (val === '__create__') {
         openSyncModal('spaces', { autoCreateSpace: true });
         return;
       }
-      await shareNoteToSpace(noteId, val, ctx);
+      if (copyId) {
+        await unshareSpaceNote(copyId, ctx);
+      } else {
+        await shareNoteToSpace(noteId, val, ctx);
+      }
     });
   });
 }
