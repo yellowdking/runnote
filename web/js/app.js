@@ -1479,12 +1479,24 @@ function initStaticUI() {
     refreshNoteList();
   });
 
-  // 笔记列表点击与快捷操作
+  // 笔记列表点击与快捷操作（点击空白处同样关闭当前打开的笔记）
   els.noteList.addEventListener('click', async (e) => {
     if (Date.now() - state.justDraggedTs < 240) return;
     const emptyBtn = e.target.closest('#btn-empty-trash');
     const card = emptyBtn ? null : e.target.closest('.note-card');
-    if (!emptyBtn && !card) return;
+    if (!emptyBtn && !card) {
+      if (e.target.closest('.trash-banner, button, a, input')) return;
+      if (els.popoverRoot && els.popoverRoot.childElementCount > 0) return;
+      if (!state.activeNote) return;
+      if (state.noteSwitchBusy) return;
+      state.noteSwitchBusy = true;
+      try {
+        await closeActiveNote();
+      } finally {
+        state.noteSwitchBusy = false;
+      }
+      return;
+    }
     if (state.noteSwitchBusy) return;
     state.noteSwitchBusy = true;
     try {
