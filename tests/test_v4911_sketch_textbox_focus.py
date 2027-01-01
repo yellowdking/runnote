@@ -63,9 +63,9 @@ class TestV4911SketchTextboxFocus(unittest.TestCase):
         self.assertIn("openTextEditor(sh, false);", dbl_block)
 
     def test_02_version_4911_and_lf_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.3")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.3")
-        self.assertEqual(build_portable.read_app_version(), "5.0.3")
+        self.assertEqual(runnote.__version__, "5.0.4")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.4")
+        self.assertEqual(build_portable.read_app_version(), "5.0.4")
 
         for rel in (
             "VERSION",

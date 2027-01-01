@@ -229,8 +229,14 @@ function mergePreservedNodeLinks(nextContent, prevContent) {
   return { ...nextContent, nodeLinks: structuredClone(prevLinks) };
 }
 
+let activePopoverAnchor = null;
+
 /* ---------- 弹出菜单工具 ---------- */
 function closePopovers() {
+  if (activePopoverAnchor) {
+    activePopoverAnchor.classList.remove('is-popover-open');
+    activePopoverAnchor = null;
+  }
   els.popoverRoot.innerHTML = '';
 }
 
@@ -246,7 +252,13 @@ function closeModals() {
 }
 
 function openPopoverNear(anchorEl, html, onBind) {
+  const isSameAnchor = Boolean(
+    anchorEl && activePopoverAnchor === anchorEl && els.popoverRoot.childElementCount > 0
+  );
   closePopovers();
+  if (isSameAnchor) return;
+  activePopoverAnchor = anchorEl || null;
+  anchorEl?.classList.add('is-popover-open');
   const rect = anchorEl.getBoundingClientRect();
   const pop = document.createElement('div');
   pop.className = 'popover-menu';
@@ -347,7 +359,6 @@ async function refreshNoteList() {
 function renderNavSection() {
   const localNbs = getLocalNotebooks(state);
   const isTypeFiltered = state.filterType !== 'all';
-  const typeChipIcon = !isTypeFiltered ? '' : state.filterType === 'voice' ? VOICE_ICON_SVG : icons.modeIcon(state.filterType, 12);
   const typeChipLabel = TYPE_FILTER_LABELS[state.filterType] || '类型';
   const inNav = !state.graphViewOpen;
   const chip = (act, attr, body) => `<button class="nav-chip${act ? ' active' : ''}" ${attr}>${body}</button>`;
@@ -355,7 +366,7 @@ function renderNavSection() {
     chip(inNav && state.filterView === 'all', 'data-view="all"', `${icons.ui('folder', 12)}<span>全部</span>`),
     chip(inNav && state.filterView === 'favorite', 'data-view="favorite"', `${icons.ui('star', 12)}<span>星标</span>`),
     chip(state.graphViewOpen, 'data-action="open-graph"', `${icons.ui('topology', 12)}<span>图谱</span>`),
-    chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `${typeChipIcon}<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
+    chip(isTypeFiltered, 'data-action="pick-type" title="按类型筛选"', `<span>${escapeHtml(typeChipLabel)}</span><span class="nav-chip-caret">▾</span>`),
     ...localNbs.map((nb) => chip(inNav && state.filterView === 'notebook' && state.filterNotebookId === nb.id, `data-view="notebook" data-nb="${escapeHtml(nb.id)}"`, `<span>${escapeHtml(nb.name)}</span>`)),
     renderSpaceNavChipsHtml({ state, escapeHtml }),
     chip(inNav && state.filterView === 'trash', 'data-view="trash"', `${icons.ui('trash', 12)}<span>回收站</span>`),
