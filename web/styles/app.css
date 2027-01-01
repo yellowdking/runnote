@@ -4748,16 +4748,6 @@ body.is-dragging-text-img * {
   gap: 10px;
 }
 
-.note-lock-bio-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 4px 2px;
-  font-size: 13px;
-  color: var(--text-primary);
-  cursor: pointer;
-}
-
 .note-lock-modal-actions {
   display: flex;
   align-items: center;

@@ -386,7 +386,7 @@ class V430SixModulesTests(unittest.TestCase):
 
         # Per-note privacy lock masks visual tags immediately
         stamp_nid = note_ids["red_stamp"]
-        self.assertTrue(self.api.set_note_lock(stamp_nid, "StampLock#9", biometric_allowed=False)["ok"])
+        self.assertTrue(self.api.set_note_lock(stamp_nid, "StampLock#9")["ok"])
         self.assertTrue(self.api.relock_note(stamp_nid)["ok"])
         self.assertEqual([h["id"] for h in self.api.search_notes("红章", "image_semantic")["results"]], [])
         self.assertEqual([h["id"] for h in self.api.search_notes("stamp", "all")["results"]], [])
@@ -596,8 +596,8 @@ class V430SixModulesTests(unittest.TestCase):
         self.assertGreaterEqual(len(pages), 1)
 
     def test_07_architecture_vendored_sha256_lf_workflow_and_minimalist_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.0")
+        self.assertEqual(runnote.__version__, "5.0.1")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.1")
         self.assertTrue(
             issubclass(
                 RunNoteApi,

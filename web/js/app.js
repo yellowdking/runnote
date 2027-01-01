@@ -31,7 +31,6 @@ import { PRESENTER_ICON_SVG, openNotePresenter } from './note_presenter.js';
 import {
   applyLockedNoteChrome,
   handleNoteLockButtonClick,
-  refreshBiometricStatus,
   renderLockedNoteGate,
   syncNoteLockButtonUI,
 } from './note_lock.js';
@@ -305,7 +304,6 @@ async function enterWorkspace(bundle) {
   }
 
   await refreshNoteList();
-  refreshBiometricStatus(api);
   renderNavSection();
   refreshTodoPendingCount();
   startTodoReminderMonitor();

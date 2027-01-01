@@ -217,7 +217,6 @@ def make_index_entry(
     content = note.get("content") if isinstance(note.get("content"), dict) else {}
     norm_lock = normalize_note_lock(note.get("noteLock"))
     note_locked = norm_lock is not None
-    note_bio = bool(norm_lock.get("biometricAllowed", False)) if norm_lock is not None else False
     return {
         "id": note["id"],
         "type": note.get("type", "text"),
@@ -237,7 +236,6 @@ def make_index_entry(
         "syncedPeers": peers_list,
         "autoPush": auto_push,
         "noteLocked": note_locked,
-        "noteLockBiometric": note_bio,
         "spaceOwnerId": str(note.get("spaceOwnerId") or "").strip().lower(),
         "spaceSourceNoteId": str(note.get("spaceSourceNoteId") or "").strip(),
         "conflictOf": str(note.get("conflictOf") or "").strip(),
@@ -272,7 +270,6 @@ def public_summary(entry: dict[str, Any]) -> dict[str, Any]:
         "syncedPeers": list(entry.get("syncedPeers") or []),
         "autoPush": bool(entry.get("autoPush", False)),
         "noteLocked": note_locked,
-        "noteLockBiometric": bool(entry.get("noteLockBiometric", False)) if note_locked else False,
         "excerpt": "已加锁" if note_locked else entry.get("excerpt", ""),
     }
     if entry.get("spaceOwnerId"):

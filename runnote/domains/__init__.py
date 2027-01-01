@@ -17,13 +17,10 @@ from .note_lock_api import (
     NoteLockApiMixin,
     build_locked_note_payload,
     build_note_lock_dict,
-    check_biometric_available,
-    clear_biometric_cache,
     derive_note_lock_verifier,
     is_note_lock_enabled,
     normalize_note_lock,
     verify_note_lock_passcode,
-    verify_os_biometrics,
 )
 from .notes_api import NotesApiMixin
 from .pdf_export_api import (
@@ -132,8 +129,6 @@ __all__ = [
     "beautify_strokes_list",
     "build_locked_note_payload",
     "build_note_lock_dict",
-    "check_biometric_available",
-    "clear_biometric_cache",
     "composite_strokes_on_image",
     "denoise_samples",
     "denoiser_models_ready",
@@ -174,6 +169,5 @@ __all__ = [
     "unload_offline_engines",
     "unload_offline_models",
     "verify_note_lock_passcode",
-    "verify_os_biometrics",
     "warmup_offline_voice_async",
 ]

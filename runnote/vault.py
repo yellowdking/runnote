@@ -233,7 +233,6 @@ class VaultManager:
                 changed = True
             if "noteLocked" not in entry:
                 entry["noteLocked"] = False
-                entry["noteLockBiometric"] = False
                 changed = True
         return changed
 

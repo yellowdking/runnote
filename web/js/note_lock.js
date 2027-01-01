@@ -3,30 +3,8 @@
  */
 import { bindEyeToggles, renderPwdEyeInputHtml } from './modals.js';
 
-let biometricAvailableCache = false;
-
 export function hasNoteLock(note, summary = null) {
   return Boolean(note?.noteLock?.enabled || note?.noteLocked || summary?.noteLocked);
-}
-
-export function isNoteBiometricAllowed(note, summary = null) {
-  if (note?.noteLock && typeof note.noteLock.biometricAllowed === 'boolean') return note.noteLock.biometricAllowed;
-  if (typeof note?.noteLockBiometric === 'boolean') return note.noteLockBiometric;
-  return Boolean(summary?.noteLockBiometric);
-}
-
-export function getCachedBiometricAvailable() {
-  return biometricAvailableCache;
-}
-
-export async function refreshBiometricStatus(api) {
-  try {
-    const res = await api.get_biometric_status();
-    biometricAvailableCache = Boolean(res?.ok && res.available);
-  } catch {
-    biometricAvailableCache = false;
-  }
-  return biometricAvailableCache;
 }
 
 export function syncNoteLockButtonUI(btnEl, note, summary, icons) {
@@ -58,8 +36,6 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
   const note = state.activeNote;
   if (!note) return;
   const targetId = note.id;
-  const summary = state.notes.find((x) => x.id === targetId);
-  const defaultBio = isChange ? isNoteBiometricAllowed(note, summary) : true;
 
   closePopovers();
   closeModals();
@@ -75,13 +51,6 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
         <form id="nl-set-form" class="note-lock-form">
           ${renderPwdEyeInputHtml('nl-pwd1', '口令', 'new-password')}
           ${renderPwdEyeInputHtml('nl-pwd2', '确认口令', 'new-password')}
-          <label class="note-lock-bio-row">
-            <span>允许生物识别</span>
-            <span class="run-switch">
-              <input id="nl-bio-allow" type="checkbox" ${defaultBio ? 'checked' : ''} />
-              <span class="run-switch-track"></span>
-            </span>
-          </label>
           <div id="nl-set-err" class="auth-error hidden"></div>
           <div class="note-lock-modal-actions">
             <button id="nl-btn-cancel" type="button" class="btn btn-soft btn-sm">取消</button>
@@ -95,7 +64,6 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
 
   const pwd1 = backdrop.querySelector('#nl-pwd1');
   const pwd2 = backdrop.querySelector('#nl-pwd2');
-  const bioAllow = backdrop.querySelector('#nl-bio-allow');
   const errEl = backdrop.querySelector('#nl-set-err');
   const showErr = (msg) => {
     errEl.textContent = msg;
@@ -112,12 +80,11 @@ export function openSetNoteLockModal(ctx, { isChange = false } = {}) {
     const p1 = pwd1.value;
     if (!p1 || p1.trim().length < 4) { showErr('口令至少需要 4 位字符'); pwd1.focus(); return; }
     if (p1 !== pwd2.value) { showErr('两次口令不一致'); pwd2.focus(); return; }
-    const res = await api.set_note_lock(targetId, p1, Boolean(bioAllow.checked), '');
+    const res = await api.set_note_lock(targetId, p1, '');
     if (!res?.ok) { showErr(res?.error || '操作失败'); return; }
     if (state.activeNote?.id === targetId) {
       state.activeNote.noteLock = res.noteLock;
       state.activeNote.noteLocked = true;
-      state.activeNote.noteLockBiometric = Boolean(res.noteLock?.biometricAllowed);
       if (res.updatedAt) state.activeNote.updatedAt = res.updatedAt;
       if (res.syncMeta) state.activeNote.syncMeta = res.syncMeta;
       renderNoteMetaBar();
@@ -135,8 +102,6 @@ export async function openRemoveNoteLockModal(ctx) {
   const note = state.activeNote;
   if (!note) return;
   const targetId = note.id;
-  const summary = state.notes.find((x) => x.id === targetId);
-  const canBio = (await refreshBiometricStatus(api)) && isNoteBiometricAllowed(note, summary);
 
   closePopovers();
   closeModals();
@@ -153,7 +118,6 @@ export async function openRemoveNoteLockModal(ctx) {
           ${renderPwdEyeInputHtml('nl-rm-pwd', '口令', 'current-password')}
           <div id="nl-rm-err" class="auth-error hidden"></div>
           <div class="note-lock-modal-actions">
-            ${canBio ? `<button id="nl-rm-bio" type="button" class="btn btn-soft btn-sm">生物识别解锁</button>` : ''}
             <button id="nl-rm-cancel" type="button" class="btn btn-soft btn-sm">取消</button>
             <button type="submit" class="btn btn-primary btn-sm">确定</button>
           </div>
@@ -174,7 +138,6 @@ export async function openRemoveNoteLockModal(ctx) {
     if (state.activeNote?.id === targetId) {
       delete state.activeNote.noteLock;
       state.activeNote.noteLocked = false;
-      state.activeNote.noteLockBiometric = false;
       if (res.updatedAt) state.activeNote.updatedAt = res.updatedAt;
       if (res.syncMeta) state.activeNote.syncMeta = res.syncMeta;
       renderNoteMetaBar();
@@ -193,14 +156,7 @@ export async function openRemoveNoteLockModal(ctx) {
     e.preventDefault();
     errEl.classList.add('hidden');
     if (!pwdInput.value) { errEl.textContent = '请输入口令'; errEl.classList.remove('hidden'); pwdInput.focus(); return; }
-    await applyRemoved(await api.remove_note_lock(targetId, pwdInput.value, false));
-  });
-
-  backdrop.querySelector('#nl-rm-bio')?.addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    errEl.classList.add('hidden');
-    try { await applyRemoved(await api.remove_note_lock(targetId, '', true)); } finally { btn.disabled = false; }
+    await applyRemoved(await api.remove_note_lock(targetId, pwdInput.value));
   });
   setTimeout(() => pwdInput?.focus(), 40);
 }
@@ -242,9 +198,7 @@ export async function handleNoteLockButtonClick(anchorEl, ctx) {
 export async function renderLockedNoteGate(mountEl, note, ctx) {
   const { api, state, icons, escapeHtml, onNoteUnlocked } = ctx;
   const targetId = note.id;
-  const bioAvail = await refreshBiometricStatus(api);
   if (!mountEl || state.activeNote?.id !== targetId || !state.activeNoteLocked) return;
-  const showBio = Boolean(note.noteLockBiometric) && bioAvail;
 
   mountEl.innerHTML = `
     <div class="note-lock-gate">
@@ -256,7 +210,6 @@ export async function renderLockedNoteGate(mountEl, note, ctx) {
           ${renderPwdEyeInputHtml('nl-gate-pwd', '输入口令', 'current-password')}
           <div id="nl-gate-err" class="auth-error hidden"></div>
           <button id="nl-gate-submit" type="submit" class="btn btn-primary note-lock-btn">解锁</button>
-          ${showBio ? `<button id="nl-gate-bio" type="button" class="btn btn-soft note-lock-btn">生物识别解锁</button>` : ''}
         </form>
       </div>
     </div>`;
@@ -266,7 +219,6 @@ export async function renderLockedNoteGate(mountEl, note, ctx) {
   const pwdInput = mountEl.querySelector('#nl-gate-pwd');
   const errEl = mountEl.querySelector('#nl-gate-err');
   const submitBtn = mountEl.querySelector('#nl-gate-submit');
-  const bioBtn = mountEl.querySelector('#nl-gate-bio');
 
   const showGateErr = (msg) => {
     if (!errEl) return;
@@ -282,23 +234,11 @@ export async function renderLockedNoteGate(mountEl, note, ctx) {
     errEl.classList.add('hidden');
     submitBtn.disabled = true;
     try {
-      const res = await api.unlock_note(targetId, pwd, false);
+      const res = await api.unlock_note(targetId, pwd);
       if (!res?.ok || !res.note) { showGateErr(res?.error || '口令错误'); pwdInput.select(); return; }
       await onNoteUnlocked(res.note, res.summary);
     } finally {
       if (submitBtn.isConnected) submitBtn.disabled = false;
-    }
-  });
-
-  bioBtn?.addEventListener('click', async () => {
-    errEl.classList.add('hidden');
-    bioBtn.disabled = true;
-    try {
-      const res = await api.unlock_note(targetId, '', true);
-      if (!res?.ok || !res.note) { showGateErr(res?.error || '验证未通过'); pwdInput?.focus(); return; }
-      await onNoteUnlocked(res.note, res.summary);
-    } finally {
-      if (bioBtn.isConnected) bioBtn.disabled = false;
     }
   });
   setTimeout(() => pwdInput?.focus(), 40);

@@ -127,7 +127,6 @@ function _fbSummary(n) {
     createdAt: n.createdAt,
     updatedAt: n.updatedAt,
     noteLocked: locked,
-    noteLockBiometric: locked ? Boolean(n.noteLock?.biometricAllowed) : false,
     excerpt: locked ? '已加锁' : '',
   };
 }
@@ -259,7 +258,6 @@ function browserFallback(method, ...args) {
             favorite: sm.favorite,
             trashed: sm.trashed,
             noteLocked: true,
-            noteLockBiometric: sm.noteLockBiometric,
             content: {},
           },
         };
@@ -275,24 +273,22 @@ function browserFallback(method, ...args) {
       found.updatedAt = _fbNow();
       return { ok: true, updatedAt: found.updatedAt, summary: _fbSummary(found) };
     }
-    case 'get_biometric_status':
-      return { ok: true, available: false };
     case 'set_note_lock': {
-      const [nid, passcode = '', bioAllowed = true] = args;
+      const [nid, passcode = ''] = args;
       const found = _fb.notes.find((n) => n.id === nid);
       if (!found) return { ok: false, error: '未找到笔记' };
       if (String(passcode || '').trim().length < 4) return { ok: false, error: '口令至少需要 4 位字符' };
-      found.noteLock = { enabled: true, biometricAllowed: Boolean(bioAllowed), _fbPasscode: passcode, updatedAt: _fbNow() };
+      found.noteLock = { enabled: true, _fbPasscode: passcode, updatedAt: _fbNow() };
       found.updatedAt = _fbNow();
       _fb.unlockedNoteIds.add(nid);
       return { ok: true, updatedAt: found.updatedAt, summary: _fbSummary(found), noteLock: found.noteLock };
     }
     case 'unlock_note': {
-      const [nid, passcode = '', useBio = false] = args;
+      const [nid, passcode = ''] = args;
       const found = _fb.notes.find((n) => n.id === nid);
       if (!found) return { ok: false, error: '未找到笔记' };
-      if (useBio || passcode !== found.noteLock?._fbPasscode) {
-        return { ok: false, code: useBio ? 'BIOMETRIC_FAILED' : 'WRONG_NOTE_PASSCODE', error: useBio ? '验证未通过' : '口令错误' };
+      if (passcode !== found.noteLock?._fbPasscode) {
+        return { ok: false, code: 'WRONG_NOTE_PASSCODE', error: '口令错误' };
       }
       _fb.unlockedNoteIds.add(nid);
       return { ok: true, note: structuredClone(found), summary: _fbSummary(found) };
@@ -305,11 +301,11 @@ function browserFallback(method, ...args) {
       return { ok: true, summary: _fbSummary(found) };
     }
     case 'remove_note_lock': {
-      const [nid, passcode = '', useBio = false] = args;
+      const [nid, passcode = ''] = args;
       const found = _fb.notes.find((n) => n.id === nid);
       if (!found) return { ok: false, error: '未找到笔记' };
-      if (useBio || passcode !== found.noteLock?._fbPasscode) {
-        return { ok: false, code: useBio ? 'BIOMETRIC_FAILED' : 'WRONG_NOTE_PASSCODE', error: useBio ? '验证未通过' : '口令错误' };
+      if (passcode !== found.noteLock?._fbPasscode) {
+        return { ok: false, code: 'WRONG_NOTE_PASSCODE', error: '口令错误' };
       }
       delete found.noteLock;
       _fb.unlockedNoteIds.delete(nid);
@@ -1170,23 +1166,21 @@ export const api = {
   links_get_graph: () => callPy('links_get_graph'),
   linksGetGraph: () => callPy('links_get_graph'),
 
-  /* ---------- v4.2 单篇笔记二级隐私锁 ---------- */
-  get_biometric_status: () => callPy('get_biometric_status'),
-  getBiometricStatus: () => callPy('get_biometric_status'),
-  set_note_lock: (noteId, passcode, biometricAllowed = true, currentPasscode = '') =>
-    callPy('set_note_lock', noteId, passcode, biometricAllowed, currentPasscode),
-  setNoteLock: (noteId, passcode, biometricAllowed = true, currentPasscode = '') =>
-    callPy('set_note_lock', noteId, passcode, biometricAllowed, currentPasscode),
-  unlock_note: (noteId, passcode = '', useBiometrics = false) =>
-    callPy('unlock_note', noteId, passcode, useBiometrics),
-  unlockNote: (noteId, passcode = '', useBiometrics = false) =>
-    callPy('unlock_note', noteId, passcode, useBiometrics),
+  /* ---------- 单篇笔记二级隐私锁 ---------- */
+  set_note_lock: (noteId, passcode, currentPasscode = '') =>
+    callPy('set_note_lock', noteId, passcode, currentPasscode),
+  setNoteLock: (noteId, passcode, currentPasscode = '') =>
+    callPy('set_note_lock', noteId, passcode, currentPasscode),
+  unlock_note: (noteId, passcode = '') =>
+    callPy('unlock_note', noteId, passcode),
+  unlockNote: (noteId, passcode = '') =>
+    callPy('unlock_note', noteId, passcode),
   relock_note: (noteId) => callPy('relock_note', noteId),
   relockNote: (noteId) => callPy('relock_note', noteId),
-  remove_note_lock: (noteId, passcode = '', useBiometrics = false) =>
-    callPy('remove_note_lock', noteId, passcode, useBiometrics),
-  removeNoteLock: (noteId, passcode = '', useBiometrics = false) =>
-    callPy('remove_note_lock', noteId, passcode, useBiometrics),
+  remove_note_lock: (noteId, passcode = '') =>
+    callPy('remove_note_lock', noteId, passcode),
+  removeNoteLock: (noteId, passcode = '') =>
+    callPy('remove_note_lock', noteId, passcode),
 
   /* ---------- v4.3 离线声纹降噪、版面识表公式、搜图推荐、涂鸦规整与内嵌视频 ---------- */
   denoise_voice_asset: (assetId) => callPy('denoise_voice_asset', assetId),

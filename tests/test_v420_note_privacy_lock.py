@@ -1,4 +1,4 @@
-"""Regression suite for RunNote v4.2.0 Per-Note Secondary Privacy Lock (Biometric + Independent Passcode)."""
+"""Regression suite for RunNote Per-Note Secondary Privacy Lock (Independent Passcode)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from runnote.api import NoteLockApiMixin, RunNoteApi
 from runnote.domains.note_lock_api import (
     NOTE_LOCK_PBKDF2_ITERATIONS,
     build_note_lock_dict,
-    clear_biometric_cache,
     derive_note_lock_verifier,
     normalize_note_lock,
     verify_note_lock_passcode,
@@ -54,21 +53,10 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.vm = VaultManager(self.root / "VaultA", kdf_params=FAST_KDF)
         self.vm.init_vault("password", "VaultMaster420!")
-        self.bio_reasons: list[str] = []
-        self.bio_allow = True
-        self.api = RunNoteApi(
-            self.vm,
-            biometric_verifier_override=self._fake_bio_verify,
-        )
-        clear_biometric_cache()
-
-    def _fake_bio_verify(self, reason: str = "") -> bool:
-        self.bio_reasons.append(reason)
-        return self.bio_allow
+        self.api = RunNoteApi(self.vm)
 
     def tearDown(self) -> None:
         self.api.shutdown()
-        clear_biometric_cache()
         self._tmp.cleanup()
 
     def test_01_golden_pbkdf2_hmac_test_vector_and_validation(self) -> None:
@@ -86,7 +74,6 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         lock_dict = build_note_lock_dict(
             note_id,
             passcode,
-            biometric_allowed=True,
             salt_bytes=salt_bytes,
             iterations=120_000,
             updated_at="2026-12-06T18:00:00Z",
@@ -98,11 +85,12 @@ class V420NotePrivacyLockTests(unittest.TestCase):
                 "salt": expected_salt_b64,
                 "iterations": 120_000,
                 "verifier": expected_ver_b64,
-                "biometricAllowed": True,
                 "updatedAt": "2026-12-06T18:00:00Z",
             },
         )
         self.assertEqual(normalize_note_lock(lock_dict), lock_dict)
+        # Legacy noteLock payloads containing biometricAllowed normalize cleanly
+        self.assertEqual(normalize_note_lock({**lock_dict, "biometricAllowed": True}), lock_dict)
         self.assertTrue(verify_note_lock_passcode(note_id, passcode, lock_dict))
         self.assertFalse(verify_note_lock_passcode(note_id, "WrongPass", lock_dict))
         # Bound to note_id: replaying lock metadata onto another note_id fails verification
@@ -136,10 +124,10 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertEqual(short_res["code"], "INVALID_ARGUMENT")
 
         # Set lock -> immediately unlocked in current session, but summary masks excerpt
-        lock_res = self.api.set_note_lock(nid, "LockPass#1", biometric_allowed=True)
+        lock_res = self.api.set_note_lock(nid, "LockPass#1")
         self.assertTrue(lock_res["ok"], lock_res)
         self.assertTrue(lock_res["summary"]["noteLocked"])
-        self.assertTrue(lock_res["summary"]["noteLockBiometric"])
+        self.assertNotIn("noteLockBiometric", lock_res["summary"])
         self.assertEqual(lock_res["summary"]["excerpt"], "已加锁")
         self.assertFalse(self.vm.is_note_locked_effective(nid))
         hash_locked = compute_note_content_hash(self.vm.get_note(nid))
@@ -156,7 +144,7 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertEqual(gated["note"]["id"], nid)
         self.assertEqual(gated["note"]["title"], "核心密钥台账")
         self.assertTrue(gated["note"]["noteLocked"])
-        self.assertTrue(gated["note"]["noteLockBiometric"])
+        self.assertNotIn("noteLockBiometric", gated["note"])
         self.assertEqual(gated["note"]["content"], {})
         self.assertNotIn("PROD_MASTER_KEY_98765", str(gated))
 
@@ -179,7 +167,7 @@ class V420NotePrivacyLockTests(unittest.TestCase):
             self.assertEqual(blocked_res["code"], "NOTE_LOCKED")
 
         # Rotating lock while locked requires current_passcode
-        rot_bad = self.api.set_note_lock(nid, "NewPass#2", biometric_allowed=False, current_passcode="wrong")
+        rot_bad = self.api.set_note_lock(nid, "NewPass#2", current_passcode="wrong")
         self.assertFalse(rot_bad["ok"])
         self.assertEqual(rot_bad["code"], "WRONG_NOTE_PASSCODE")
 
@@ -248,7 +236,7 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertTrue(any("OMEGA_TODO_777" in it["text"] for it in self.api.todo_list_all()["items"]))
 
         # Lock & relock note
-        self.assertTrue(self.api.set_note_lock(nid, "Secret420!", biometric_allowed=True)["ok"])
+        self.assertTrue(self.api.set_note_lock(nid, "Secret420!")["ok"])
         self.assertTrue(self.api.relock_note(nid)["ok"])
 
         # 1. Secret keywords in body, DOCX attachment, OCR, and voice must NOT match in any search scope
@@ -303,11 +291,11 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         rel_priv = self.api.links_get_note_relations(nid)
         self.assertEqual(rel_priv["outgoing"], [])
 
-    def test_04_unlock_passcode_biometrics_fts_reindex_vault_lock_and_remove_lock(self) -> None:
+    def test_04_unlock_passcode_fts_reindex_vault_lock_and_remove_lock(self) -> None:
         n = self.api.create_note(
             {
                 "type": "text",
-                "title": "生物识别验证笔记",
+                "title": "口令验证笔记",
                 "content": {
                     "html": '<p>解锁后可见正文 ALPHA_UNLOCK_TOKEN_888</p><div class="text-todo-item" data-todo="1"><input type="checkbox" class="text-todo-checkbox" /><span class="text-todo-text">私密待办任务</span></div>',
                     "markdown": "解锁后可见正文 ALPHA_UNLOCK_TOKEN_888\n- [ ] 私密待办任务",
@@ -316,27 +304,19 @@ class V420NotePrivacyLockTests(unittest.TestCase):
             }
         )["note"]
         nid = n["id"]
-        self.assertTrue(self.api.set_note_lock(nid, "Alpha#888", biometric_allowed=True)["ok"])
+        self.assertTrue(self.api.set_note_lock(nid, "Alpha#888")["ok"])
         self.assertTrue(self.api.relock_note(nid)["ok"])
 
         # Wrong passcode rejected
-        bad_unl = self.api.unlock_note(nid, passcode="Wrong#000", use_biometrics=False)
+        bad_unl = self.api.unlock_note(nid, passcode="Wrong#000")
         self.assertFalse(bad_unl["ok"])
         self.assertEqual(bad_unl["code"], "WRONG_NOTE_PASSCODE")
         self.assertTrue(self.vm.is_note_locked_effective(nid))
 
-        # Failed OS biometric verification rejected
-        self.bio_allow = False
-        bio_fail = self.api.unlock_note(nid, use_biometrics=True)
-        self.assertFalse(bio_fail["ok"])
-        self.assertEqual(bio_fail["code"], "BIOMETRIC_FAILED")
-
-        # Successful OS biometric verification unlocks & re-indexes FTS5 + Todos + Export
-        self.bio_allow = True
-        self.assertEqual(self.api.get_biometric_status(), {"ok": True, "available": True})
-        bio_ok = self.api.unlock_note(nid, use_biometrics=True)
-        self.assertTrue(bio_ok["ok"], bio_ok)
-        self.assertIn("ALPHA_UNLOCK_TOKEN_888", bio_ok["note"]["content"]["markdown"])
+        # Successful passcode verification unlocks & re-indexes FTS5 + Todos + Export
+        pwd_ok = self.api.unlock_note(nid, passcode="Alpha#888")
+        self.assertTrue(pwd_ok["ok"], pwd_ok)
+        self.assertIn("ALPHA_UNLOCK_TOKEN_888", pwd_ok["note"]["content"]["markdown"])
         self.assertEqual(len(self.api.search_notes("ALPHA_UNLOCK_TOKEN_888")["results"]), 1)
         self.assertTrue(any(it["noteId"] == nid for it in self.api.todo_list_all()["items"]))
         md_exp = self.api.export_note_markdown(nid)
@@ -348,8 +328,8 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertEqual(self.api.search_notes("ALPHA_UNLOCK_TOKEN_888")["results"], [])
 
         # Unlock via passcode, then lock_vault -> unlock_vault clears RAM session unlock state
-        pwd_ok = self.api.unlock_note(nid, passcode="Alpha#888")
-        self.assertTrue(pwd_ok["ok"])
+        pwd_ok_2 = self.api.unlock_note(nid, passcode="Alpha#888")
+        self.assertTrue(pwd_ok_2["ok"])
         self.assertEqual(len(self.api.search_notes("ALPHA_UNLOCK_TOKEN_888")["results"]), 1)
 
         self.assertTrue(self.api.lock_vault()["ok"])
@@ -359,10 +339,10 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         self.assertTrue(self.api.get_note(nid)["locked"])
         self.assertEqual(self.api.search_notes("ALPHA_UNLOCK_TOKEN_888")["results"], [])
 
-        # Disallowing biometrics rejects biometric unlock even when OS verifier returns True
-        self.assertTrue(self.api.set_note_lock(nid, "Beta#999", biometric_allowed=False, current_passcode="Alpha#888")["ok"])
+        # Rotating passcode while locked requires current passcode
+        self.assertTrue(self.api.set_note_lock(nid, "Beta#999", current_passcode="Alpha#888")["ok"])
         self.assertTrue(self.api.relock_note(nid)["ok"])
-        self.assertEqual(self.api.unlock_note(nid, use_biometrics=True)["code"], "BIOMETRIC_FAILED")
+        self.assertEqual(self.api.unlock_note(nid, passcode="Alpha#888")["code"], "WRONG_NOTE_PASSCODE")
 
         # remove_note_lock requires valid passcode, then permanently removes lock
         self.assertEqual(self.api.remove_note_lock(nid, passcode="wrong")["code"], "WRONG_NOTE_PASSCODE")
@@ -393,7 +373,7 @@ class V420NotePrivacyLockTests(unittest.TestCase):
                 }
             )["note"]
             nid = src_note["id"]
-            set_res = self.api.set_note_lock(nid, "SyncCode#77", biometric_allowed=True)
+            set_res = self.api.set_note_lock(nid, "SyncCode#77")
             self.assertTrue(set_res["ok"])
 
             stage_dir, _meta_file, file_specs, inline_meta = stage_parcel_files_for_send(
@@ -450,8 +430,8 @@ class V420NotePrivacyLockTests(unittest.TestCase):
                     shutil.rmtree(sd, ignore_errors=True)
 
     def test_06_invariants_vendored_hashes_caps_lf_and_minimalist_ui_copy(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.0")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.0")
+        self.assertEqual(runnote.__version__, "5.0.1")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.1")
         self.assertTrue(issubclass(RunNoteApi, NoteLockApiMixin))
 
         # 1. All 6 iOS-vendored files 100% untouched
@@ -508,9 +488,9 @@ class V420NotePrivacyLockTests(unittest.TestCase):
         nl_js_src = (REPO_ROOT / "web" / "js" / "note_lock.js").read_text(encoding="utf-8")
         idx_html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="btn-note-lock"', idx_html)
-        for label in ("加锁", "已加锁", "解锁", "生物识别解锁", "立即锁定", "修改口令", "移除锁", "口令", "确认口令", "允许生物识别"):
+        for label in ("加锁", "已加锁", "解锁", "立即锁定", "修改口令", "移除锁", "口令", "确认口令"):
             self.assertIn(label, nl_js_src)
-        for forbidden in ("PBKDF2", "HMAC", "SHA-256", "Windows Hello", "Touch ID", "LocalAuthentication", "UserConsentVerifier"):
+        for forbidden in ("生物识别", "PBKDF2", "HMAC", "SHA-256", "Windows Hello", "Touch ID", "LocalAuthentication", "UserConsentVerifier"):
             self.assertNotIn(forbidden, nl_js_src)
             self.assertNotIn(forbidden, idx_html)
 

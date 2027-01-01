@@ -83,8 +83,6 @@ class RunNoteApi(
         on_tray_settings: Callable[[bool, str], dict[str, Any] | None] | None = None,
         on_hide_to_tray: Callable[[], bool] | None = None,
         clipboard_provider_override: Callable[[], dict[str, Any]] | None = None,
-        biometric_verifier_override: Callable[..., bool] | None = None,
-        biometric_available_override: Callable[[], bool] | None = None,
     ):
         self._vault = vault
         self._lock = threading.RLock()
@@ -93,10 +91,6 @@ class RunNoteApi(
         self._on_hide_to_tray = on_hide_to_tray
         self._qc_controller: QuickCaptureWindowController | None = None
         self._clipboard_provider_override = clipboard_provider_override
-        self._biometric_verifier_override = biometric_verifier_override
-        self._biometric_available_override = biometric_available_override
-        self.biometric_verifier_override = biometric_verifier_override
-        self.biometric_available_override = biometric_available_override
         self._sync_engine: Any = None
         self._autopush_timers: dict[str, threading.Timer] = {}
         self._auto_ocr_queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
