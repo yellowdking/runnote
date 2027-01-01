@@ -17,8 +17,9 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
 .dot{width:9px;height:9px;border-radius:50%;background:var(--accent);display:inline-block}
 .bar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pill{padding:3px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:12px;font-weight:500}
-.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:5px 12px;border-radius:8px;font-size:12px;cursor:pointer;transition:opacity .15s}
+.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:5px 12px;border-radius:8px;font-size:12px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px;transition:opacity .15s}
 .btn:hover{opacity:.82}
+.btn-accent{background:var(--accent);color:#fff;border-color:var(--accent)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px 28px 36px;box-shadow:var(--shadow)}
 @media(max-width:600px){.card{padding:20px 18px 28px;border-radius:12px}}
 .title{margin:0 0 10px;font-size:24px;line-height:1.35;font-weight:700;word-break:break-word}
@@ -42,6 +43,20 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
 .body table{width:100%;border-collapse:collapse;margin:1em 0;font-size:14px;display:block;overflow-x:auto}
 .body th,.body td{border:1px solid var(--line);padding:8px 10px;text-align:left}
 .body th{background:var(--code-bg);font-weight:600}
+.img-slot{min-height:80px;display:flex;align-items:center;justify-content:center;background:var(--code-bg);border:1px solid var(--line);border-radius:10px;margin:10px 0;color:var(--muted);font-size:13px}
+.att-card{margin:12px 0;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--code-bg);display:flex;flex-direction:column;gap:10px}
+.att-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.att-info{min-width:0;display:flex;align-items:center;gap:10px}
+.att-icon{width:34px;height:34px;border-radius:9px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;flex-shrink:0;font-size:13px;font-weight:600}
+.att-text{min-width:0}
+.att-name{font-size:14px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.att-sub{font-size:12px;color:var(--muted)}
+.att-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.att-card video{width:100%;max-height:460px;border-radius:10px;background:#000;display:block}
+.att-card audio{width:100%;height:38px;display:block}
+.att-tx{font-size:13.5px;color:var(--muted);padding-top:4px;border-top:1px solid var(--line);white-space:pre-wrap}
+.att-section{margin-top:26px;padding-top:18px;border-top:1px solid var(--line)}
+.att-section-title{font-size:13px;font-weight:600;color:var(--muted);margin:0 0 10px}
 .sketch-wrap{margin:12px 0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
 .sketch-wrap canvas{width:100%;height:auto;display:block}
 .tree{padding-left:18px;border-left:2px solid var(--line);margin:8px 0}
@@ -89,6 +104,12 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+  function fmtSize(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return b + ' B';
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+    return (b / (1024 * 1024)).toFixed(1) + ' MB';
+  }
   function fmtRemain(expSec, burned) {
     if (burned) return '阅后已失效';
     const diff = expSec - Math.floor(Date.now() / 1000);
@@ -105,25 +126,139 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
 
-  function renderInline(raw, assets) {
+  let shareId = '';
+  let sessionToken = '';
+  let cryptoKey = null;
+  let blobsMap = {};
+  const objectUrlCache = new Map();
+  const renderedBlobIds = new Set();
+
+  function blobEndpoint(bid, download) {
+    const meta = blobsMap[bid];
+    if (!meta || !meta.token) return '';
+    let u = '/api/v1/shares/' + encodeURIComponent(shareId) + '/blobs/' + encodeURIComponent(bid) + '?bt=' + encodeURIComponent(meta.token);
+    if (sessionToken) u += '&st=' + encodeURIComponent(sessionToken);
+    if (download) u += '&download=1';
+    return u;
+  }
+
+  async function resolveBlobUrl(bid) {
+    const meta = blobsMap[bid];
+    if (!meta) throw new Error('missing blob');
+    if (meta.mode === 'direct') return blobEndpoint(bid, false);
+    if (objectUrlCache.has(bid)) return objectUrlCache.get(bid);
+    const resp = await fetch(blobEndpoint(bid, false), { cache: 'no-store' });
+    if (!resp.ok) throw new Error('fetch failed');
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.length < 29 || buf[0] !== 2) throw new Error('invalid blob');
+    const iv = buf.slice(1, 13);
+    const ct = buf.slice(13);
+    const aad = new TextEncoder().encode('runnote.share.v2.blob:' + bid);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, cryptoKey, ct);
+    const url = URL.createObjectURL(new Blob([plain], { type: meta.mime || 'application/octet-stream' }));
+    objectUrlCache.set(bid, url);
+    return url;
+  }
+
+  async function triggerDownload(bid, btnEl) {
+    const meta = blobsMap[bid];
+    if (!meta) return;
+    if (meta.mode === 'direct') {
+      const a = document.createElement('a');
+      a.href = blobEndpoint(bid, true);
+      a.download = meta.name || 'file';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    const prev = btnEl ? btnEl.textContent : '';
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = '准备中…'; }
+    try {
+      const url = await resolveBlobUrl(bid);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = meta.name || 'file';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (_) {
+      if (btnEl) btnEl.textContent = '下载失败';
+      setTimeout(() => { if (btnEl) { btnEl.textContent = prev; btnEl.disabled = false; } }, 1800);
+      return;
+    }
+    if (btnEl) { btnEl.textContent = prev; btnEl.disabled = false; }
+  }
+
+  function findBlobsByRef(kind, ref) {
+    const target = String(ref || '').trim();
+    const out = [];
+    for (const [bid, m] of Object.entries(blobsMap)) {
+      if (m && m.kind === kind && String(m.ref || '') === target) out.push([bid, m]);
+    }
+    return out;
+  }
+
+  function renderAttachmentCardHtml(bid, meta) {
+    renderedBlobIds.add(bid);
+    const name = esc(meta.name || '附件');
+    const sub = esc(fmtSize(meta.size));
+    const kind = meta.kind || 'doc';
+    const dlHtml = meta.mode === 'direct'
+      ? '<a class="btn" href="' + esc(blobEndpoint(bid, true)) + '" download="' + name + '">下载</a>'
+      : '<button class="btn" type="button" data-dl-blob="' + esc(bid) + '">下载</button>';
+
+    if (kind === 'image') {
+      return '<div class="img-slot" data-lazy-img="' + esc(bid) + '" data-alt="' + name + '">加载图片中…</div>';
+    }
+    if (kind === 'video') {
+      const playerHtml = meta.mode === 'direct'
+        ? '<video controls playsinline preload="metadata" src="' + esc(blobEndpoint(bid, false)) + '"></video>'
+        : '<div data-media-slot="' + esc(bid) + '" data-media-kind="video"><button class="btn btn-accent" type="button" data-load-media="' + esc(bid) + '" data-media-kind="video">加载播放</button></div>';
+      const txHtml = meta.transcript ? '<div class="att-tx">' + esc(meta.transcript) + '</div>' : '';
+      return '<div class="att-card"><div class="att-row"><div class="att-info"><span class="att-icon">视频</span><div class="att-text"><div class="att-name">' + name + '</div><div class="att-sub">' + sub + '</div></div></div><div class="att-actions">' + dlHtml + '</div></div>' + playerHtml + txHtml + '</div>';
+    }
+    if (kind === 'audio') {
+      const playerHtml = meta.mode === 'direct'
+        ? '<audio controls preload="metadata" src="' + esc(blobEndpoint(bid, false)) + '"></audio>'
+        : '<div data-media-slot="' + esc(bid) + '" data-media-kind="audio"><button class="btn btn-accent" type="button" data-load-media="' + esc(bid) + '" data-media-kind="audio">播放语音</button></div>';
+      const txHtml = meta.transcript ? '<div class="att-tx">' + esc(meta.transcript) + '</div>' : '';
+      return '<div class="att-card"><div class="att-row"><div class="att-info"><span class="att-icon">语音</span><div class="att-text"><div class="att-name">' + name + '</div><div class="att-sub">' + sub + '</div></div></div><div class="att-actions">' + dlHtml + '</div></div>' + playerHtml + txHtml + '</div>';
+    }
+    const ext = (meta.name || '').includes('.') ? meta.name.split('.').pop().slice(0, 4).toUpperCase() : '文件';
+    return '<div class="att-card"><div class="att-row"><div class="att-info"><span class="att-icon">' + esc(ext) + '</span><div class="att-text"><div class="att-name">' + name + '</div><div class="att-sub">' + sub + '</div></div></div><div class="att-actions">' + dlHtml + '</div></div></div>';
+  }
+
+  function renderInline(raw) {
     const tokens = [];
     let s = raw.replace(/`([^`\n]+)`/g, (_, c) => {
       tokens.push('<code>' + esc(c) + '</code>');
       return '\u0000T' + (tokens.length - 1) + '\u0000';
     });
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-      let src = '';
-      const m = url.match(/^asset:\/\/([a-f0-9]{64})$/i);
-      if (m && assets && assets[m[1].toLowerCase()]) {
-        const a = assets[m[1].toLowerCase()];
-        if (a && a.data && /^image\/[a-z0-9.+-]+$/i.test(a.mime || '')) {
-          src = 'data:' + a.mime + ';base64,' + a.data;
+      let m = url.match(/^asset:\/\/([a-f0-9]{64})$/i);
+      if (m) {
+        const hit = findBlobsByRef('image', m[1].toLowerCase())[0];
+        if (hit) {
+          renderedBlobIds.add(hit[0]);
+          const cleanAlt = alt.split('|')[0];
+          tokens.push('<div class="img-slot" data-lazy-img="' + esc(hit[0]) + '" data-alt="' + esc(cleanAlt) + '">加载图片中…</div>');
+          return '\u0000T' + (tokens.length - 1) + '\u0000';
         }
+        return esc(alt ? '[' + alt.split('|')[0] + ']' : '');
       }
-      if (!src) return esc(alt ? '[' + alt + ']' : '');
-      const cleanAlt = alt.split('|')[0];
-      tokens.push('<img src="' + src + '" alt="' + esc(cleanAlt) + '" loading="lazy">');
-      return '\u0000T' + (tokens.length - 1) + '\u0000';
+      m = url.match(/^(doc|video|voice):\/\/([A-Za-z0-9_-]{1,96})$/i);
+      if (m) {
+        const scheme = m[1].toLowerCase();
+        const kind = scheme === 'voice' ? 'audio' : scheme;
+        const hits = findBlobsByRef(kind, m[2]);
+        if (hits.length) {
+          tokens.push(hits.map(([bid, meta]) => renderAttachmentCardHtml(bid, meta)).join(''));
+          return '\u0000T' + (tokens.length - 1) + '\u0000';
+        }
+        return esc(alt ? '[' + alt + ']' : '');
+      }
+      return esc(alt ? '[' + alt + ']' : '');
     });
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, text, url) => {
       tokens.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(text) + '</a>');
@@ -136,7 +271,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     return s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
   }
 
-  function renderMarkdown(md, assets) {
+  function renderMarkdown(md) {
     const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
     const out = [];
     let i = 0;
@@ -154,13 +289,13 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
       const hm = line.match(/^(#{1,6})\s+(.+)$/);
       if (hm) {
         const lvl = hm[1].length;
-        out.push('<h' + lvl + '>' + renderInline(hm[2], assets) + '</h' + lvl + '>');
+        out.push('<h' + lvl + '>' + renderInline(hm[2]) + '</h' + lvl + '>');
         i++; continue;
       }
       if (/^>\s?/.test(line)) {
         const q = [];
         while (i < lines.length && /^>\s?/.test(lines[i])) { q.push(lines[i].replace(/^>\s?/, '')); i++; }
-        out.push('<blockquote>' + q.map(l => renderInline(l, assets)).join('<br>') + '</blockquote>');
+        out.push('<blockquote>' + q.map(l => renderInline(l)).join('<br>') + '</blockquote>');
         continue;
       }
       if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
@@ -169,8 +304,8 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
         i += 2;
         const rows = [];
         while (i < lines.length && lines[i].includes('|') && lines[i].trim()) { rows.push(splitRow(lines[i])); i++; }
-        let tbl = '<table><thead><tr>' + head.map(c => '<th>' + renderInline(c, assets) + '</th>').join('') + '</tr></thead><tbody>';
-        for (const r of rows) tbl += '<tr>' + head.map((_, idx) => '<td>' + renderInline(r[idx] || '', assets) + '</td>').join('') + '</tr>';
+        let tbl = '<table><thead><tr>' + head.map(c => '<th>' + renderInline(c) + '</th>').join('') + '</tr></thead><tbody>';
+        for (const r of rows) tbl += '<tr>' + head.map((_, idx) => '<td>' + renderInline(r[idx] || '') + '</td>').join('') + '</tr>';
         tbl += '</tbody></table>';
         out.push(tbl);
         continue;
@@ -182,9 +317,9 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
           const tm = item.match(/^\[([ xX])\]\s*(.*)$/);
           if (tm) {
             const chk = tm[1].toLowerCase() === 'x' ? ' checked' : '';
-            items.push('<li class="task"><input type="checkbox" disabled' + chk + '>' + renderInline(tm[2], assets) + '</li>');
+            items.push('<li class="task"><input type="checkbox" disabled' + chk + '>' + renderInline(tm[2]) + '</li>');
           } else {
-            items.push('<li>' + renderInline(item, assets) + '</li>');
+            items.push('<li>' + renderInline(item) + '</li>');
           }
           i++;
         }
@@ -194,19 +329,24 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
       if (/^\s*\d+\.\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push('<li>' + renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''), assets) + '</li>');
+          items.push('<li>' + renderInline(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>');
           i++;
         }
         out.push('<ol>' + items.join('') + '</ol>');
         continue;
       }
       if (!line.trim()) { i++; continue; }
+      const soloBlock = line.trim().match(/^!\[([^\]]*)\]\((asset:\/\/[a-f0-9]{64}|(?:doc|video|voice):\/\/[A-Za-z0-9_-]{1,96})\)$/i);
+      if (soloBlock) {
+        out.push(renderInline(line.trim()));
+        i++; continue;
+      }
       const para = [];
-      while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|>\s?|\s*[-*+]\s|\s*\d+\.\s|\s*([-*_])\2{2,}\s*$)/.test(lines[i])) {
+      while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|>\s?|\s*[-*+]\s|\s*\d+\.\s|\s*([-*_])\2{2,}\s*$|!\[[^\]]*\]\((?:asset|doc|video|voice):\/\/)/.test(lines[i])) {
         para.push(lines[i]);
         i++;
       }
-      out.push('<p>' + para.map(l => renderInline(l, assets)).join('<br>') + '</p>');
+      out.push('<p>' + para.map(l => renderInline(l)).join('<br>') + '</p>');
     }
     return out.join('');
   }
@@ -257,9 +397,28 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     }
   }
 
+  async function hydrateLazyImage(slotEl) {
+    const bid = slotEl.getAttribute('data-lazy-img');
+    if (!bid || slotEl.dataset.loaded) return;
+    slotEl.dataset.loaded = '1';
+    try {
+      const url = await resolveBlobUrl(bid);
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = slotEl.getAttribute('data-alt') || '';
+      img.addEventListener('click', () => {
+        lbImg.src = img.src;
+        lb.classList.add('open');
+      });
+      slotEl.replaceWith(img);
+    } catch (_) {
+      slotEl.textContent = '图片加载失败';
+    }
+  }
+
   try {
     const segs = location.pathname.split('/').filter(Boolean);
-    const shareId = segs.length >= 2 && segs[0] === 's' ? segs[1] : '';
+    shareId = segs.length >= 2 && segs[0] === 's' ? segs[1] : '';
     const keyStr = (location.hash || '').replace(/^#/, '').trim();
     if (!shareId || !keyStr) { showState('链接不完整或已失效'); return; }
     if (!window.crypto || !window.crypto.subtle) { showState('当前浏览器不支持打开此链接'); return; }
@@ -274,13 +433,14 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
 
     const expSec = Number(resp.headers.get('X-Share-Expires-At') || '0');
     const burned = resp.headers.get('X-Share-Burn-After-Read') === '1';
+    sessionToken = (resp.headers.get('X-Share-Session-Token') || '').trim();
     const buf = new Uint8Array(await resp.arrayBuffer());
-    if (buf.length < 29 || buf[0] !== 1) { showState('内容格式不支持'); return; }
+    if (buf.length < 29 || buf[0] !== 2) { showState('内容格式不支持'); return; }
 
     const iv = buf.slice(1, 13);
     const ct = buf.slice(13);
-    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
-    const aad = new TextEncoder().encode('runnote.share.v1');
+    cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    const aad = new TextEncoder().encode('runnote.share.v2');
     let plainBuf;
     try {
       plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, cryptoKey, ct);
@@ -290,6 +450,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     }
 
     const note = JSON.parse(new TextDecoder().decode(plainBuf));
+    blobsMap = (note.blobs && typeof note.blobs === 'object') ? note.blobs : {};
     const title = note.title || '无标题';
     document.title = title + ' · 润记';
     if (expSec > 0 || burned) {
@@ -300,31 +461,70 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Bl
     const tagsHtml = (Array.isArray(note.tags) ? note.tags : []).map(t => '<span class="tag">#' + esc(t) + '</span>').join('');
     const timeStr = fmtTime(note.updatedAt);
     let bodyHtml = '';
-    if (note.markdown) {
-      bodyHtml += renderMarkdown(note.markdown, note.assets || {});
-    }
-    if (note.type === 'mindmap' && note.mindmap) {
-      bodyHtml += '<div>' + renderMindmap(note.mindmap) + '</div>';
-    }
+    if (note.markdown) bodyHtml += renderMarkdown(note.markdown);
+    if (note.type === 'mindmap' && note.mindmap) bodyHtml += '<div>' + renderMindmap(note.mindmap) + '</div>';
     if (note.type === 'sketch' && note.sketch && Array.isArray(note.sketch.strokes) && note.sketch.strokes.length) {
       bodyHtml += '<div class="sketch-wrap"><canvas id="sketchCanvas"></canvas></div>';
     }
-    if (!bodyHtml) {
+
+    const extraBlobs = Object.entries(blobsMap).filter(([bid]) => !renderedBlobIds.has(bid));
+    let extraHtml = '';
+    if (extraBlobs.length) {
+      extraHtml = '<div class="att-section"><div class="att-section-title">附件</div>' +
+        extraBlobs.map(([bid, meta]) => renderAttachmentCardHtml(bid, meta)).join('') +
+        '</div>';
+    }
+
+    if (!bodyHtml && !extraHtml) {
       bodyHtml = '<p style="color:var(--muted)">（空笔记）</p>';
     }
 
     root.innerHTML =
       '<h1 class="title">' + esc(title) + '</h1>' +
       '<div class="meta">' + (timeStr ? '<span>' + esc(timeStr) + '</span>' : '') + tagsHtml + '</div>' +
-      '<div class="body">' + bodyHtml + '</div>';
+      '<div class="body">' + bodyHtml + '</div>' +
+      extraHtml;
 
     const sc = document.getElementById('sketchCanvas');
     if (sc && note.sketch) renderSketchCanvas(sc, note.sketch);
 
-    root.querySelectorAll('.body img').forEach((img) => {
-      img.addEventListener('click', () => {
-        lbImg.src = img.src;
-        lb.classList.add('open');
+    const lazySlots = Array.from(root.querySelectorAll('[data-lazy-img]'));
+    if ('IntersectionObserver' in window) {
+      const io = new IntersectionObserver((entries) => {
+        for (const ent of entries) {
+          if (ent.isIntersecting) {
+            io.unobserve(ent.target);
+            hydrateLazyImage(ent.target);
+          }
+        }
+      }, { rootMargin: '240px 0px' });
+      lazySlots.forEach((el) => io.observe(el));
+    } else {
+      lazySlots.forEach((el) => hydrateLazyImage(el));
+    }
+
+    root.querySelectorAll('[data-dl-blob]').forEach((btn) => {
+      btn.addEventListener('click', () => triggerDownload(btn.getAttribute('data-dl-blob'), btn));
+    });
+
+    root.querySelectorAll('[data-load-media]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const bid = btn.getAttribute('data-load-media');
+        const kind = btn.getAttribute('data-media-kind');
+        const slot = root.querySelector('[data-media-slot="' + bid + '"]');
+        btn.disabled = true;
+        btn.textContent = '加载中…';
+        try {
+          const url = await resolveBlobUrl(bid);
+          if (kind === 'video') {
+            slot.innerHTML = '<video controls playsinline autoplay src="' + esc(url) + '"></video>';
+          } else {
+            slot.innerHTML = '<audio controls autoplay src="' + esc(url) + '"></audio>';
+          }
+        } catch (_) {
+          btn.textContent = '加载失败';
+          btn.disabled = false;
+        }
       });
     });
 

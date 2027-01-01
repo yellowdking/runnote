@@ -1743,9 +1743,10 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
             vault_b.force_clear_memory()
 
     def test_web_share_encrypt_pack_lock_guard_list_and_revoke(self) -> None:
-        """Verifies zero-trust web share: AES-256-GCM roundtrip, image asset packing, noteLock hard block, encrypted store, and revoke."""
+        """Verifies v2 web share: split manifest + dual-track blobs (image & PDF doc), noteLock block, chunked upload, status prune, and revoke."""
         from runnote.domains.web_share import (
             create_web_share,
+            decrypt_web_share_blob,
             decrypt_web_share_payload,
             list_web_shares,
             pack_note_for_web_share,
@@ -1753,12 +1754,19 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
         )
 
         png_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(32))
+        pdf_bytes = b"%PDF-1.4\n%RunNoteSamplePDF\n" + (b"A" * 2048)
         aid, _ = self.vault.save_asset_bytes(png_bytes, mime="image/png")
+        pdf_aid, _ = self.vault.save_asset_bytes(pdf_bytes, mime="application/pdf")
         n_open, _ = self.vault.create_note({
             "type": "text",
             "title": "网页分享测试",
             "tags": ["测试"],
-            "content": {"html": f'<p>正文内容</p><img data-asset-id="{aid}" />', "embeds": []},
+            "content": {
+                "html": f'<p>正文内容</p><img data-asset-id="{aid}" /><div class="rn-doc-block" data-doc-id="doc1"></div>',
+                "markdown": f"正文内容\n\n![图](asset://{aid})\n\n![文档](doc://doc1)",
+                "docAttachments": [{"id": "doc1", "assetId": pdf_aid, "fileName": "测试文档.pdf", "mime": "application/pdf"}],
+                "embeds": [],
+            },
         })
         n_secret, _ = self.vault.create_note({
             "type": "text",
@@ -1774,8 +1782,8 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
         api_locked_res = api.web_share_create(n_secret["id"], 3600, False)
         self.assertFalse(api_locked_res["ok"])
 
-        # Mock HTTP server capturing raw ciphertext (no plaintext title/body sent!)
-        captured: dict[str, object] = {}
+        # Mock v2 server: init -> PUT blobs -> commit -> status -> delete
+        captured: dict[str, Any] = {"blobs": {}}
 
         class _FakeResp:
             def __init__(self, body: bytes):
@@ -1792,27 +1800,40 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
 
         def fake_urlopen(req, timeout=25):
             method = req.get_method()
-            if method == "POST" and req.full_url.endswith("/api/v1/shares/status"):
+            url = req.full_url
+            if method == "POST" and url.endswith("/api/v1/shares/status"):
                 req_ids = json.loads(req.data.decode("utf-8"))["ids"]
                 alive_set = captured.get("alive_ids")
                 active = [x for x in req_ids if alive_set is None or x in alive_set]
                 return _FakeResp(json.dumps({"ok": True, "active": active}).encode("utf-8"))
-            if method == "POST":
-                captured["wire"] = req.data
-                captured["headers"] = dict(req.header_items())
+            if method == "POST" and url.endswith("/api/v1/shares/init"):
+                captured["init"] = json.loads(req.data.decode("utf-8"))
+                captured["blobs"] = {}
+                return _FakeResp(json.dumps({
+                    "ok": True,
+                    "id": "shr_test_1234",
+                    "uploadId": "up_tok_999",
+                    "expiresAt": int(time.time()) + 3600,
+                    "deleteToken": "deltok_abc123",
+                    "url": "https://runnote.146315.xyz/s/shr_test_1234",
+                }).encode("utf-8"))
+            if method == "PUT" and "/blobs/" in url:
+                bid = url.split("/blobs/", 1)[1].split("?", 1)[0]
+                captured["blobs"][bid] = captured["blobs"].get(bid, b"") + req.data
+                return _FakeResp(json.dumps({"ok": True, "received": len(captured["blobs"][bid])}).encode("utf-8"))
+            if method == "POST" and url.endswith("/commit"):
+                captured["manifest_wire"] = req.data
                 return _FakeResp(json.dumps({
                     "ok": True,
                     "id": "shr_test_1234",
                     "expiresAt": int(time.time()) + 3600,
-                    "maxViews": 1,
-                    "deleteToken": "deltok_abc123",
                     "url": "https://runnote.146315.xyz/s/shr_test_1234",
                 }).encode("utf-8"))
             if method == "DELETE":
-                captured["deleted_url"] = req.full_url
+                captured["deleted_url"] = url
                 captured["delete_token"] = req.get_header("X-delete-token")
                 return _FakeResp(b'{"ok":true}')
-            raise AssertionError(f"unexpected {method}")
+            raise AssertionError(f"unexpected {method} {url}")
 
         with mock.patch("runnote.domains.web_share.urllib.request.urlopen", side_effect=fake_urlopen):
             created = create_web_share(self.vault, n_open["id"], ttl_sec=3600, burn_after_read=True)
@@ -1820,17 +1841,27 @@ class TestSharedSpacesMutualUnpairAndWebShare(unittest.TestCase):
             url = created["share"]["url"]
             self.assertIn("#", url)
             self.assertNotIn("deleteToken", created["share"])
-            wire = captured["wire"]
+            wire = captured["manifest_wire"]
             self.assertIsInstance(wire, bytes)
+            self.assertEqual(wire[0], 2)
             self.assertNotIn("网页分享测试".encode("utf-8"), wire)
             self.assertNotIn("正文内容".encode("utf-8"), wire)
 
             key_frag = url.split("#", 1)[1]
             decoded = decrypt_web_share_payload(wire, key_frag)
+            self.assertEqual(decoded["v"], 2)
             self.assertEqual(decoded["title"], "网页分享测试")
             self.assertIn("正文内容", decoded["markdown"])
-            self.assertIn(aid, decoded["assets"])
-            self.assertEqual(base64.b64decode(decoded["assets"][aid]["data"]), png_bytes)
+            self.assertEqual(len(decoded["blobs"]), 2)
+
+            by_kind = {v["kind"]: (k, v) for k, v in decoded["blobs"].items()}
+            img_bid, img_meta = by_kind["image"]
+            doc_bid, doc_meta = by_kind["doc"]
+            self.assertEqual(img_meta["mode"], "e2ee")
+            self.assertEqual(doc_meta["mode"], "e2ee")
+            self.assertEqual(doc_meta["name"], "测试文档.pdf")
+            self.assertEqual(decrypt_web_share_blob(captured["blobs"][img_bid], key_frag, img_bid), png_bytes)
+            self.assertEqual(decrypt_web_share_blob(captured["blobs"][doc_bid], key_frag, doc_bid), pdf_bytes)
 
             # Persisted store is encrypted on disk (zero plaintext URL/title!)
             store_raw = (self.vault.data_dir / "web_shares.bin").read_bytes()

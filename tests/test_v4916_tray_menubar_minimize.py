@@ -1,4 +1,4 @@
-"""Regression suite for RunNote Desktop v5.0.5:
+"""Regression suite for RunNote Desktop v5.0.6:
 - `minimizeToTray` defaults to `True` with one-time upgrade migration (`trayDefaultMigrated`), while explicit `False` persists.
 - `RunNoteTray` supports `on_hide`, `MENU_HIDE`, `WM_APP_ENSURE_ICON`, `ensure_visible()`, and Windows single-instance wakeup.
 - `call_on_winforms_ui(..., always_defer=True)` queues `BeginInvoke` even when `InvokeRequired` is `False`, and `_bring_window_to_front` preserves `Maximized` (`2`) while restoring `Minimized` (`1`) -> `0`.
@@ -59,7 +59,7 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
             init_res = vm.init_vault("password", "TrayPass4916")
             self.assertTrue(init_res["config"]["minimizeToTray"])
 
-            # Simulate legacy pre-v5.0.5 config.enc with minimizeToTray=False and no migration marker
+            # Simulate legacy pre-v5.0.6 config.enc with minimizeToTray=False and no migration marker
             dek = vm._require_unlocked()
             legacy_cfg = {
                 "theme": "light",
@@ -165,9 +165,9 @@ class TestV4916TrayMenuBarMinimize(unittest.TestCase):
                 self.assertEqual(min_form.WindowState, 0)
 
     def test_05_frontend_topbar_caps_lf_and_version_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.5")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.5")
-        self.assertEqual(build_portable.read_app_version(), "5.0.5")
+        self.assertEqual(runnote.__version__, "5.0.6")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.6")
+        self.assertEqual(build_portable.read_app_version(), "5.0.6")
 
         html = (REPO_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn('id="btn-hide-tray"', html)

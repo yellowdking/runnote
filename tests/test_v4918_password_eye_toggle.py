@@ -1,7 +1,7 @@
-"""Regression suite for RunNote Desktop v5.0.5:
+"""Regression suite for RunNote Desktop v5.0.6:
 - Suppresses Edge WebView2 built-in `::-ms-reveal` / `::-ms-clear` duplicate eye icons in `web/styles/app.css`.
 - Unifies single `.input-eye-btn` toggle (`renderPwdEyeInputHtml` + `bindEyeToggles` with `mousedown` focus retention and `tabindex="-1"`) across Unlock, Settings, and Note Lock password inputs.
-- Verifies line/size caps, untouched 6 iOS-vendored files, pure LF line endings, and version `5.0.5`.
+- Verifies line/size caps, untouched 6 iOS-vendored files, pure LF line endings, and version `5.0.6`.
 """
 
 from __future__ import annotations
@@ -54,9 +54,9 @@ class TestV4918PasswordEyeToggle(unittest.TestCase):
         self.assertGreaterEqual(nl_js.count("bindEyeToggles("), 3)
 
     def test_03_version_caps_lf_and_ios_vendored_invariants(self) -> None:
-        self.assertEqual(runnote.__version__, "5.0.5")
-        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.5")
-        self.assertEqual(build_portable.read_app_version(), "5.0.5")
+        self.assertEqual(runnote.__version__, "5.0.6")
+        self.assertEqual((REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "5.0.6")
+        self.assertEqual(build_portable.read_app_version(), "5.0.6")
 
         for js_file in (REPO_ROOT / "web" / "js").glob("*.js"):
             self.assertLess(js_file.stat().st_size, 66_500, f"{js_file.name} exceeds 66,500B cap")
